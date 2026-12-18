@@ -94,6 +94,7 @@ def test_agents_md_is_small_and_keeps_the_access_policy():
     for bullet in POLICY_BULLETS:
         assert bullet in flat, f"policy bullet missing: {bullet[:50]}"
     assert LIVE_CALL_LINE in flat
+    assert "the order typed back at a console by that person" in flat
     assert "November 12 audit" not in text
 
 

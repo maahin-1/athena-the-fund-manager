@@ -22,7 +22,7 @@ every coding agent (Claude Code, Codex, Gemini, Hermes, Cursor, Copilot).
 ## Safety
 
 - No agent sends a real order. Real orders need live mode set by a person, a
-  pinned limits file and the order typed at a console.
+  pinned limits file and the order typed back at a console by that person.
 - Never print keys or tokens.
 - Everything binds to `127.0.0.1`.
 - A fix applies to every symbol, never to one ticker.
@@ -51,7 +51,7 @@ cd terminal\web; npx vitest run
 ```
 
 Expected counts are pinned in `ci/expected-counts.json`; change them in the same
-commit that adds or removes tests.
+pull request that adds or removes tests.
 
 ## Where to go
 
