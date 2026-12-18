@@ -1,0 +1,388 @@
+"""The brokers status and paper trade tools.
+
+The desk, the limits and the broker are fakes: nothing here builds a real desk, logs in to a
+broker, reads the limits file or places an order. The recorded ``desk_calls`` show whether a
+tool asked for a desk at all.
+"""
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from athena.agent import cli, t_trade, tools
+from athena.brokers.desk import BrokerError, KillReport, Refused
+from athena.brokers.live.base import BrokerApiError
+from athena.brokers.model import Funds, Holding, Order, OrderError, OrderRequest
+from athena.brokers.safety import LimitsError
+
+tools.load_all()
+
+TOKEN = "tok-AbCd1234EfGh"
+LIVE = "live_delivery"
+CONFIRM_AT_CONSOLE = "type python -m athena.brokers confirm TOKEN at a console"
+
+
+class FakeLimits:
+    def __init__(self, mode: str = "paper", broker: str = "") -> None:
+        self.mode = mode
+        self.broker = broker
+
+
+class FakeView:
+    """What ``Desk.preview`` returns: ``lines()`` prints the token, as the real one does."""
+
+    def __init__(self, request: OrderRequest, ok: bool, token: str, mode: str) -> None:
+        self.request, self.ok, self.token, self.mode = request, ok, token, mode
+
+    def lines(self) -> list[str]:
+        out = [f"{self.request.side} {self.request.quantity} {self.request.symbol} at Rs {self.request.limit_price:,.2f}", "  ok     limits: within"]
+        out.append(f"confirm with: python -m athena.brokers confirm {self.token}  (once, before 10:15:00)" if self.ok else "refused: nothing was issued, so nothing can be confirmed")
+        return out
+
+
+class FakeDesk:
+    def __init__(self, world: "World") -> None:
+        self.world = world
+
+    def preview(self, request: OrderRequest) -> FakeView:
+        self.world.previews.append(request)
+        if self.world.preview_error:
+            raise self.world.preview_error
+        view_mode = self.world.view_mode or self.world.limits.mode
+        return FakeView(request, self.world.view_ok, TOKEN if self.world.view_ok else "", view_mode)
+
+    def confirm(self, token: str) -> Order:
+        self.world.confirms.append(token)
+        if token in self.world.used:
+            raise Refused("that token was already used or has expired")
+        self.world.used.add(token)
+        return _order()
+
+    def cancel(self, order_id: str) -> Order:
+        self.world.cancels.append(order_id)
+        if self.world.cancel_error:
+            raise self.world.cancel_error
+        return _order(status="cancelled")
+
+    def kill(self) -> KillReport:
+        self.world.kills += 1
+        if self.world.kill_error:
+            raise self.world.kill_error
+        return self.world.kill_report
+
+
+class FakeBroker:
+    def funds(self) -> Funds:
+        return Funds(cash=100000.0, reserved=2500.0)
+
+    def holdings(self) -> list[Holding]:
+        return [Holding("SBIN", "NSE", 5, 812.5)]
+
+    def orders(self) -> list[Order]:
+        return [_order(), _order(status="open")]
+
+
+class World:
+    def __init__(self) -> None:
+        self.limits = FakeLimits()
+        self.limits_error: Exception | None = None
+        self.view_ok = True
+        self.view_mode = ""
+        self.preview_error: Exception | None = None
+        self.cancel_error: Exception | None = None
+        self.kill_error: Exception | None = None
+        self.kill_report = KillReport(["ath-1", "ath-2"])
+        self.desk_calls = 0
+        self.previews: list[OrderRequest] = []
+        self.confirms: list[str] = []
+        self.cancels: list[str] = []
+        self.used: set[str] = set()
+        self.kills = 0
+
+
+def _order(status: str = "filled") -> Order:
+    request = OrderRequest("SBIN", "BUY", 5, 940.5, "NSE", reason="a test")
+    return Order("paper-1", "ath-x", request, status=status, filled_quantity=5 if status == "filled" else 0, average_price=940.5, charges=12.34, message="")
+
+
+@pytest.fixture
+def world(monkeypatch) -> World:
+    state = World()
+
+    def limits():
+        if state.limits_error:
+            raise state.limits_error
+        return state.limits
+
+    def desk():
+        state.desk_calls += 1
+        return FakeDesk(state), FakeBroker()
+
+    monkeypatch.setattr(t_trade, "_limits", limits)
+    monkeypatch.setattr(t_trade, "_desk", desk)
+    return state
+
+
+PREVIEW = {"symbol": "sbin", "side": "BUY", "quantity": 5, "price": 940.5, "reason": "a small starter position"}
+
+
+# ---- registry ----------------------------------------------------------------------------------
+
+def test_tools_are_registered_with_the_right_flags_and_paths():
+    registry = tools.REGISTRY
+    for name in ("brokers_status", "trade_book", "trade_orders"):
+        assert registry[name].read_only, name
+    for name in ("trade_preview", "trade_confirm", "trade_cancel", "trade_kill"):
+        assert not registry[name].read_only, name
+    assert registry["brokers_status"].cli_path == ["brokers", "status"]
+    assert registry["trade_preview"].cli_path == ["trade", "preview"]
+    preview = {p.name: p for p in registry["trade_preview"].params}
+    assert [n for n, p in preview.items() if p.required] == ["symbol", "side", "quantity", "price", "reason"]
+    assert preview["exchange"].default == "NSE" and not preview["exchange"].required
+    assert preview["side"].choices == ("BUY", "SELL")
+
+
+def test_no_tool_for_resume_pin_or_resolve():
+    for name in ("trade_resume", "trade_pin_limits", "trade_resolve", "trade_resolve_send", "trade_settle"):
+        assert name not in tools.REGISTRY, name
+    trade_like = [n for n in tools.REGISTRY if n.startswith(("trade_", "brokers_"))]
+    assert sorted(trade_like) == ["brokers_status", "trade_book", "trade_cancel", "trade_confirm", "trade_kill", "trade_orders", "trade_preview"]
+
+
+def test_kill_is_registered_and_not_read_only():
+    kill = tools.REGISTRY["trade_kill"]
+    assert kill.read_only is False
+    assert "switch trading off and cancel open orders; always safe" in kill.summary
+
+
+# ---- brokers status ----------------------------------------------------------------------------
+
+def test_brokers_status_gives_mode_broker_and_the_known_brokers(world):
+    got = tools.call("brokers_status", {})
+    assert got["ok"] is True
+    assert got["data"]["mode"] == "paper"
+    assert got["data"]["broker"] == "paper"
+    assert any("Zerodha" in line for line in got["data"]["known"])
+    assert world.desk_calls == 0
+
+    world.limits = FakeLimits(LIVE, "zerodha")
+    assert tools.call("brokers_status", {})["data"]["broker"] == "zerodha"
+
+
+def test_brokers_status_with_a_bad_limits_file_is_a_failure(world):
+    world.limits_error = LimitsError("mode live_delivery needs a broker")
+    got = tools.call("brokers_status", {})
+    assert got["ok"] is False and "needs a broker" in got["error"]
+
+
+# ---- preview -----------------------------------------------------------------------------------
+
+def test_preview_paper_returns_token_and_lines(world):
+    got = tools.call("trade_preview", PREVIEW)
+    assert got["ok"] is True
+    data = got["data"]
+    assert data["ok_to_send"] is True
+    assert data["token"] == TOKEN
+    assert data["mode"] == "paper"
+    assert data["lines"][0].startswith("BUY 5 SBIN")
+    assert "confirm" not in data
+    assert world.previews == [OrderRequest("SBIN", "BUY", 5, 940.5, "NSE", reason="a small starter position")]
+
+
+def test_preview_in_live_mode_returns_no_token(world):
+    world.limits = FakeLimits(LIVE, "zerodha")
+    got = tools.call("trade_preview", PREVIEW)
+    assert got["ok"] is True
+    data = got["data"]
+    assert data["token"] is None
+    assert data["confirm"] == CONFIRM_AT_CONSOLE
+    assert data["mode"] == LIVE
+    assert data["ok_to_send"] is True
+    assert TOKEN not in json.dumps(got)  # not in `lines`, not anywhere
+    assert any("confirm TOKEN" in line for line in data["lines"])
+
+
+def test_preview_is_live_when_the_desk_says_so_even_if_the_limits_read_says_paper(world):
+    world.view_mode = LIVE
+    got = tools.call("trade_preview", PREVIEW)
+    assert got["data"]["token"] is None and TOKEN not in json.dumps(got)
+
+
+def test_preview_of_a_refused_order_has_no_token_and_says_so(world):
+    world.view_ok = False
+    got = tools.call("trade_preview", PREVIEW)
+    assert got["ok"] is True
+    assert got["data"]["ok_to_send"] is False
+    assert got["data"]["token"] is None
+    assert any(line.startswith("refused") for line in got["data"]["lines"])
+
+
+def test_preview_treats_null_exchange_as_the_default(world):
+    assert tools.call("trade_preview", {**PREVIEW, "exchange": None})["ok"]
+    assert world.previews[0].exchange == "NSE"
+    assert tools.call("trade_preview", {**PREVIEW, "exchange": "bse"})["ok"]
+    assert world.previews[1].exchange == "BSE"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"side": "HOLD"},
+        {"quantity": 0},
+        {"quantity": True},
+        {"quantity": 2.5},
+        {"quantity": "5"},
+        {"price": 0},
+        {"price": "940"},
+        {"price": float("nan")},
+        {"symbol": "not a symbol!"},
+        {"exchange": "NYSE"},
+        {"reason": None},
+    ],
+)
+def test_preview_refuses_a_bad_order_without_building_a_desk(world, bad):
+    got = tools.call("trade_preview", {**PREVIEW, **bad})
+    assert got["ok"] is False
+    assert world.desk_calls == 0 and world.previews == []
+
+
+def test_preview_without_a_reason_is_refused_by_the_desk_text(world):
+    world.preview_error = Refused("say why, in your own words: the reason is kept in the audit log")
+    got = tools.call("trade_preview", {**PREVIEW, "reason": "x"})
+    assert got["ok"] is False and "say why" in got["error"]
+
+
+# ---- confirm -----------------------------------------------------------------------------------
+
+def test_confirm_refused_in_live_mode_without_touching_the_desk(world):
+    world.limits = FakeLimits(LIVE, "zerodha")
+    got = tools.call("trade_confirm", {"token": TOKEN})
+    assert got["ok"] is False
+    assert got["error"] == "real orders are confirmed by a person at a console"
+    assert got["hint"] == "python -m athena.brokers confirm TOKEN"
+    assert world.desk_calls == 0 and world.confirms == []
+    assert TOKEN not in json.dumps(got)
+
+
+def test_confirm_with_unreadable_limits_fails_without_touching_the_desk(world):
+    world.limits_error = LimitsError("the limits file is not valid JSON")
+    got = tools.call("trade_confirm", {"token": TOKEN})
+    assert got["ok"] is False
+    assert world.desk_calls == 0 and world.confirms == []
+
+
+def test_confirm_paper_returns_order(world):
+    got = tools.call("trade_confirm", {"token": TOKEN})
+    assert got["ok"] is True
+    assert got["data"] == _order().to_dict()
+    assert got["data"]["request"]["symbol"] == "SBIN"
+    assert world.confirms == [TOKEN]
+
+
+def test_reused_token_is_a_failure(world):
+    assert tools.call("trade_confirm", {"token": TOKEN})["ok"] is True
+    second = tools.call("trade_confirm", {"token": TOKEN})
+    assert second["ok"] is False
+    assert "already used" in second["error"]
+    assert second["hint"]
+
+
+@pytest.mark.parametrize("token", [None, "", "   ", 5, ["x"], "t" * 500])
+def test_confirm_needs_a_short_text_token(world, token):
+    got = tools.call("trade_confirm", {"token": token})
+    assert got["ok"] is False
+    assert world.confirms == []
+
+
+# ---- book, orders, cancel, kill ----------------------------------------------------------------
+
+def test_book_gives_funds_and_holdings(world):
+    got = tools.call("trade_book", {})
+    assert got["ok"] is True
+    assert got["data"]["funds"] == {"cash": 100000.0, "reserved": 2500.0, "available": 97500.0}
+    assert got["data"]["holdings"] == [{"symbol": "SBIN", "exchange": "NSE", "quantity": 5, "average_price": 812.5}]
+
+
+def test_orders_gives_the_order_list(world):
+    got = tools.call("trade_orders", {})
+    assert got["ok"] is True
+    assert [row["status"] for row in got["data"]] == ["filled", "open"]
+    assert got["data"][0]["request"]["symbol"] == "SBIN"
+
+
+def test_cancel_cancels_one_order(world):
+    got = tools.call("trade_cancel", {"order_id": "paper-1"})
+    assert got["ok"] is True and got["data"]["status"] == "cancelled"
+    assert world.cancels == ["paper-1"]
+
+
+def test_cancel_of_an_unknown_order_is_a_failure(world):
+    world.cancel_error = Refused("no such order")
+    got = tools.call("trade_cancel", {"order_id": "nope"})
+    assert got["ok"] is False and "no such order" in got["error"]
+
+
+@pytest.mark.parametrize("order_id", [None, "", 7, "x" * 300])
+def test_cancel_needs_a_short_text_order_id(world, order_id):
+    assert tools.call("trade_cancel", {"order_id": order_id})["ok"] is False
+    assert world.cancels == []
+
+
+def test_kill_switches_trading_off_and_reports_what_was_cancelled(world):
+    world.kill_report.partial.append("ath-2: 1 of 5 filled")
+    got = tools.call("trade_kill", {})
+    assert got["ok"] is True
+    assert world.kills == 1
+    assert got["data"]["cancelled"] == ["ath-1", "ath-2"]
+    assert got["data"]["message"].startswith("trading is off; cancelled: ath-1, ath-2")
+    assert got["data"]["unresolved"] == [] and got["data"]["failed"] == []
+    assert "part-filled" in got["data"]["message"]
+
+
+def test_kill_with_an_unresolved_send_is_a_failure_that_says_trading_is_off(world):
+    world.kill_error = BrokerError("a send's outcome is not known: look at the broker's order list")
+    got = tools.call("trade_kill", {})
+    assert got["ok"] is False
+    assert "outcome is not known" in got["error"]
+    assert "off" in got["hint"]
+
+
+# ---- errors ------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        Refused("the desk will not send this order"),
+        BrokerError("the broker failed"),
+        BrokerApiError("the broker answered 500"),
+        OrderError("a limit price above zero is required"),
+        LimitsError("the limits file is missing"),
+    ],
+)
+def test_desk_and_broker_errors_become_failures_with_a_hint(world, error):
+    world.preview_error = error
+    got = tools.call("trade_preview", PREVIEW)
+    assert got["ok"] is False
+    assert str(error) in got["error"]
+    assert got["hint"]
+
+
+def test_error_text_is_redacted(world):
+    world.preview_error = BrokerError("login failed: https://u:p@broker.example/x?api_key=ZZTOP999 Bearer TOK12345")
+    got = tools.call("trade_preview", PREVIEW)
+    assert got["ok"] is False
+    for leaked in ("u:p@", "ZZTOP999", "TOK12345"):
+        assert leaked not in json.dumps(got), leaked
+
+
+# ---- the command -------------------------------------------------------------------------------
+
+def test_the_commands_run_through_the_desk(world, capsys):
+    assert cli.main(["trade", "preview", "SBIN", "BUY", "5", "940.5", "a small starter position", "--exchange", "NSE"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["data"]["token"] == TOKEN
+    assert cli.main(["trade", "confirm", TOKEN]) == 0
+    assert json.loads(capsys.readouterr().out)["data"]["order_id"] == "paper-1"
+    assert cli.main(["trade", "kill"]) == 0
+    assert cli.main(["brokers", "status"]) == 0

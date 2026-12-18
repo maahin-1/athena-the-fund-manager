@@ -38,7 +38,7 @@ _SECRET_MIN_LENGTH = 8  # a shorter value would also hide ordinary words
 _secret_cache: tuple[str, ...] | None = None
 
 # Tool modules ``load_all`` imports. Each module registers its tools on import.
-_TOOL_MODULES = ("t_status", "t_research", "t_backtest", "t_jobs", "t_dashboard")
+_TOOL_MODULES = ("t_status", "t_research", "t_backtest", "t_jobs", "t_dashboard", "t_trade")
 
 
 @dataclass(frozen=True)
