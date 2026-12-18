@@ -85,9 +85,15 @@ def test_clean_symbol():
     assert tools.clean_symbol(" sbin ") == "SBIN"
     assert tools.clean_symbol("M&M") == "M&M"
     assert tools.clean_symbol("BAJAJ-AUTO") == "BAJAJ-AUTO"
-    for bad in ("SBIN;rm", "", "A" * 21, "-X"):
+    for bad in ("SBIN;rm", "", "A" * 21, "-X", "AB\nC"):
         with pytest.raises(ValueError):
             tools.clean_symbol(bad)
+
+
+def test_clean_symbol_refuses_anything_that_is_not_text():
+    for bad in (None, 5, 1.5, b"SBIN", ["SBIN"], {"s": "SBIN"}):
+        with pytest.raises(ValueError, match="not a symbol"):
+            tools.clean_symbol(bad)  # type: ignore[arg-type]
 
 
 @pytest.fixture
@@ -129,6 +135,49 @@ def test_call_turns_known_errors_into_failures(clean_registry):
         res = tools.call(f"t_{type(exc).__name__}", {})
         assert res["ok"] is False
         assert res["error"] == str(exc)
+
+
+def test_call_catches_system_exit(clean_registry):
+    for code in (2, 0, None, "bye"):
+        def run(args, code=code):
+            raise SystemExit(code)
+
+        tools.register(_tool(f"exit_{code}", run))
+        res = tools.call(f"exit_{code}", {})
+        assert res["ok"] is False
+        assert res["error"] == f"the tool exited: {code}"
+        assert res["hint"]
+
+
+def test_call_hides_url_query_strings_in_errors(clean_registry):
+    from athena.contracts import AthenaError
+
+    cases = [
+        (OSError("GET https://api.example.com/v1/x?apikey=SECRET&b=2 failed"),
+         "GET https://api.example.com/v1/x?<redacted> failed"),
+        (ValueError("bad 'http://host/p?token=abc' here"), "bad 'http://host/p?<redacted>' here"),
+        (AthenaError("see https://h.io/a/b?x=1#frag then https://h.io/c?y=2"),
+         "see https://h.io/a/b?<redacted> then https://h.io/c?<redacted>"),
+        (OSError("Max retries exceeded with url: /quote?key=SECRET (Caused by X)"),
+         "Max retries exceeded with url: /quote?<redacted> (Caused by X)"),
+        (ValueError("no query https://host/path stays, and what? stays"), "no query https://host/path stays, and what? stays"),
+    ]
+    for i, (exc, expected) in enumerate(cases):
+        def run(args, exc=exc):
+            raise exc
+
+        tools.register(_tool(f"leak_{i}", run))
+        res = tools.call(f"leak_{i}", {})
+        assert res["error"] == expected
+        assert "SECRET" not in res["error"]
+
+
+def test_call_hides_a_query_string_in_a_system_exit_message(clean_registry):
+    def run(args):
+        raise SystemExit("https://h.io/x?key=SECRET")
+
+    tools.register(_tool("exit_url", run))
+    assert tools.call("exit_url", {})["error"] == "the tool exited: https://h.io/x?<redacted>"
 
 
 def test_call_runs_the_tool_and_unknown_name_fails(clean_registry):

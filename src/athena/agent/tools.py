@@ -5,6 +5,7 @@ offer is one ``Tool`` here, so the three front ends cannot drift apart.
 """
 from __future__ import annotations
 
+import importlib
 import re
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -15,7 +16,15 @@ from athena.contracts import AthenaError
 # Tool names that start with one of these become ``athena <group> <rest>``.
 GROUPED = ("jobs", "dashboard", "trade", "strategies", "brokers", "agents")
 
-_SYMBOL = re.compile(r"^[A-Z0-9][A-Z0-9&.-]{0,19}$")
+_SYMBOL = re.compile(r"[A-Z0-9][A-Z0-9&.-]{0,19}")
+
+# ``https://host/path?<query>`` and the path-only form that ``requests`` prints
+# (``with url: /path?<query>``).
+_URL_QUERY = re.compile(r"""([A-Za-z][A-Za-z0-9+.-]*://[^\s?'"]*)\?[^\s'"]*""")
+_REQUEST_PATH_QUERY = re.compile(r"""(\burl: [^\s?'"]*)\?[^\s'"]*""")
+
+# Tool modules ``load_all`` imports. Each module registers its tools on import.
+_TOOL_MODULES = ("t_status",)
 
 
 @dataclass(frozen=True)
@@ -56,6 +65,19 @@ def register(tool: Tool) -> Tool:
     return tool
 
 
+def _hide_queries(message: str) -> str:
+    """Replace every URL query string in ``message``: it can carry an API key."""
+    message = _URL_QUERY.sub(r"\1?<redacted>", message)
+    return _REQUEST_PATH_QUERY.sub(r"\1?<redacted>", message)
+
+
+def load_all() -> dict[str, Tool]:
+    """Import every tool module, which registers its tools, and return the registry."""
+    for module in _TOOL_MODULES:
+        importlib.import_module(f"athena.agent.{module}")
+    return REGISTRY
+
+
 def call(name: str, args: dict) -> dict:
     """Run one tool and always return an envelope, never raise."""
     tool = REGISTRY.get(name)
@@ -64,14 +86,18 @@ def call(name: str, args: dict) -> dict:
     try:
         return tool.run(args)
     except (AthenaError, ValueError, OSError) as exc:
-        return fail(str(exc), "check the arguments and try again")
+        return fail(_hide_queries(str(exc)), "check the arguments and try again")
+    except SystemExit as exc:  # a wrapped CLI main may call sys.exit
+        return fail(_hide_queries(f"the tool exited: {exc.code}"), "check the arguments and try again")
     except Exception as exc:  # noqa: BLE001 - the contract is that call never raises
         return fail(f"internal error: {type(exc).__name__}", "run with --text for details")
 
 
 def clean_symbol(text: str) -> str:
     """Normalise a ticker and refuse anything that is not shaped like one."""
+    if not isinstance(text, str):
+        raise ValueError(f"not a symbol: {text!r}")
     symbol = text.strip().upper()
-    if not _SYMBOL.match(symbol):
+    if not _SYMBOL.fullmatch(symbol):
         raise ValueError(f"not a symbol: {text!r}")
     return symbol
