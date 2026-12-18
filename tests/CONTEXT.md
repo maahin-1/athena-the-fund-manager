@@ -12,7 +12,8 @@ Offline pytest tests built on fakes and fixtures. No test calls a model or a bro
 | Dashboard fakes | `tests/dash_fakes.py` |
 | Filing fixtures | `tests/fund_fixtures.py`, `tests/fixtures/xbrl/`, `tests/fixtures/shp/` |
 | Golden cases | `tests/golden/` |
-| Model routing | `tests/test_llm_router.py` |
+| Model routing | `tests/test_llm_router.py` (skipped by the CI gate), `tests/test_llm_tiers.py` |
+| Dashboard launch address | `tests/test_dashboard_launch.py` |
 | Brokers and order safety | `tests/test_brokers.py`, `tests/test_brokers_live_gate.py` |
 | Backtests | `tests/test_backtest_engine.py`, `tests/test_backtest_cli.py` |
 | Data jobs | `tests/test_supervisor.py` |
@@ -36,4 +37,4 @@ From the repo root:
 - `python -m pytest -q -k backtest`
 - `python scripts/check_all.py --fast` (Python tests plus the formula golden check)
 
-Adding or removing a test changes the counts pinned in `ci/expected-counts.json`.
+Adding or removing a test changes the counts pinned in `ci/expected-counts.json`. The CI Python gate skips the modules listed in `docs/audit-2026-11-12/git-prep/verify/python-exclusions.json`; count only tests in modules not on that list, and put new tests in a module that is not on it.

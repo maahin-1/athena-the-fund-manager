@@ -32,22 +32,35 @@ every coding agent (Claude Code, Codex, Gemini, Hermes, Cursor, Copilot).
 - `python -m athena.cli SYMBOL` runs a full analysis (calls a model).
 - `python -m athena.backtest --help` lists the backtest rules, presets and options.
 - `python -m athena.ops.supervisor --list` shows the background data jobs.
-- `scripts/terminal.ps1` starts the terminal; add `-Fake` for deterministic
-  prices with no broker.
+- `scripts/terminal.ps1` (Windows PowerShell) runs until stopped, so start it as
+  a background process. It builds first (npm and cargo) and opens a browser.
+  Live mode also starts the background data-job supervisor (network; some jobs
+  call a model). `-Fake` uses made-up prices and starts no jobs.
 - An `athena` command and an MCP server that wrap these are coming.
 
 ## Models
 
 OpenRouter is the primary model provider; `OPENROUTER_API_KEY` alone is enough.
 NVIDIA NIM and OpenAI are fallbacks. Tiers and fallback order are set in
-`src/athena/llm/router.py`.
+`src/athena/llm/router.py`. OpenRouter model per tier:
+
+| Tier | OpenRouter model |
+|---|---|
+| cheap | google/gemma-4-26b-a4b-it:free |
+| mid | nvidia/nemotron-3-super-120b-a12b:free, then nvidia/nemotron-3-ultra-550b-a55b:free |
+| strong | nvidia/nemotron-3-ultra-550b-a55b:free |
+| judge | nvidia/nemotron-3-ultra-550b-a55b:free |
+
+All OpenRouter models are free tiers (`:free`), which have daily request caps; the judge's free-vs-paid choice is the owner's.
 
 ## Tests
 
+From the repo root, in PowerShell or bash:
+
 ```
 python -m pytest -q
-cd terminal; cargo test
-cd terminal\web; npx vitest run
+cargo test --manifest-path terminal/Cargo.toml
+npm --prefix terminal/web exec -- vitest run
 ```
 
 Expected counts are pinned in `ci/expected-counts.json`; change them in the same

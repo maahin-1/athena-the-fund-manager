@@ -14,11 +14,11 @@ Data files the CI gates read. The workflows are in `.github/workflows/`; the che
 | Repository content policy | `scripts/ci/check_repo_policy.py` |
 | Workflow policy checker | `scripts/ci/check_workflows.py` |
 
-When tests are added or removed, update `ci/expected-counts.json` in the same pull request and say why. An unexplained count change fails the gate. A new third-party action also needs `ci/workflow-policy.json` updated (owner review).
+When tests are added or removed, update `ci/expected-counts.json` in the same pull request and say why. An unexplained count change fails the gate. The gate counts only modules it runs: read `docs/audit-2026-11-12/git-prep/verify/python-exclusions.json` (the modules the Python gate skips) before you work out a new number. A new third-party action also needs `ci/workflow-policy.json` updated (owner review).
 
 ## Do not load
 
-- `docs/audit-2026-11-12/`: the audit and gate scripts the workflow calls; large and rarely needed.
+- `docs/audit-2026-11-12/`: the audit and gate scripts the workflow calls; large and rarely needed. The one file to open is `docs/audit-2026-11-12/git-prep/verify/python-exclusions.json`.
 - `ci/inherited-protected.sha256` contents: a hash list, nothing to read.
 - Environment files (see `AGENTS.md`).
 

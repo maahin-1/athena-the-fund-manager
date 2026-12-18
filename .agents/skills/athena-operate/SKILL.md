@@ -16,11 +16,11 @@ Athena is a free-data research desk and terminal for NSE stocks. It is research 
 | The rules, presets and options a backtest accepts | `python -m athena.backtest --help` | Nothing |
 | The background data jobs and when each last ran | `python -m athena.ops.supervisor --list` | Nothing; read-only |
 | Jobs and data gates checked | `python -m athena.ops check` | Nothing; read-only |
-| The terminal (prices, charts, options) | `scripts/terminal.ps1` | Angel One settings in the settings file |
-| The terminal with no broker | `scripts/terminal.ps1 -Fake` | Nothing; deterministic fake prices |
+| The terminal (prices, charts, options) (Windows PowerShell) | `scripts/terminal.ps1` | The npm and cargo toolchains; Angel One settings in the settings file |
+| The terminal with no broker (Windows PowerShell) | `scripts/terminal.ps1 -Fake` | The npm and cargo toolchains; no broker; made-up prices |
 | What brokers exist (paper desk) | `python -m athena.brokers brokers` | Nothing; places no order |
 
-Use `python -m athena.backtest --help` to get the real preset names before you pass `--preset`; do not guess one. The terminal listens on `http://127.0.0.1:8700` (add `-Port 8701` for another port) and stops with Ctrl+C. Only start it when the user asks, and only stop a process you started.
+Use `python -m athena.backtest --help` to get the real preset names before you pass `--preset`; do not guess one. `scripts/terminal.ps1` runs until stopped, so start it as a background process, never in the foreground of your own shell. It builds first (npm and cargo, which can take minutes) and opens a browser. The live mode also starts the background data-job supervisor (network, and some jobs call a model); `-Fake` uses made-up prices and starts no jobs. The terminal listens on `http://127.0.0.1:8700` (add `-Port 8701` for another port). Only start it when the user asks, and stop only a process you started, by its process id.
 
 ## What needs what
 

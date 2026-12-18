@@ -6,7 +6,7 @@ Standalone scripts run by hand from the repo root. Each opens with a docstring t
 
 | Task | Open |
 |---|---|
-| Start the terminal (real or fake feed) | `scripts/terminal.ps1` |
+| Start the terminal, real or fake feed (Windows PowerShell) | `scripts/terminal.ps1` |
 | Run every local check before a push | `scripts/check_all.py` |
 | Keep agents out of environment files | `scripts/block_env_access.py` |
 | CI policy checks | `scripts/ci/check_repo_policy.py`, `scripts/ci/check_workflows.py` |
@@ -26,7 +26,7 @@ Standalone scripts run by hand from the repo root. Each opens with a docstring t
 
 From the repo root:
 
-- `scripts/terminal.ps1 -Fake` (add `-Port 8701` for another port)
+- `scripts/terminal.ps1 -Fake` (Windows PowerShell; runs until stopped, so start it as a background process; builds first and opens a browser; add `-Port 8701` for another port)
 - `python scripts/check_all.py` (add `--fast` to skip Rust and web)
 - `python scripts/formula_golden.py --check`
 - `python scripts/ci/check_repo_policy.py`

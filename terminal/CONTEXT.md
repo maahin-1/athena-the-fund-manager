@@ -28,6 +28,8 @@ A local axum server (127.0.0.1 only) that holds the live price feed, serves the 
 
 ## Commands
 
-- From the repo root: `cd terminal; cargo test` (some tests start Python from the repo's `.venv`; the pinned count is in `ci/expected-counts.json`).
-- From the repo root: `cd terminal; cargo build --release`
-- From the repo root: `scripts/terminal.ps1 -Fake` builds what is stale and serves on `http://127.0.0.1:8700` with fake prices.
+From the repo root, in PowerShell or bash:
+
+- `cargo test --manifest-path terminal/Cargo.toml` (some tests start Python from the repo's `.venv`; the pinned count is in `ci/expected-counts.json`)
+- `cargo build --release --manifest-path terminal/Cargo.toml`
+- `scripts/terminal.ps1 -Fake` (Windows PowerShell): runs until stopped, so start it as a background process; it builds first (npm and cargo), opens a browser and serves on `http://127.0.0.1:8700` with made-up prices and no data jobs.
