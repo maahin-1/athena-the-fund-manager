@@ -60,7 +60,7 @@ From the repo root, in PowerShell or bash:
 ```
 python -m pytest -q
 cargo test --manifest-path terminal/Cargo.toml
-npm --prefix terminal/web exec -- vitest run
+npm --prefix terminal/web test
 ```
 
 Expected counts are pinned in `ci/expected-counts.json`; change them in the same

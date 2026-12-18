@@ -30,8 +30,8 @@ TypeScript and Vite page served by the Rust server: docked panels (dockview), ch
 From the repo root, in PowerShell or bash:
 
 - `npm --prefix terminal/web ci` (first time)
-- `npm --prefix terminal/web exec -- vitest run`
-- `npm --prefix terminal/web exec -- tsc --noEmit`
+- `npm --prefix terminal/web test`
+- `npm --prefix terminal/web exec -- tsc --noEmit -p terminal/web`
 - `npm --prefix terminal/web run build`
 - `npm --prefix terminal/web run e2e` (Playwright; slow, run when the page changed)
 - `python scripts/formula_golden.py --check` (formula fixtures match the Python engine)
