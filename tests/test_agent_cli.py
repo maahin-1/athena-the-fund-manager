@@ -1,8 +1,10 @@
 """The ``athena`` console command and the ``status`` tool."""
 from __future__ import annotations
 
+import io
 import json
 import socket
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -158,8 +160,13 @@ def test_render_text_is_indented_json_without_text_field():
 
 def test_text_output_survives_a_narrow_console(monkeypatch, capsys):
     monkeypatch.setitem(tools.REGISTRY, "demo_rupee", _fake("demo_rupee", lambda a: envelope.ok({"text": "price \u20b9100"})))
+    raw = io.BytesIO()
+    narrow = io.TextIOWrapper(raw, encoding="ascii", errors="strict", newline="\n", write_through=True)
+    monkeypatch.setattr(sys, "stdout", narrow)
+    with pytest.raises(UnicodeEncodeError):
+        print("\u20b9")  # the console really cannot show this
     assert cli.main(["--text", "demo_rupee"]) == 0
-    assert "100" in capsys.readouterr().out
+    assert raw.getvalue() == b"price ?100\n"
 
 
 # --- status -----------------------------------------------------------------
@@ -275,6 +282,7 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 def test_probe_dashboard_talks_to_localhost_only():
+    _Handler.seen_paths = []
     server = HTTPServer(("127.0.0.1", 0), _Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -299,6 +307,64 @@ def test_probe_dashboard_treats_an_error_status_as_down(monkeypatch):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_probe_dashboard_does_not_follow_redirects():
+    elsewhere = HTTPServer(("127.0.0.1", 0), _Handler)
+    _Handler.seen_paths = []
+
+    class Redirect(_Handler):
+        def do_GET(self):  # noqa: N802
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{elsewhere.server_address[1]}/api/status")
+            self.end_headers()
+
+    server = HTTPServer(("127.0.0.1", 0), Redirect)
+    for each in (server, elsewhere):
+        threading.Thread(target=each.serve_forever, daemon=True).start()
+    try:
+        assert t_status._probe_dashboard(server.server_address[1]) is False
+        assert _Handler.seen_paths == []  # the target of the redirect was never asked
+    finally:
+        for each in (server, elsewhere):
+            each.shutdown()
+            each.server_close()
+
+
+def test_status_shows_a_key_it_cannot_read_as_unknown(monkeypatch, quiet_status):
+    def broken(name, *a, **k):
+        if name == "NVIDIA_API_KEY":
+            raise PermissionError("settings file locked")
+        return "sk-secret"
+
+    monkeypatch.setattr(t_status, "read_setting", broken)
+    res = tools.call("status", {})
+    assert res["ok"] is True
+    assert res["data"]["keys"] == {"OPENROUTER_API_KEY": "set", "NVIDIA_API_KEY": "unknown", "OPENAI_API_KEY": "set"}
+
+
+def test_status_hides_query_strings_in_job_and_gate_text(monkeypatch, quiet_status, capsys):
+    row = {
+        "name": "fetch",
+        "state": "failed",
+        "last_error": "GET https://x/quote?apikey=SECRET failed; Max retries exceeded with url: /quote?apikey=SECRET (Caused by Y)",
+    }
+    monkeypatch.setattr(t_status, "all_status", lambda: [row])
+    monkeypatch.setattr(
+        t_status.gates,
+        "all_gates",
+        lambda now=None: [gates.Gate("prices_fresh", gates.WARN, "could not check: https://x/quote?apikey=SECRET")],
+    )
+    assert cli.main(["status"]) == 0
+    out = capsys.readouterr().out
+    assert "SECRET" not in out
+    data = json.loads(out)["data"]
+    assert "https://x/quote?<redacted>" in data["jobs"][0]["line"]
+    assert "with url: /quote?<redacted>" in data["jobs"][0]["line"]
+    assert data["data"][0]["line"] == "prices_fresh: could not check: https://x/quote?<redacted>"
+
+    assert cli.main(["--text", "status"]) == 0
+    assert "SECRET" not in capsys.readouterr().out
 
 
 def test_dunder_main_calls_cli_main(monkeypatch):

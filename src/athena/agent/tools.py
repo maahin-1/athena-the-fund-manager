@@ -65,7 +65,7 @@ def register(tool: Tool) -> Tool:
     return tool
 
 
-def _hide_queries(message: str) -> str:
+def hide_queries(message: str) -> str:
     """Replace every URL query string in ``message``: it can carry an API key."""
     message = _URL_QUERY.sub(r"\1?<redacted>", message)
     return _REQUEST_PATH_QUERY.sub(r"\1?<redacted>", message)
@@ -86,11 +86,13 @@ def call(name: str, args: dict) -> dict:
     try:
         return tool.run(args)
     except (AthenaError, ValueError, OSError) as exc:
-        return fail(_hide_queries(str(exc)), "check the arguments and try again")
+        return fail(hide_queries(str(exc)), "check the arguments and try again")
     except SystemExit as exc:  # a wrapped CLI main may call sys.exit
-        return fail(_hide_queries(f"the tool exited: {exc.code}"), "check the arguments and try again")
+        if exc.code in (None, 0):
+            return fail("the tool stopped without a result", "check the arguments and try again")
+        return fail(hide_queries(f"the tool exited: {exc.code}"), "check the arguments and try again")
     except Exception as exc:  # noqa: BLE001 - the contract is that call never raises
-        return fail(f"internal error: {type(exc).__name__}", "run with --text for details")
+        return fail(f"internal error: {type(exc).__name__}", "the error text is hidden; run the underlying python -m command to see it")
 
 
 def clean_symbol(text: str) -> str:

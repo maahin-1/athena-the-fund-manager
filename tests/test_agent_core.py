@@ -121,7 +121,8 @@ def test_call_never_raises(clean_registry):
     assert res["ok"] is False
     assert res["error"].startswith("internal error")
     assert "KeyError" in res["error"]
-    assert res["hint"] == "run with --text for details"
+    assert "--text" not in res["hint"]
+    assert "python -m" in res["hint"]
 
 
 def test_call_turns_known_errors_into_failures(clean_registry):
@@ -145,7 +146,10 @@ def test_call_catches_system_exit(clean_registry):
         tools.register(_tool(f"exit_{code}", run))
         res = tools.call(f"exit_{code}", {})
         assert res["ok"] is False
-        assert res["error"] == f"the tool exited: {code}"
+        if code in (0, None):
+            assert res["error"] == "the tool stopped without a result"
+        else:
+            assert res["error"] == f"the tool exited: {code}"
         assert res["hint"]
 
 
@@ -170,6 +174,12 @@ def test_call_hides_url_query_strings_in_errors(clean_registry):
         res = tools.call(f"leak_{i}", {})
         assert res["error"] == expected
         assert "SECRET" not in res["error"]
+
+
+def test_hide_queries_is_public_and_leaves_plain_text_alone():
+    assert tools.hide_queries("https://h/x?apikey=SECRET") == "https://h/x?<redacted>"
+    assert tools.hide_queries("with url: /quote?apikey=SECRET (x)") == "with url: /quote?<redacted> (x)"
+    assert tools.hide_queries("nothing to hide") == "nothing to hide"
 
 
 def test_call_hides_a_query_string_in_a_system_exit_message(clean_registry):
