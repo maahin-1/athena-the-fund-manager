@@ -197,6 +197,26 @@ def test_backtest_failure_with_empty_stdout_uses_stderr(monkeypatch):
     assert "boom at" in got["error"] and "SECRET" not in got["error"]
 
 
+def test_backtest_error_text_hides_every_secret_shape(monkeypatch):
+    monkeypatch.setattr(tools, "read_setting", lambda name, *a, **k: "sk-test-1234567890" if name == "NVIDIA_API_KEY" else "")
+    monkeypatch.setattr(tools, "_secret_cache", None)
+
+    def on_stderr(argv):
+        sys.stderr.write("refused: Bearer TOK12345 https://u:p@h.io/x token=abc123 sk-test-1234567890\n")
+        return 1
+
+    def on_stdout(argv):
+        print("failed with password=hunter22 and sk-test-1234567890")
+        return 1
+
+    for main in (on_stderr, on_stdout):
+        monkeypatch.setattr("athena.backtest.cli.main", main)
+        got = tools.call("backtest", {"symbol": "SBIN"})
+        assert got["ok"] is False
+        for leaked in ("TOK12345", "u:p@", "abc123", "hunter22", "sk-test-1234567890"):
+            assert leaked not in json.dumps(got), (main.__name__, leaked)
+
+
 # ---- strategies --------------------------------------------------------------------------------
 
 def test_strategies_list_names_presets():

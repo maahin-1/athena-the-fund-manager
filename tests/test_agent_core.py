@@ -209,3 +209,105 @@ def test_cli_path():
     assert _tool("jobs_status").cli_path == ["jobs", "status"]
     assert _tool("status").cli_path == ["status"]
     assert _tool("research_stock").cli_path == ["research_stock"]
+
+
+# ---- redaction ---------------------------------------------------------------------------------
+
+FAKE_KEY = "sk-test-1234567890"
+
+
+@pytest.fixture
+def configured_key(monkeypatch):
+    """A fake settings lookup that holds one key value, and the names it was asked for."""
+    asked: list[str] = []
+
+    def fake(name, *args, **kwargs):
+        asked.append(name)
+        return FAKE_KEY if name == "NVIDIA_API_KEY" else ""
+
+    monkeypatch.setattr(tools, "read_setting", fake)
+    monkeypatch.setattr(tools, "_secret_cache", None)
+    return asked
+
+
+def test_redact_hides_url_query_strings():
+    assert tools.redact("GET https://h/x?apikey=SECRET failed") == "GET https://h/x?<redacted> failed"
+    assert tools.redact("with url: /quote?key=SECRET (x)") == "with url: /quote?<redacted> (x)"
+    assert tools.redact("nothing to hide") == "nothing to hide"
+    assert tools.hide_queries("https://h/x?apikey=SECRET") == "https://h/x?<redacted>"
+
+
+def test_redact_hides_url_userinfo():
+    assert tools.redact("GET https://user:pass@host.io/p failed") == "GET https://<redacted>@host.io/p failed"
+    assert tools.redact("http://onlytoken@host.io") == "http://<redacted>@host.io"
+    assert tools.redact("https://u:p@h.io/a?k=1") == "https://<redacted>@h.io/a?<redacted>"
+    assert tools.redact("https://host.io/@name stays, and mail me@host.io stays") == "https://host.io/@name stays, and mail me@host.io stays"
+    assert tools.redact("https://u:p@ss@host.io/x") == "https://<redacted>@host.io/x"
+
+
+def test_redact_hides_bearer_tokens():
+    assert tools.redact("sent Authorization: Bearer abc.DEF-123_x= and failed") == "sent Authorization: Bearer <redacted> and failed"
+    assert tools.redact("header bearer  xyz789 end") == "header bearer <redacted> end"
+    assert tools.redact("Bearer <redacted>") == "Bearer <redacted>"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("api_key=abc123", "api_key=<redacted>"),
+        ("apikey: abc123 next", "apikey: <redacted> next"),
+        ("KEY = abc", "KEY = <redacted>"),
+        ("token=abc&x=1", "token=<redacted>&x=1"),
+        ("Secret: s3cr3t, then", "Secret: <redacted>, then"),
+        ("password='hunter 2' end", "password=<redacted> end"),
+        ('access_token="a b"', "access_token=<redacted>"),
+        ("OPENROUTER_API_KEY=sk-live-xyz", "OPENROUTER_API_KEY=<redacted>"),
+        ("{'api-key': 'abc'}", "{'api-key': <redacted>}"),
+        ("the key was not found", "the key was not found"),
+        ("monkey: 5 and keyboard: 6", "monkey: 5 and keyboard: 6"),
+        ("key=<redacted>", "key=<redacted>"),
+    ],
+)
+def test_redact_hides_key_value_pairs(text, expected):
+    assert tools.redact(text) == expected
+
+
+def test_redact_hides_the_configured_key_values_and_only_replaces_them(configured_key):
+    assert tools.redact(f"401 for {FAKE_KEY} on x, again {FAKE_KEY}") == "401 for <redacted> on x, again <redacted>"
+    assert sorted(set(configured_key)) == ["NVIDIA_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"]
+
+
+def test_redact_reads_the_settings_once_per_process(configured_key):
+    tools.redact("a")
+    tools.redact("b")
+    assert len(configured_key) == 3
+
+
+def test_redact_skips_values_shorter_than_eight_characters(monkeypatch):
+    monkeypatch.setattr(tools, "read_setting", lambda name, *a, **k: "short")
+    monkeypatch.setattr(tools, "_secret_cache", None)
+    assert tools.redact("a short value stays") == "a short value stays"
+
+
+def test_redact_survives_an_unreadable_settings_file(monkeypatch):
+    def broken(name, *a, **k):
+        raise PermissionError("locked")
+
+    monkeypatch.setattr(tools, "read_setting", broken)
+    monkeypatch.setattr(tools, "_secret_cache", None)
+    assert tools.redact("token=abc") == "token=<redacted>"
+
+
+def test_call_redacts_every_kind_in_error_text(clean_registry, configured_key):
+    from athena.contracts import AthenaError
+
+    text = f"bad {FAKE_KEY} via https://u:p@h.io/x?a=SECRET with Bearer TOK12345 and password=hunter22"
+    for i, exc in enumerate((AthenaError(text), ValueError(text), OSError(text), SystemExit(text))):
+        def run(args, exc=exc):
+            raise exc
+
+        tools.register(_tool(f"redact_{i}", run))
+        res = tools.call(f"redact_{i}", {})
+        assert res["ok"] is False
+        for leaked in (FAKE_KEY, "u:p", "SECRET", "TOK12345", "hunter22"):
+            assert leaked not in res["error"], (i, leaked)

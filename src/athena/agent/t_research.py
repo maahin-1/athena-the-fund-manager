@@ -17,7 +17,7 @@ import duckdb
 from athena.agent import tools
 from athena.agent.capture import as_data, run_main
 from athena.agent.envelope import fail, ok
-from athena.agent.tools import Param, Tool, clean_symbol, hide_queries, register
+from athena.agent.tools import Param, Tool, clean_symbol, redact, register
 from athena.contracts import UnknownInstrument
 from athena.fundamentals import page as fundamentals_page
 from athena.fundamentals import store as fundamentals_store
@@ -74,7 +74,7 @@ def _warehouse() -> Iterator[Any]:
     except duckdb.CatalogException as exc:  # a database built before this table existed
         raise _NoData(path, WAREHOUSE_FILL) from exc
     except duckdb.IOException as exc:  # held by a writer with no snapshot to fall back to
-        raise ValueError(f"the market warehouse cannot be opened right now: {hide_queries((str(exc).splitlines() or [''])[0])}") from exc
+        raise ValueError(f"the market warehouse cannot be opened right now: {redact((str(exc).splitlines() or [''])[0])}") from exc
 
 
 def _symbol(args: dict) -> str:
@@ -100,7 +100,7 @@ def _page(main: Callable[[Sequence[str]], int | None], argv: list[str], symbol: 
         return fail(f"the {what} page gave no usable answer for {symbol} (exit code {got.code})", f"run `python -m athena.{what}.page {symbol}` to see why")
     error = doc.get("error")
     if error:
-        text = hide_queries(str(error))
+        text = redact(str(error))
         if doc.get("busy"):  # a missing or locked store; the page reports it the same way
             return fail(text, f"if the store is missing, run `{fill}`; if it is busy, try again shortly")
         return fail(f"no {what} data for {symbol}: {text}", f"check the symbol with `{_search_hint(symbol)}`; statements are loaded by `{fill}`")
@@ -207,7 +207,7 @@ def _analyse(args: dict) -> dict:
     got = run_main(athena_cli.main, [symbol])
     if got.code == 0:
         return ok(as_data(got.out))
-    text = hide_queries(" ".join(got.out.split())[:300])
+    text = redact(" ".join(got.out.split())[:300])
     if got.code == 2:  # the analysis could not settle which instrument was meant
         return fail(f"{symbol} is not a known symbol, or is ambiguous: {text}", _search_hint(symbol))
     return fail(f"the analysis of {symbol} failed: {text}", f"check the symbol with `{_search_hint(symbol)}`")

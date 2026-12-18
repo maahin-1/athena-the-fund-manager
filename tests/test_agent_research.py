@@ -9,6 +9,7 @@ import json
 import sys
 from datetime import date, datetime, timezone
 
+import duckdb
 import pytest
 
 from athena.agent import cli, tools
@@ -424,6 +425,32 @@ def test_analyse_error_exit_is_a_failure(world, monkeypatch):
     monkeypatch.setattr("athena.cli.main", main)
     got = tools.call("analyse", {"symbol": "SBIN"})
     assert got["ok"] is False and "SECRET" not in json.dumps(got)
+
+
+def test_research_error_paths_hide_every_secret_shape(world, monkeypatch):
+    monkeypatch.setattr(tools, "read_setting", lambda name, *a, **k: "sk-test-1234567890" if name == "OPENROUTER_API_KEY" else "")
+    monkeypatch.setattr(tools, "_secret_cache", None)
+    leaks = ("TOK12345", "u:p@", "abc123", "hunter22", "sk-test-1234567890")
+
+    def analyse(argv):
+        print("error: Bearer TOK12345 via https://u:p@h.io/x token=abc123")
+        return 1
+
+    monkeypatch.setattr("athena.cli.main", analyse)
+    got = tools.call("analyse", {"symbol": "SBIN"})
+    assert got["ok"] is False and not any(leak in json.dumps(got) for leak in leaks)
+
+    doc = {"symbol": "SBIN", "basis": "consolidated", "error": "busy: password=hunter22 sk-test-1234567890", "busy": True}
+    _fake_fundamentals(monkeypatch, world, doc)
+    got = tools.call("fundamentals", {"symbol": "SBIN"})
+    assert got["ok"] is False and not any(leak in json.dumps(got) for leak in leaks)
+
+    def locked(*args, **kwargs):
+        raise duckdb.IOException("cannot open: Bearer TOK12345")
+
+    monkeypatch.setattr(market, "Warehouse", locked)
+    got = tools.call("screen", {})
+    assert got["ok"] is False and not any(leak in json.dumps(got) for leak in leaks)
 
 
 def test_the_command_prints_exactly_one_json_object(world, monkeypatch, capsys):

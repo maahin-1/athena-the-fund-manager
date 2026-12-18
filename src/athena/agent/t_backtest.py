@@ -15,7 +15,7 @@ from typing import Any
 
 from athena.agent.capture import run_main
 from athena.agent.envelope import fail, ok
-from athena.agent.tools import Param, Tool, clean_symbol, hide_queries, register
+from athena.agent.tools import Param, Tool, clean_symbol, redact, register
 from athena.strategies.describe import describe
 from athena.strategies.presets import PRESET_DATA, PRESETS
 
@@ -102,11 +102,11 @@ def _backtest(args: dict) -> dict:
     finally:
         if temp:
             Path(temp).unlink(missing_ok=True)
-    text = hide_queries(got.out.rstrip())
+    text = redact(got.out.rstrip())
     if got.code == 0:
         return ok({"text": text})
     # the command reports its errors on stdout; when it says nothing there, what it wrote to stderr is the reason
-    short = " ".join((text or hide_queries(got.err)).split())[:300]
+    short = " ".join((text or redact(got.err)).split())[:300]
     if got.code == 2:  # the name fits more than one instrument
         return fail(f"{symbol} could be more than one instrument: {short}", f"find the exact symbol with `athena search {symbol}`")
     return fail(f"the backtest of {symbol} failed: {short}", "check the symbol, the strategy and the years, then try again")

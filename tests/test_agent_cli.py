@@ -367,6 +367,25 @@ def test_status_hides_query_strings_in_job_and_gate_text(monkeypatch, quiet_stat
     assert "SECRET" not in capsys.readouterr().out
 
 
+def test_status_redacts_every_secret_shape_in_job_and_gate_text(monkeypatch, quiet_status, capsys):
+    monkeypatch.setattr(tools, "read_setting", lambda name, *a, **k: "sk-test-1234567890" if name == "OPENAI_API_KEY" else "")
+    monkeypatch.setattr(tools, "_secret_cache", None)
+    row = {"name": "fetch", "state": "failed", "last_error": "401 with Bearer TOK12345 and password=hunter22 using sk-test-1234567890"}
+    monkeypatch.setattr(t_status, "all_status", lambda: [row])
+    monkeypatch.setattr(
+        t_status.gates,
+        "all_gates",
+        lambda now=None: [gates.Gate("prices_fresh", gates.WARN, "could not check: https://u:p@h.io/x api_key=ZZTOP999")],
+    )
+    assert cli.main(["status"]) == 0
+    out = capsys.readouterr().out
+    for leaked in ("TOK12345", "hunter22", "sk-test-1234567890", "u:p@", "ZZTOP999"):
+        assert leaked not in out, leaked
+    data = json.loads(out)["data"]
+    assert "Bearer <redacted>" in data["jobs"][0]["line"]
+    assert data["data"][0]["line"] == "prices_fresh: could not check: https://<redacted>@h.io/x api_key=<redacted>"
+
+
 def test_dunder_main_calls_cli_main(monkeypatch):
     import runpy
 

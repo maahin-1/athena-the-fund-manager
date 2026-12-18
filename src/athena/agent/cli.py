@@ -110,7 +110,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         ns = parser.parse_args(argv)
     except _UsageError as exc:
-        print(dumps(fail(f"usage error: {exc}", "run `athena --help`, or `athena <command> --help`")))
+        print(dumps(fail(tools.redact(f"usage error: {exc}"),"run `athena --help`, or `athena <command> --help`")))
         return 2
     except SystemExit as exc:  # --help
         return exc.code if isinstance(exc.code, int) else 0

@@ -6,7 +6,7 @@ import urllib.request
 from datetime import datetime, timezone
 
 from athena.agent.envelope import ok
-from athena.agent.tools import Param, Tool, hide_queries, register
+from athena.agent.tools import Param, Tool, redact, register
 from athena.llm.envfile import read_setting
 from athena.ops import gates
 from athena.ops.cli import assess_job
@@ -49,8 +49,8 @@ def _jobs(now: datetime) -> list[dict]:
         out = []
         for row in rows:
             level, line = assess_job(row, now)
-            # A job's last error can quote a URL with an API key in its query string.
-            out.append({"name": hide_queries(str(row.get("name", "?"))), "level": level, "line": hide_queries(line)})
+            # A job's last error can quote a URL with an API key, or a key itself.
+            out.append({"name": redact(str(row.get("name", "?"))), "level": level, "line": redact(line)})
         return out
     except Exception as exc:  # noqa: BLE001 - one broken status file must not hide the rest of status
         return [{"name": "?", "level": gates.WARN, "line": f"could not read the job status files: {type(exc).__name__}"}]
@@ -59,7 +59,7 @@ def _jobs(now: datetime) -> list[dict]:
 def _data(now: datetime) -> list[dict]:
     """The same gates, in the same order, that ``python -m athena.ops check`` runs."""
     try:
-        return [{"level": gate.level, "line": hide_queries(f"{gate.name}: {gate.detail}")} for gate in gates.all_gates(now)]
+        return [{"level": gate.level, "line": redact(f"{gate.name}: {gate.detail}")} for gate in gates.all_gates(now)]
     except Exception as exc:  # noqa: BLE001
         return [{"level": gates.WARN, "line": f"could not run the data checks: {type(exc).__name__}"}]
 

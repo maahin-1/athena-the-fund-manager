@@ -12,6 +12,7 @@ from typing import Any, Callable
 
 from athena.agent.envelope import fail
 from athena.contracts import AthenaError
+from athena.llm.envfile import read_setting
 
 # Tool names that start with one of these become ``athena <group> <rest>``.
 GROUPED = ("jobs", "dashboard", "trade", "strategies", "brokers", "agents")
@@ -22,6 +23,19 @@ _SYMBOL = re.compile(r"[A-Z0-9][A-Z0-9&.-]{0,19}")
 # (``with url: /path?<query>``).
 _URL_QUERY = re.compile(r"""([A-Za-z][A-Za-z0-9+.-]*://[^\s?'"]*)\?[^\s'"]*""")
 _REQUEST_PATH_QUERY = re.compile(r"""(\burl: [^\s?'"]*)\?[^\s'"]*""")
+# ``https://user:pass@host``: everything between the scheme and the last ``@`` of the authority.
+_URL_USERINFO = re.compile(r"""(\b[A-Za-z][A-Za-z0-9+.-]*://)[^\s/?#'"]+@""")
+_BEARER = re.compile(r"""\b(Bearer)\s+[^\s'",;]+""", re.IGNORECASE)
+# ``name=value`` or ``name: value`` where the name ends in a secret word (``OPENAI_API_KEY``, ``access_token``).
+_SECRET_PAIR = re.compile(
+    r"""(?<![A-Za-z0-9])((?:[A-Za-z0-9]+[_-])*(?:api[_-]?key|access[_-]?token|key|token|secret|password))(["']?\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\s"'&,;]+)""",
+    re.IGNORECASE,
+)
+
+# The settings whose values are replaced wherever they turn up in error text.
+SECRET_SETTINGS = ("OPENROUTER_API_KEY", "NVIDIA_API_KEY", "OPENAI_API_KEY")
+_SECRET_MIN_LENGTH = 8  # a shorter value would also hide ordinary words
+_secret_cache: tuple[str, ...] | None = None
 
 # Tool modules ``load_all`` imports. Each module registers its tools on import.
 _TOOL_MODULES = ("t_status", "t_research", "t_backtest", "t_jobs", "t_dashboard")
@@ -71,6 +85,37 @@ def hide_queries(message: str) -> str:
     return _REQUEST_PATH_QUERY.sub(r"\1?<redacted>", message)
 
 
+def _configured_secrets() -> tuple[str, ...]:
+    """The values of the configured key settings, longest first. Read once per process, never shown."""
+    global _secret_cache
+    if _secret_cache is None:
+        found: set[str] = set()
+        for name in SECRET_SETTINGS:
+            try:
+                value = read_setting(name)
+            except Exception:  # noqa: BLE001 - an unreadable settings file must not break error text
+                continue
+            if isinstance(value, str) and len(value) >= _SECRET_MIN_LENGTH:
+                found.add(value)
+        _secret_cache = tuple(sorted(found, key=len, reverse=True))
+    return _secret_cache
+
+
+def redact(text: str) -> str:
+    """Hide anything in ``text`` that can be a credential, so error text is safe to return.
+
+    Covers the configured key values, the user and password of a URL, URL query strings,
+    ``Bearer`` tokens and ``key=value`` pairs for the usual secret names. It only replaces;
+    a key value is never printed or logged.
+    """
+    for secret in _configured_secrets():
+        text = text.replace(secret, "<redacted>")
+    text = _URL_USERINFO.sub(r"\1<redacted>@", text)
+    text = hide_queries(text)
+    text = _BEARER.sub(r"\1 <redacted>", text)
+    return _SECRET_PAIR.sub(r"\1\2<redacted>", text)
+
+
 def load_all() -> dict[str, Tool]:
     """Import every tool module, which registers its tools, and return the registry."""
     for module in _TOOL_MODULES:
@@ -86,11 +131,11 @@ def call(name: str, args: dict) -> dict:
     try:
         return tool.run(args)
     except (AthenaError, ValueError, OSError) as exc:
-        return fail(hide_queries(str(exc)), "check the arguments and try again")
+        return fail(redact(str(exc)), "check the arguments and try again")
     except SystemExit as exc:  # a wrapped CLI main may call sys.exit
         if exc.code in (None, 0):
             return fail("the tool stopped without a result", "check the arguments and try again")
-        return fail(hide_queries(f"the tool exited: {exc.code}"), "check the arguments and try again")
+        return fail(redact(f"the tool exited: {exc.code}"), "check the arguments and try again")
     except Exception as exc:  # noqa: BLE001 - the contract is that call never raises
         return fail(f"internal error: {type(exc).__name__}", "the error text is hidden; run the underlying python -m command to see it")
 
