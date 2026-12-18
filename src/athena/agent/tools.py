@@ -24,7 +24,7 @@ _URL_QUERY = re.compile(r"""([A-Za-z][A-Za-z0-9+.-]*://[^\s?'"]*)\?[^\s'"]*""")
 _REQUEST_PATH_QUERY = re.compile(r"""(\burl: [^\s?'"]*)\?[^\s'"]*""")
 
 # Tool modules ``load_all`` imports. Each module registers its tools on import.
-_TOOL_MODULES = ("t_status",)
+_TOOL_MODULES = ("t_status", "t_research")
 
 
 @dataclass(frozen=True)
