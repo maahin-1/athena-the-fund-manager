@@ -57,13 +57,14 @@ def _port_taken(port: int) -> bool:
         return False
 
 
-def _parse_tasklist(text: str) -> str | None:
-    """The image name from ``tasklist /FO CSV /NH`` output, or None when no process matched.
+def _parse_tasklist(text: str, pid: int) -> str | None:
+    """The image name of process ``pid`` from ``tasklist /FO CSV /NH`` output, or None.
 
-    A match is a CSV row whose first field is the image name; no match prints an INFO line.
+    A match is a CSV row ("image","pid",...) whose second field is exactly ``pid``; no match
+    prints an INFO line, and any other row is not the process asked about.
     """
     for row in csv.reader(text.splitlines()):
-        if row and not row[0].startswith("INFO:"):
+        if len(row) >= 2 and row[1].strip() == str(pid):
             return row[0]
     return None
 
@@ -80,7 +81,7 @@ def _image_name(pid: int) -> str | None:
         )
         if done.returncode != 0:
             raise OSError(f"tasklist failed (exit code {done.returncode})")
-        return _parse_tasklist(done.stdout)
+        return _parse_tasklist(done.stdout, pid)
     try:
         return Path(f"/proc/{pid}/comm").read_text(encoding="utf-8").strip() or None
     except FileNotFoundError:
@@ -98,9 +99,13 @@ def _is_terminal(image: str | None) -> bool:
 
 
 def _terminate(pid: int) -> None:
-    """End process ``pid`` (and, on Windows, the processes it started). Raises OSError if that did not work."""
+    """End process ``pid`` and only it. Raises OSError if that did not work.
+
+    No ``/T`` on Windows: the terminal's jobs supervisor exits by itself when its parent dies,
+    and a tree kill would end it mid-job (and could follow a stale parent link to a stranger).
+    """
     if _WINDOWS:
-        done = subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, text=True, timeout=_QUERY_SECONDS, check=False)
+        done = subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True, text=True, timeout=_QUERY_SECONDS, check=False)
         if done.returncode != 0:
             raise OSError(f"taskkill failed (exit code {done.returncode})")
         return
@@ -148,11 +153,6 @@ def dashboard_start(root: Path, fake: bool, port: int) -> dict:
     """Start the terminal in the background unless one already answers or the port is taken."""
     if t_status._probe_dashboard(port):
         return ok({"already_running": True})
-    if _port_taken(port):  # not Athena (the probe did not see it), so do not start a second server beside it
-        return fail(f"port {port} is in use", "something other than the Athena dashboard is listening there; stop it or pick another port with --port")
-    binary = binary_path(root)
-    if not binary.is_file():
-        return fail(f"the terminal is not built: {binary.relative_to(root).as_posix()} is missing", BUILD_HINT)
     try:
         earlier = _read_pid_file(root)
     except ValueError:  # an unreadable file names no process; the new one overwrites it
@@ -163,6 +163,11 @@ def dashboard_start(root: Path, fake: bool, port: int) -> dict:
             f"a dashboard started earlier (process {earlier['pid']}, port {earlier.get('port', '?')}) is still running but does not answer on port {port}",
             "check `athena dashboard status`, or end it with `athena dashboard stop`",
         )
+    if _port_taken(port):  # not Athena (the probe did not see it), so do not start a second server beside it
+        return fail(f"port {port} is in use", "something other than the Athena dashboard is listening there; stop it or pick another port with --port")
+    binary = binary_path(root)
+    if not binary.is_file():
+        return fail(f"the terminal is not built: {binary.relative_to(root).as_posix()} is missing", BUILD_HINT)
     stamp = datetime.now(timezone.utc)
     name = stamp.strftime("%Y%m%d-%H%M%S")
     command = [str(binary), "--port", str(port), "--web-dir", WEB_DIR]

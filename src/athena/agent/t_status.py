@@ -1,6 +1,7 @@
 """The ``status`` tool: is the dashboard up, how are the jobs, is the data fresh, which keys are set."""
 from __future__ import annotations
 
+import json
 import urllib.request
 from datetime import datetime, timezone
 
@@ -14,6 +15,7 @@ from athena.ops.jobs import all_status
 DEFAULT_PORT = 8700
 KEYS = ("OPENROUTER_API_KEY", "NVIDIA_API_KEY", "OPENAI_API_KEY")
 _PROBE_SECONDS = 2
+_PROBE_BODY_MAX = 65536
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -24,15 +26,19 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def _probe_dashboard(port: int) -> bool:
-    """True when the local dashboard answers ``/api/status``. Any error means it is not up.
+    """True when the local dashboard answers ``/api/status`` the way Athena does. Any error means it is not up.
 
     Loopback only: no proxy and no redirects, so the request cannot leave the machine.
-    A redirect answer counts as not up.
+    A redirect answer counts as not up. So does a 2xx from something else on that port:
+    Athena's answer is a JSON object with a ``feed`` key.
     """
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
     try:
         with opener.open(f"http://127.0.0.1:{port}/api/status", timeout=_PROBE_SECONDS) as reply:
-            return 200 <= reply.status < 300
+            if not 200 <= reply.status < 300:
+                return False
+            body = json.loads(reply.read(_PROBE_BODY_MAX))
+            return isinstance(body, dict) and "feed" in body
     except Exception:  # noqa: BLE001 - "not up" is an answer, not an error
         return False
 

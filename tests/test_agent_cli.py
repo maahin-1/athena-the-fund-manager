@@ -275,7 +275,7 @@ class _Handler(BaseHTTPRequestHandler):
         code = 200 if self.path == "/api/status" else 404
         self.send_response(code)
         self.end_headers()
-        self.wfile.write(b"{}")
+        self.wfile.write(b'{"clients": 1, "feed": "on", "live": true}')  # the shape Athena's /api/status has
 
     def log_message(self, *args):
         pass

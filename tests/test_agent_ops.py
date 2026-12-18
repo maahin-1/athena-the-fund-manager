@@ -1,14 +1,18 @@
 """The backtest, strategies, jobs and dashboard tools.
 
-Nothing here starts a process, opens a port, fetches prices or reads a real store: the
-wrapped backtest ``main``, ``subprocess.Popen``, the dashboard probe, the port check, the
-process lookup and the process kill are all fakes. A default fake for each one fails the
-test if it is reached without the test saying so.
+Nothing here starts a real process, fetches prices or reads the real jobs file or stores.
+The wrapped backtest ``main``, ``subprocess.Popen``, the dashboard probe, the port check,
+the process lookup and the process kill are fakes that record what they were asked and
+answer from the test's own state. The tests that check the Windows and POSIX commands
+replace ``subprocess.run`` and ``os.kill`` with recorders. One test opens a loopback
+server on a free port to try the real probe and port check against something that is not Athena.
 """
 from __future__ import annotations
 
 import json
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
@@ -111,8 +115,9 @@ def fake_backtest(monkeypatch):
 
     def main(argv):
         seen["argv"].append(list(argv))
-        if "--strategy" in argv:
-            path = Path(argv[argv.index("--strategy") + 1])
+        given = [item for item in argv if item.startswith("--strategy=")]
+        if given:
+            path = Path(given[0].removeprefix("--strategy="))
             seen["strategy"] = (path, path.read_text(encoding="utf-8") if path.exists() else None)
         print("SBIN trend: total return 12.5%")
         sys.stderr.write("a library warning\n")
@@ -153,7 +158,7 @@ def test_backtest_strategy_path_is_passed_as_given(fake_backtest, tmp_path):
     spec = tmp_path / "mine.json"
     spec.write_text("{}", encoding="utf-8")
     assert tools.call("backtest", {"symbol": "SBIN", "strategy": str(spec)})["ok"]
-    assert fake_backtest["argv"] == [["SBIN", "--strategy", str(spec)]]
+    assert fake_backtest["argv"] == [["SBIN", f"--strategy={spec}"]]
     assert spec.exists()  # the person's own file is left alone
 
 
@@ -179,6 +184,17 @@ def test_backtest_failure_and_ambiguity_become_failures(fake_backtest):
     fake_backtest["code"] = 2
     got = tools.call("backtest", {"symbol": "SBIN"})
     assert got["ok"] is False and "athena search SBIN" in got["hint"]
+
+
+def test_backtest_failure_with_empty_stdout_uses_stderr(monkeypatch):
+    def main(argv):
+        sys.stderr.write("boom at https://example.test/x?apikey=SECRET\n")
+        return 1
+
+    monkeypatch.setattr("athena.backtest.cli.main", main)
+    got = tools.call("backtest", {"symbol": "SBIN"})
+    assert got["ok"] is False
+    assert "boom at" in got["error"] and "SECRET" not in got["error"]
 
 
 # ---- strategies --------------------------------------------------------------------------------
@@ -232,9 +248,11 @@ def test_jobs_list_without_a_config_file_or_with_a_bad_one(tmp_path, monkeypatch
     assert prices["enabled"] is False and prices["every_hours"] == prices["default_every_hours"]
 
 
-def test_jobs_list_tool_runs_through_the_registry(monkeypatch):
+def test_jobs_list_tool_runs_through_the_registry(tmp_path, monkeypatch):
     monkeypatch.setattr(t_status, "_jobs", lambda now: [])
-    assert tools.call("jobs_list", {})["ok"] is True
+    monkeypatch.setattr(t_jobs, "REPO_ROOT", tmp_path)  # not the real .athena/jobs.json
+    got = tools.call("jobs_list", {})
+    assert got["ok"] is True and got["data"]["switches"]["present"] is False
 
 
 # ---- dashboard status and start ----------------------------------------------------------------
@@ -263,6 +281,47 @@ def test_dashboard_start_when_the_port_is_taken_by_something_else_starts_nothing
     assert got["ok"] is False and got["error"] == "port 8700 is in use"
     assert FakePopen.started == []
     assert not (tmp_path / t_dashboard.PID_FILE).exists()
+
+
+def test_dashboard_start_reports_our_own_slow_terminal_before_the_port_check(dash, tmp_path):
+    dash.taken = True  # our own terminal already holds the port but does not answer yet
+    _build(tmp_path)
+    _pid_file(tmp_path, pid=777)
+    dash.images[777] = "athena-terminal.exe"
+    got = t_dashboard.dashboard_start(tmp_path, False, 8700)
+    assert got["ok"] is False and "started earlier" in got["error"] and "in use" not in got["error"]
+    assert FakePopen.started == []
+
+
+def test_a_server_that_is_not_athena_means_the_port_is_in_use(tmp_path, monkeypatch):
+    """The real probe against a loopback server that answers 200 with JSON or HTML that is not Athena's."""
+    state = Dash()
+    FakePopen.started = []
+    monkeypatch.setattr(t_dashboard.subprocess, "Popen", FakePopen)
+    monkeypatch.setattr(t_dashboard, "_image_name", lambda pid: None)
+    _build(tmp_path)
+    for body in (b'{"hello": "world"}', b"<html><body>hi</body></html>", b"[1, 2]"):
+
+        class Other(BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Other)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        port = server.server_address[1]
+        try:
+            assert t_status._probe_dashboard(port) is False
+            got = t_dashboard.dashboard_start(tmp_path, False, port)  # real probe and real port check
+        finally:
+            server.shutdown()
+            server.server_close()
+        assert got["ok"] is False and got["error"] == f"port {port} is in use", body
+    assert FakePopen.started == [] and state.killed == []
 
 
 def test_dashboard_start_missing_binary_hint(dash, tmp_path):
@@ -401,9 +460,12 @@ def test_dashboard_stop_does_not_hide_a_failed_kill(dash, tmp_path, monkeypatch)
 # ---- the process lookup itself -----------------------------------------------------------------
 
 def test_parse_tasklist_reads_the_image_name_or_none():
-    assert t_dashboard._parse_tasklist('"athena-terminal.exe","4321","Console","1","52,000 K"\r\n') == "athena-terminal.exe"
-    assert t_dashboard._parse_tasklist("INFO: No tasks are running which match the specified criteria.\r\n") is None
-    assert t_dashboard._parse_tasklist("") is None
+    row = '"athena-terminal.exe","4321","Console","1","52,000 K"\r\n'
+    assert t_dashboard._parse_tasklist(row, 4321) == "athena-terminal.exe"
+    assert t_dashboard._parse_tasklist("INFO: No tasks are running which match the specified criteria.\r\n", 4321) is None
+    assert t_dashboard._parse_tasklist("", 4321) is None
+    assert t_dashboard._parse_tasklist(row, 432) is None  # a row for another process id is not the answer
+    assert t_dashboard._parse_tasklist("not csv at all", 4321) is None
 
 
 def test_image_name_asks_tasklist_without_a_shell_on_windows(monkeypatch):
@@ -431,7 +493,7 @@ def test_terminate_uses_taskkill_on_windows_and_a_signal_elsewhere(monkeypatch):
     monkeypatch.setattr(t_dashboard.os, "kill", lambda pid, sig: kills.append((pid, sig)))
     monkeypatch.setattr(t_dashboard, "_WINDOWS", True)
     t_dashboard._terminate(4321)
-    assert runs[0][0] == ["taskkill", "/PID", "4321", "/T", "/F"] and not runs[0][1].get("shell") and kills == []
+    assert runs[0][0] == ["taskkill", "/PID", "4321", "/F"] and not runs[0][1].get("shell") and kills == []
     monkeypatch.setattr(t_dashboard, "_WINDOWS", False)
     t_dashboard._terminate(4321)
     assert kills == [(4321, t_dashboard.signal.SIGTERM)] and len(runs) == 1

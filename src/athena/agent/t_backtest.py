@@ -93,7 +93,7 @@ def _backtest(args: dict) -> dict:
     try:
         if strategy:
             path, temp = _strategy_file(strategy)
-            argv += ["--strategy", path]
+            argv.append(f"--strategy={path}")  # one item, so a path that starts with "-" is still a value
         if years:
             argv += ["--years", str(years)]
         from athena.backtest import cli as backtest_cli  # heavy imports, only needed to run one
@@ -105,7 +105,8 @@ def _backtest(args: dict) -> dict:
     text = hide_queries(got.out.rstrip())
     if got.code == 0:
         return ok({"text": text})
-    short = " ".join(text.split())[:300]
+    # the command reports its errors on stdout; when it says nothing there, what it wrote to stderr is the reason
+    short = " ".join((text or hide_queries(got.err)).split())[:300]
     if got.code == 2:  # the name fits more than one instrument
         return fail(f"{symbol} could be more than one instrument: {short}", f"find the exact symbol with `athena search {symbol}`")
     return fail(f"the backtest of {symbol} failed: {short}", "check the symbol, the strategy and the years, then try again")

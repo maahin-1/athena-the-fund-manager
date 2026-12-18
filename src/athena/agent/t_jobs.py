@@ -50,7 +50,7 @@ register(
         name="jobs_list",
         summary="How the background data jobs are doing, and which the supervisor runs, how often, and which are switched off",
         params=(),
-        run=lambda args: jobs_list(),
+        run=lambda args: jobs_list(REPO_ROOT),
         read_only=True,
     )
 )
