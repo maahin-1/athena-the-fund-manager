@@ -35,33 +35,34 @@ PROVIDERS: dict[str, ProviderSpec] = {
     ),
 }
 
-# Tier -> models in fallback order. Checked on 5 Oct 2026; NVIDIA lists more models than an account
+# Tier -> models in fallback order. OpenRouter is the primary provider (owner, 18 Dec 2026), so it comes first in every tier;
+# NVIDIA NIM and OpenAI are the fallbacks behind it. Checked on 5 Oct 2026; NVIDIA lists more models than an account
 # can call, so the chain falls through on 404 and timeouts.
 HEALTH_PATH = Path(".athena") / "llm_health.json"  # models found unusable, shared by every process, each entry expiring after six hours
 
 TIERS: dict[str, tuple[tuple[str, str], ...]] = {
     "cheap": (
-        ("nvidia", "openai/gpt-oss-20b"),
         ("openrouter", "google/gemma-4-26b-a4b-it:free"),
+        ("nvidia", "openai/gpt-oss-20b"),
         ("openai", "gpt-5.4-nano"),
     ),
     "mid": (
-        ("nvidia", "nvidia/nemotron-3-super-120b-a12b"),
         ("openrouter", "nvidia/nemotron-3-super-120b-a12b:free"),
-        ("openai", "gpt-5.4-mini"),
         # added Oct 27, 2026: the super model answered 404 on NVIDIA and OpenRouter and the OpenAI account has no credits, so the tier had no model left; a 404 marks a model degraded and it is skipped
-        ("nvidia", "nvidia/nemotron-3-ultra-550b-a55b"),
         ("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"),
+        ("nvidia", "nvidia/nemotron-3-super-120b-a12b"),
+        ("nvidia", "nvidia/nemotron-3-ultra-550b-a55b"),
+        ("openai", "gpt-5.4-mini"),
     ),
     "strong": (
-        ("nvidia", "nvidia/nemotron-3-ultra-550b-a55b"),
         ("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"),
+        ("nvidia", "nvidia/nemotron-3-ultra-550b-a55b"),
         ("openai", "gpt-5.4-mini"),
     ),
 }
-# The judge reads one evidence sheet and a debate and writes a decision, so it is worth a paid model; the owner's OpenAI credits pay for it (23 Oct 2026: gpt-5.4 is below the pro models),
-# with the free strong tier behind it if OpenAI refuses. Its calls are counted and capped by `athena.llm.budget`.
-TIERS["judge"] = (("openai", "gpt-5.4"), ("nvidia", "nvidia/nemotron-3-ultra-550b-a55b"), ("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"))
+# The judge reads one evidence sheet and a debate and writes a decision. It now starts on OpenRouter (18 Dec 2026), with NVIDIA NIM next and the paid OpenAI model (23 Oct 2026: gpt-5.4 is below the pro models)
+# last, so it is only paid for if the others refuse. Its calls are counted and capped by `athena.llm.budget`.
+TIERS["judge"] = (("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"), ("nvidia", "nvidia/nemotron-3-ultra-550b-a55b"), ("openai", "gpt-5.4"))
 ROLE_TIERS = {"resolver": "cheap", "specialist": "mid", "judge": "judge", "reader": "cheap", "reader_retry": "mid"}  # reader: a question about a few passages of a long document; its retry after a failed quote check
 DEFAULT_TIER = "mid"
 TIMEOUTS_BEFORE_SKIP = 2  # calls in a row that time out before a model is skipped

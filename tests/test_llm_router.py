@@ -73,11 +73,11 @@ def test_build_router_uses_only_providers_with_keys(tmp_path):
     assert strong.names == ["nvidia:nvidia/nemotron-3-ultra-550b-a55b"]
 
 
-def test_build_router_with_all_keys_chains_nvidia_then_openrouter_then_openai(tmp_path):
+def test_build_router_with_all_keys_chains_openrouter_then_nvidia_then_openai(tmp_path):
     environ = {"NVIDIA_API_KEY": "k1", "OPENROUTER_API_KEY": "k2", "OPENAI_API_KEY": "k3"}
     router = build_router(env_file=tmp_path / "none.env", environ=environ)
     names = router.client_for("specialist").names
-    assert [n.split(":")[0] for n in names] == ["nvidia", "openrouter", "openai", "nvidia", "openrouter"]  # the last two are the strong model, added when the mid-tier model was withdrawn
+    assert [n.split(":")[0] for n in names] == ["openrouter", "openrouter", "nvidia", "nvidia", "openai"]  # OpenRouter is primary; the second of each pair is the strong model, added when the mid-tier model was withdrawn
 
 
 def test_build_router_without_any_key_raises(tmp_path):
