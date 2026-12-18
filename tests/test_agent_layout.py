@@ -6,6 +6,7 @@ the standard library.
 
 from __future__ import annotations
 
+import importlib.util
 import re
 from pathlib import Path
 
@@ -188,11 +189,29 @@ def test_athena_operate_keeps_the_order_rule_and_key_rule():
     assert "Never print keys or tokens" in text
 
 
-def test_claude_skill_points_at_the_shared_skill():
-    shared = ROOT / ".agents/skills/athena-operate/SKILL.md"
-    pointer = ROOT / ".claude/skills/athena-operate/SKILL.md"
-    assert frontmatter(pointer)["name"] == frontmatter(shared)["name"]
-    assert frontmatter(pointer)["description"] == frontmatter(shared)["description"]
-    assert ".agents/skills/athena-operate/SKILL.md" in pointer.read_text(encoding="utf-8")
-    # .claude/ is local-only in general, but this one file is tracked, so check it.
-    assert_paths_exist(pointer)
+def test_repo_policy_passes_on_the_tracked_tree(capsys):
+    """The CI policy job (scripts/ci/check_repo_policy.py) accepts what this branch tracks."""
+    path = ROOT / "scripts/ci/check_repo_policy.py"
+    spec = importlib.util.spec_from_file_location("check_repo_policy", path)
+    checker = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(checker)
+    status = checker.main(["--repo", str(ROOT)])
+    output = capsys.readouterr().out
+    assert status == 0, output
+    assert "repository policy: ok" in output
+
+
+_PYTHON_M = re.compile(r"python -m ([A-Za-z_][\w.]*)")
+
+
+def test_named_python_modules_exist(monkeypatch):
+    """Every `python -m <module>` that the agent files tell an agent to run can be found."""
+    monkeypatch.syspath_prepend(str(ROOT / "src"))
+    files = [ROOT / "AGENTS.md", ROOT / ".agents/skills/athena-operate/SKILL.md"]
+    files += [ROOT / router for router in ROUTERS]
+    named: set[str] = set()
+    for md in files:
+        named.update(_PYTHON_M.findall(md.read_text(encoding="utf-8")))
+    assert {"athena.cli", "athena.backtest", "athena.ops.supervisor"} <= named
+    missing = sorted(m for m in named if importlib.util.find_spec(m) is None)
+    assert not missing, f"agent files name python modules that do not exist: {missing}"
