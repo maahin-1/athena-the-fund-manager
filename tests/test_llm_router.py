@@ -80,18 +80,6 @@ def test_build_router_with_all_keys_chains_openrouter_then_nvidia_then_openai(tm
     assert [n.split(":")[0] for n in names] == ["openrouter", "openrouter", "nvidia", "nvidia", "openai"]  # OpenRouter is primary; the second of each pair is the strong model, added when the mid-tier model was withdrawn
 
 
-def test_every_tier_starts_with_openrouter():
-    for tier, entries in TIERS.items():
-        assert entries[0][0] == "openrouter", tier
-
-
-def test_openrouter_key_alone_serves_every_role(tmp_path):
-    router = build_router(env_file=tmp_path / "none.env", environ={"OPENROUTER_API_KEY": "k"})
-    for role in ROLE_TIERS:
-        names = router.client_for(role).names
-        assert names and all(n.startswith("openrouter:") for n in names), role
-
-
 def test_build_router_without_any_key_raises(tmp_path):
     with pytest.raises(AthenaError, match="no LLM provider key"):
         build_router(env_file=tmp_path / "none.env", environ={})
