@@ -112,10 +112,6 @@ def test_repo_paths_helper_reads_backticks():
     assert repo_paths(sample) == ["src/athena/", "README.md", "ci/x.json"]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="the athena-operate skill file arrives in Task 4; Task 4 removes this mark",
-)
 def test_agents_md_paths_exist():
     assert_paths_exist(ROOT / "AGENTS.md")
 
@@ -141,3 +137,62 @@ def test_each_context_file_is_a_small_router(rel):
     for heading in ("## Read for", "## Do not load", "## Commands"):
         assert heading in text, f"{rel} lacks {heading}"
     assert_paths_exist(path)
+
+
+def frontmatter(md: Path) -> dict[str, str]:
+    """Parse `key: value` lines between the first two `---` lines (no YAML library)."""
+    lines = md.read_text(encoding="utf-8").splitlines()
+    assert lines and lines[0].strip() == "---", f"{md} has no frontmatter"
+    end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
+    assert end is not None, f"{md} frontmatter is not closed"
+    fields: dict[str, str] = {}
+    for line in lines[1:end]:
+        if not line.strip():
+            continue
+        key, sep, value = line.partition(":")
+        assert sep, f"{md}: not a key: value line: {line!r}"
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        fields[key.strip()] = value
+    return fields
+
+
+SKILL_FILES = sorted((ROOT / ".agents" / "skills").glob("*/SKILL.md"))
+
+
+def test_skills_follow_the_agent_skills_format():
+    assert SKILL_FILES, "no skills under .agents/skills/"
+    assert (ROOT / ".agents/skills/athena-operate/SKILL.md") in SKILL_FILES
+    for path in SKILL_FILES:
+        fields = frontmatter(path)
+        assert fields.get("name") == path.parent.name, path
+        description = fields.get("description", "")
+        assert 1 <= len(description) <= 1024, path
+        assert_paths_exist(path)
+
+
+def test_athena_operate_description_says_when_to_use_it():
+    description = frontmatter(ROOT / ".agents/skills/athena-operate/SKILL.md")["description"]
+    assert len(description) < 400
+    assert description.startswith("Use when")
+
+
+def test_athena_operate_keeps_the_order_rule_and_key_rule():
+    text = _collapse((ROOT / ".agents/skills/athena-operate/SKILL.md").read_text(encoding="utf-8"))
+    assert "No agent sends a real order" in text
+    assert (
+        "Real orders need live mode set by a person, a pinned limits file and the "
+        "order typed back at a console by that person."
+    ) in text
+    assert "Never print keys or tokens" in text
+
+
+def test_claude_skill_points_at_the_shared_skill():
+    shared = ROOT / ".agents/skills/athena-operate/SKILL.md"
+    pointer = ROOT / ".claude/skills/athena-operate/SKILL.md"
+    assert frontmatter(pointer)["name"] == frontmatter(shared)["name"]
+    assert frontmatter(pointer)["description"] == frontmatter(shared)["description"]
+    assert ".agents/skills/athena-operate/SKILL.md" in pointer.read_text(encoding="utf-8")
+    # .claude/ is local-only in general, but this one file is tracked, so check it.
+    assert_paths_exist(pointer)

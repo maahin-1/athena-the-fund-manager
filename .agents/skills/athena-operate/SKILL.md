@@ -1,0 +1,45 @@
+---
+name: athena-operate
+description: Use when the user asks to analyse an NSE stock, run a backtest, check the background data jobs, start or stop the Athena terminal, or asks what Athena can do. Gives the current command for each, what needs a model key or the running terminal, and the safety rules.
+---
+
+# Operate Athena
+
+Athena is a free-data research desk and terminal for NSE stocks. It is research output, not investment advice. Run every command from the repository root. Read `AGENTS.md` first for the access policy; this skill adds the commands.
+
+## What you can do
+
+| The user wants | Run | Needs |
+|---|---|---|
+| A full analysis of one stock | `python -m athena.cli SBIN` | A model key; this calls a model |
+| A backtest of rules or strategies on one stock | `python -m athena.backtest SBIN --preset <name> --years 5` | Network for prices; no model, no key |
+| The rules, presets and options a backtest accepts | `python -m athena.backtest --help` | Nothing |
+| The background data jobs and when each last ran | `python -m athena.ops.supervisor --list` | Nothing; read-only |
+| Jobs and data gates checked | `python -m athena.ops check` | Nothing; read-only |
+| The terminal (prices, charts, options) | `scripts/terminal.ps1` | Angel One settings in the settings file |
+| The terminal with no broker | `scripts/terminal.ps1 -Fake` | Nothing; deterministic fake prices |
+| What brokers exist (paper desk) | `python -m athena.brokers brokers` | Nothing; places no order |
+
+Use `python -m athena.backtest --help` to get the real preset names before you pass `--preset`; do not guess one. The terminal listens on `http://127.0.0.1:8700` (add `-Port 8701` for another port) and stops with Ctrl+C. Only start it when the user asks, and only stop a process you started.
+
+## What needs what
+
+- The terminal running: only the browser screens. The commands above run without it.
+- A model key: only `python -m athena.cli SYMBOL`. OpenRouter is the primary provider and `OPENROUTER_API_KEY` alone is enough; NVIDIA NIM and OpenAI are fallbacks. Tiers and fallback order are in `src/athena/llm/router.py`. Run it only when the user asks for a fresh analysis or verdict. Tests and CI never call a model.
+- A broker: only the real terminal feed. `-Fake` and the paper desk need none.
+
+## Safety
+
+- No agent sends a real order. Real orders need live mode set by a person, a pinned limits file and the order typed back at a console by that person.
+- Never print keys or tokens.
+- Everything binds to `127.0.0.1`.
+- Do not read, search within, edit or print environment files at any depth (see `AGENTS.md`).
+- A fix applies to every symbol, never to one ticker.
+
+## Where to look next
+
+- `src/athena/CONTEXT.md`: which sub-package holds backtests, valuation, brokers and data jobs.
+- `scripts/CONTEXT.md`: launch and check scripts.
+- `AGENTS.md`: test commands and the access policy.
+
+An `athena` command and an MCP server that wrap these commands are coming; until they exist, use the commands above.
