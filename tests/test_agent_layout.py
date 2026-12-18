@@ -120,13 +120,24 @@ def test_agents_md_paths_exist():
     assert_paths_exist(ROOT / "AGENTS.md")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="the six CONTEXT.md routers arrive in Task 3; Task 3 removes this mark",
-)
 def test_agents_md_names_the_routers():
     text = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
     for router in ROUTERS:
         assert f"`{router}`" in text, router
     for router in ROUTERS:
         assert (ROOT / router).exists(), router
+
+
+CONTEXT_FILES = ROUTERS
+
+
+@pytest.mark.parametrize("rel", CONTEXT_FILES)
+def test_each_context_file_is_a_small_router(rel):
+    path = ROOT / rel
+    assert path.exists(), rel
+    text = path.read_text(encoding="utf-8")
+    assert tokens(text) <= 500, f"{rel} is {tokens(text)} tokens"
+    assert text.startswith("# "), rel
+    for heading in ("## Read for", "## Do not load", "## Commands"):
+        assert heading in text, f"{rel} lacks {heading}"
+    assert_paths_exist(path)
