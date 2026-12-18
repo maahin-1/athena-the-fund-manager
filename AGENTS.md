@@ -1,4 +1,11 @@
-# Assistant access policy
+# Athena
+
+Athena is a free-data research desk and terminal for NSE stocks: a Python
+research app (`src/athena/`) and a Rust and TypeScript terminal (`terminal/`).
+It is research output, not investment advice. This file is the entry point for
+every coding agent (Claude Code, Codex, Gemini, Hermes, Cursor, Copilot).
+
+## Access policy
 
 - Do not read, search within, edit, create, delete, copy, or print environment
   files: `.env`, `.env.*` (including templates/examples), `*.env`, and `.envrc`,
@@ -6,9 +13,52 @@
 - Scope reads to named source files. Every shell content search must include
   `--glob '!**/.env*' --glob '!**/*.env' --glob '!**/.envrc'` when using `rg`.
   Do not use broad file reads, wildcard reads, or scripts to bypass this policy.
-- Do not make live LLM calls during the November 12 audit; credentials are
-  exhausted. Offline fakes and public repository reads are fine.
+- Live model calls only when the user asks for a fresh analysis or verdict; tests and CI never call a model.
 - `scripts/block_env_access.py` enforces common Claude Code tool paths through
   the local `.claude/settings.json` PreToolUse registration.
   Codex follows this instruction file; the Claude hook does not intercept Codex
   tools. Neither mechanism is an operating-system file sandbox.
+
+## Safety
+
+- No agent sends a real order. Real orders need live mode set by a person, a
+  pinned limits file and the order typed at a console.
+- Never print keys or tokens.
+- Everything binds to `127.0.0.1`.
+- A fix applies to every symbol, never to one ticker.
+
+## Run things
+
+- `python -m athena.cli SYMBOL` runs a full analysis (calls a model).
+- `python -m athena.backtest --help` lists the backtest rules, presets and options.
+- `python -m athena.ops.supervisor --list` shows the background data jobs.
+- `scripts/terminal.ps1` starts the terminal; add `-Fake` for deterministic
+  prices with no broker.
+- An `athena` command and an MCP server that wrap these are coming.
+
+## Models
+
+OpenRouter is the primary model provider; `OPENROUTER_API_KEY` alone is enough.
+NVIDIA NIM and OpenAI are fallbacks. Tiers and fallback order are set in
+`src/athena/llm/router.py`.
+
+## Tests
+
+```
+python -m pytest -q
+cd terminal; cargo test
+cd terminal\web; npx vitest run
+```
+
+Expected counts are pinned in `ci/expected-counts.json`; change them in the same
+commit that adds or removes tests.
+
+## Where to go
+
+- `src/athena/CONTEXT.md`: the Python package.
+- `terminal/CONTEXT.md`: the Rust terminal server.
+- `terminal/web/CONTEXT.md`: the web front end.
+- `tests/CONTEXT.md`: the Python tests.
+- `ci/CONTEXT.md`: CI and the pinned counts.
+- `scripts/CONTEXT.md`: launch and maintenance scripts.
+- `.agents/skills/athena-operate/SKILL.md`: how to operate Athena as an agent.
