@@ -137,7 +137,8 @@ def test_fundamentals_returns_page_json(world, monkeypatch, capsys):
     got = tools.call("fundamentals", {"symbol": " sbin ", "basis": "standalone"})
     assert got["ok"] is True
     assert got["data"]["key"][0]["label"] == "ROE %"
-    assert world.calls == [("fundamentals", ["SBIN", "--basis", "standalone"])]
+    store = str(fundamentals_store.DEFAULT_PATH)  # the path that was checked is the path the page is told to read
+    assert world.calls == [("fundamentals", ["SBIN", "--basis", "standalone", "--store", store])]
     shown = capsys.readouterr()
     assert shown.out == "" and shown.err == ""  # nothing the page wrote reached the console
 
@@ -145,7 +146,7 @@ def test_fundamentals_returns_page_json(world, monkeypatch, capsys):
 def test_fundamentals_defaults_to_consolidated(world, monkeypatch):
     _fake_fundamentals(monkeypatch, world)
     assert tools.call("fundamentals", {"symbol": "SBIN"})["ok"] is True
-    assert world.calls[0][1] == ["SBIN", "--basis", "consolidated"]
+    assert world.calls[0][1][:3] == ["SBIN", "--basis", "consolidated"]
 
 
 def test_fundamentals_refuses_an_unknown_basis(world, monkeypatch):
@@ -180,7 +181,8 @@ def test_valuation_returns_page_json(world, monkeypatch):
     _fake_valuation(monkeypatch, world)
     got = tools.call("valuation", {"symbol": "SBIN"})
     assert got["ok"] is True and got["data"]["base"] == 780.0
-    assert world.calls == [("valuation", ["SBIN"])]
+    expected = ["SBIN", "--store", str(fundamentals_store.DEFAULT_PATH), "--reference", str(reference_store.DEFAULT_PATH)]
+    assert world.calls == [("valuation", expected)]
 
 
 def test_valuation_that_cannot_value_the_company_is_still_an_answer(world, monkeypatch):
@@ -230,6 +232,15 @@ def test_verdict_fresh_is_marked_model_calling_and_runs_the_cli_once(world, monk
     assert got["data"]["close"] == 812.5
     assert world.calls == [("verdict_cli", ["--symbol", "SBIN"])]
     assert capsys.readouterr().out == ""  # the CLI's own printout was captured
+
+
+def test_verdict_fresh_null_counts_as_false(world, monkeypatch):
+    world.verdicts["SBIN"] = _row()
+    _fake_verdict_cli(monkeypatch, world)
+    got = tools.call("verdict", {"symbol": "SBIN", "fresh": None})
+    assert got["ok"] is True and "fresh" not in got["data"]
+    assert world.calls == []  # no model call
+    assert tools.call("verdict", {"symbol": "SBIN", "fresh": "yes"})["ok"] is False
 
 
 def test_verdict_fresh_that_stores_nothing_is_a_failure(world, monkeypatch):
@@ -282,6 +293,18 @@ def test_research_for_an_unknown_symbol_is_a_failure_with_a_search_hint(world, m
     assert "athena search NOTASTOCK" in got["hint"]
 
 
+def test_research_on_a_fresh_clone_names_every_fill_command(world, monkeypatch):
+    _no_call_made(monkeypatch, world)
+    for module in (fundamentals_store, reference_store, market):
+        module.DEFAULT_PATH.unlink()
+    got = tools.call("research", {"symbol": "SBIN"})
+    assert got["ok"] is False
+    for command in ("python -m athena.fundamentals.ingest", "python -m athena.reference load", "python -m athena.warehouse.build"):
+        assert command in got["hint"], command
+    assert got["hint"].count("python -m athena.fundamentals.ingest") == 1  # shared hints are not repeated
+    assert world.calls == []
+
+
 @pytest.mark.parametrize("name", ["fundamentals", "valuation", "verdict", "research", "analyse"])
 def test_bad_symbol_refused_before_any_call(world, monkeypatch, name):
     _no_call_made(monkeypatch, world)
@@ -309,6 +332,16 @@ def test_missing_store_gives_hint(world, monkeypatch):
         assert got["error"].startswith("no data yet: ") and str(market.DEFAULT_PATH) in got["error"], name
         assert got["hint"] == "python -m athena.warehouse.build", name
     assert world.calls == [] and world.opened == []
+
+
+def test_only_the_reference_store_missing_stops_valuation_on_the_reference_check(world, monkeypatch):
+    _no_call_made(monkeypatch, world)
+    reference_store.DEFAULT_PATH.unlink()
+    got = tools.call("valuation", {"symbol": "SBIN"})
+    assert got["ok"] is False
+    assert str(reference_store.DEFAULT_PATH) in got["error"]
+    assert got["hint"] == "python -m athena.reference load"
+    assert world.calls == []
 
 
 def test_a_library_file_not_found_error_becomes_no_data_yet(world, monkeypatch):
@@ -367,7 +400,8 @@ def test_analyse_returns_the_report_text(world, monkeypatch, capsys):
 
     monkeypatch.setattr("athena.cli.main", main)
     got = tools.call("analyse", {"symbol": "sbin"})
-    assert got == {**got, "ok": True, "data": {"text": "SBIN: a fresh analysis"}}
+    assert got["ok"] is True
+    assert got["data"] == {"text": "SBIN: a fresh analysis"}
     assert world.calls == [("analyse", ["SBIN"])]
     assert capsys.readouterr().out == ""
 

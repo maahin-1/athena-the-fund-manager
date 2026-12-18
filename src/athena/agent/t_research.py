@@ -74,7 +74,7 @@ def _warehouse() -> Iterator[Any]:
     except duckdb.CatalogException as exc:  # a database built before this table existed
         raise _NoData(path, WAREHOUSE_FILL) from exc
     except duckdb.IOException as exc:  # held by a writer with no snapshot to fall back to
-        raise ValueError(f"the market warehouse cannot be opened right now: {hide_queries(str(exc).splitlines()[0])}") from exc
+        raise ValueError(f"the market warehouse cannot be opened right now: {hide_queries((str(exc).splitlines() or [''])[0])}") from exc
 
 
 def _symbol(args: dict) -> str:
@@ -118,14 +118,18 @@ def _fundamentals(args: dict) -> dict:
     symbol = _symbol(args)
     basis = _basis(args)
     _need(fundamentals_store.DEFAULT_PATH, FUNDAMENTALS_FILL)
-    return _page(fundamentals_page.main, [symbol, "--basis", basis], symbol, "fundamentals", FUNDAMENTALS_FILL)
+    store = fundamentals_store.DEFAULT_PATH
+    _need(store, FUNDAMENTALS_FILL)
+    return _page(fundamentals_page.main, [symbol, "--basis", basis, "--store", str(store)], symbol, "fundamentals", FUNDAMENTALS_FILL)
 
 
 def _valuation(args: dict) -> dict:
     symbol = _symbol(args)
-    _need(fundamentals_store.DEFAULT_PATH, FUNDAMENTALS_FILL)
-    _need(reference_store.DEFAULT_PATH, REFERENCE_FILL)
-    return _page(valuation_page.main, [symbol], symbol, "valuation", FUNDAMENTALS_FILL)
+    store, reference = fundamentals_store.DEFAULT_PATH, reference_store.DEFAULT_PATH
+    missing = [(path, fill) for path, fill in ((store, FUNDAMENTALS_FILL), (reference, REFERENCE_FILL)) if not Path(path).exists()]
+    if missing:  # name every store that is absent, so one fix is not followed by a second surprise
+        raise _NoData(" and ".join(str(path) for path, _ in missing), "; ".join(fill for _, fill in missing))
+    return _page(valuation_page.main, [symbol, "--store", str(store), "--reference", str(reference)], symbol, "valuation", FUNDAMENTALS_FILL)
 
 
 def _iso(value: Any) -> Any:
@@ -154,7 +158,9 @@ def _stored_verdict(symbol: str) -> dict:
 
 def _verdict(args: dict) -> dict:
     symbol = _symbol(args)
-    fresh = args.get("fresh", False)
+    fresh = args.get("fresh")
+    if fresh is None:  # an MCP client may send null for an option it leaves out
+        fresh = False
     if not isinstance(fresh, bool):
         raise ValueError(f"fresh must be true or false, got {fresh!r}")
     if not fresh:
@@ -177,6 +183,7 @@ def _research(args: dict) -> dict:
     symbol = _symbol(args)
     parts: dict[str, Any] = {}
     errors: list[str] = []
+    hints: list[str] = []
     for name in ("fundamentals", "valuation", "verdict"):
         got = tools.call(name, {"symbol": symbol})  # never raises; one broken store does not hide the rest
         if got.get("ok"):
@@ -184,8 +191,12 @@ def _research(args: dict) -> dict:
         else:
             parts[name] = {"error": got.get("error", ""), **({"hint": got["hint"]} if got.get("hint") else {})}
             errors.append(f"{name}: {got.get('error', '')}")
+            for piece in (got.get("hint") or "").split("; "):  # a part's hint can itself hold several commands
+                if piece and piece not in hints:
+                    hints.append(piece)
     if len(errors) == len(parts):
-        return fail(f"nothing found for {symbol} ({'; '.join(errors)})", f"check the symbol with `{_search_hint(symbol)}`, then load the data named in each hint")
+        # the parts' own hints carry the fill commands, which is what a fresh clone needs
+        return fail(f"nothing found for {symbol} ({'; '.join(errors)})", "; ".join(hints) or _search_hint(symbol))
     return ok(parts)
 
 
