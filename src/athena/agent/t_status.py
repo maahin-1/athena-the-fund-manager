@@ -69,10 +69,18 @@ def _keys() -> dict[str, str]:
     return out
 
 
-def _run(args: dict) -> dict:
-    port = args.get("port", DEFAULT_PORT)
+def valid_port(args: dict) -> int:
+    """The ``port`` argument (the default when absent or null), or a ValueError."""
+    port = args.get("port")
+    if port is None:  # an MCP client may send null for an option it leaves out
+        port = DEFAULT_PORT
     if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
         raise ValueError(f"port must be a whole number from 1 to 65535, got {port!r}")
+    return port
+
+
+def _run(args: dict) -> dict:
+    port = valid_port(args)
     now = datetime.now(timezone.utc)
     return ok(
         {
