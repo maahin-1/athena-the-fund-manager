@@ -1,0 +1,152 @@
+"""The agent envelope, captured runs and the shared tool registry."""
+from __future__ import annotations
+
+import json
+from datetime import datetime
+
+import pytest
+
+from athena.agent import capture, envelope, tools
+
+
+def test_ok_and_fail_shapes():
+    res = envelope.ok({"a": 1})
+    assert set(res) == {"ok", "data", "as_of"}
+    assert res["ok"] is True
+    assert res["data"] == {"a": 1}
+    datetime.fromisoformat(res["as_of"])
+    assert envelope.fail("x", "y") == {"ok": False, "error": "x", "hint": "y"}
+    assert envelope.fail("x") == {"ok": False, "error": "x", "hint": ""}
+
+
+def test_dumps_is_ascii_and_nan_safe():
+    text = envelope.dumps(envelope.ok({"n": float("nan"), "i": float("inf"), "s": "₹", "l": [float("-inf")]}))
+    assert all(ord(ch) < 128 for ch in text)
+    back = json.loads(text)
+    assert back["data"]["n"] is None
+    assert back["data"]["i"] is None
+    assert back["data"]["l"] == [None]
+    assert back["data"]["s"] == "₹"
+
+
+def test_run_main_captures_stdout_and_exit():
+    def good(argv):
+        print('{"x": 1}')
+        return 0
+
+    got = capture.run_main(good, [])
+    assert got == capture.Captured(0, '{"x": 1}\n', "")
+
+    def exits(argv):
+        raise SystemExit(2)
+
+    assert capture.run_main(exits, []).code == 2
+
+    def exits_none(argv):
+        raise SystemExit(None)
+
+    assert capture.run_main(exits_none, []).code == 0
+
+    def noisy(argv):
+        import sys
+
+        print("out")
+        print("err", file=sys.stderr)
+
+    got = capture.run_main(noisy, ["a"])
+    assert (got.code, got.out, got.err) == (0, "out\n", "err\n")
+
+
+def test_run_main_passes_argv_and_propagates_errors():
+    seen = []
+
+    def main(argv):
+        seen.append(list(argv))
+        return 3
+
+    assert capture.run_main(main, ("a", "b")).code == 3
+    assert seen == [["a", "b"]]
+
+    def boom(argv):
+        raise RuntimeError("x")
+
+    with pytest.raises(RuntimeError):
+        capture.run_main(boom, [])
+
+
+def test_as_data_json_or_text():
+    assert capture.as_data('{"a": [1, 2]}\n') == {"a": [1, 2]}
+    assert capture.as_data("[1]") == [1]
+    assert capture.as_data("hello\nworld\n\n") == {"text": "hello\nworld"}
+    assert capture.as_data("") == {"text": ""}
+
+
+def test_clean_symbol():
+    assert tools.clean_symbol(" sbin ") == "SBIN"
+    assert tools.clean_symbol("M&M") == "M&M"
+    assert tools.clean_symbol("BAJAJ-AUTO") == "BAJAJ-AUTO"
+    for bad in ("SBIN;rm", "", "A" * 21, "-X"):
+        with pytest.raises(ValueError):
+            tools.clean_symbol(bad)
+
+
+@pytest.fixture
+def clean_registry(monkeypatch):
+    monkeypatch.setattr(tools, "REGISTRY", {})
+    return tools.REGISTRY
+
+
+def _tool(name="demo", run=None):
+    return tools.Tool(
+        name=name,
+        summary="s",
+        params=(tools.Param("symbol", str, "a symbol"),),
+        run=run or (lambda args: envelope.ok(args)),
+        read_only=True,
+    )
+
+
+def test_call_never_raises(clean_registry):
+    def boom(args):
+        raise KeyError("k")
+
+    tools.register(_tool("boom", boom))
+    res = tools.call("boom", {})
+    assert res["ok"] is False
+    assert res["error"].startswith("internal error")
+    assert "KeyError" in res["error"]
+    assert res["hint"] == "run with --text for details"
+
+
+def test_call_turns_known_errors_into_failures(clean_registry):
+    from athena.contracts import AthenaError
+
+    for exc in (AthenaError("a"), ValueError("b"), OSError("c")):
+        def run(args, exc=exc):
+            raise exc
+
+        tools.register(_tool(f"t_{type(exc).__name__}", run))
+        res = tools.call(f"t_{type(exc).__name__}", {})
+        assert res["ok"] is False
+        assert res["error"] == str(exc)
+
+
+def test_call_runs_the_tool_and_unknown_name_fails(clean_registry):
+    tools.register(_tool("echo"))
+    assert tools.call("echo", {"symbol": "X"})["data"] == {"symbol": "X"}
+    res = tools.call("nope", {})
+    assert res["ok"] is False
+
+
+def test_register_refuses_duplicates(clean_registry):
+    first = tools.register(_tool("dup"))
+    assert first is clean_registry["dup"]
+    with pytest.raises(ValueError):
+        tools.register(_tool("dup"))
+
+
+def test_cli_path():
+    assert _tool("trade_preview").cli_path == ["trade", "preview"]
+    assert _tool("jobs_status").cli_path == ["jobs", "status"]
+    assert _tool("status").cli_path == ["status"]
+    assert _tool("research_stock").cli_path == ["research_stock"]
