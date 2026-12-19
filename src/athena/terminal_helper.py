@@ -25,13 +25,25 @@ MAX_ARGS = 16
 MAX_ARG = 300
 
 
+def portfolio(argv: Sequence[str]) -> int:
+    """The ``brokers_portfolio`` tool's envelope, as one line of JSON. Whatever a library prints while the brokers are read goes to stderr, not into the reply."""
+    from athena.agent import tools
+    from athena.agent.envelope import dumps
+
+    tools.load_all()
+    with contextlib.redirect_stdout(sys.stderr):
+        result = tools.call("brokers_portfolio", {})
+    print(dumps(result))
+    return 0
+
+
 def operations() -> dict[str, Callable[[Sequence[str]], int]]:
     from athena.flow import board
     from athena.fundamentals import page
     from athena.valuation import page as valuation
     from athena.warehouse import chart_bars
 
-    return {"page": page.main, "valuation": valuation.main, "chart_bars": chart_bars.main, "flow_board": board.main}
+    return {"page": page.main, "valuation": valuation.main, "chart_bars": chart_bars.main, "flow_board": board.main, "portfolio": portfolio}
 
 
 def handle(ops: dict[str, Callable[[Sequence[str]], int]], request: dict[str, Any]) -> dict[str, Any]:

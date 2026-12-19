@@ -9,6 +9,7 @@ narrower than the console:
   when the dashboard is not running.
 - In live mode the token is never returned and ``trade_confirm`` refuses without building a
   desk or logging in to a broker: a real order is typed back at a console by a person.
+- ``brokers_portfolio`` reads the configured broker with ``funds()`` and ``holdings()`` only, builds no desk and can place nothing.
 - Nothing here resumes trading, pins the limits file, resolves an unknown send or settles.
   Those stay at the console.
 """
@@ -24,7 +25,8 @@ from athena.agent.envelope import fail, ok
 from athena.agent.tools import Param, Tool, clean_symbol, redact, register
 from athena.brokers import registry, safety
 from athena.brokers.desk import BrokerError, Refused
-from athena.brokers.model import OrderError, OrderRequest
+from athena.brokers.model import Funds, OrderError, OrderRequest
+from athena.contracts import AthenaError
 
 LIVE_MODE = "live_delivery"
 PAPER_MODE = "paper"
@@ -48,6 +50,27 @@ def _desk() -> tuple[Any, Any]:
     from athena.brokers.cli import _desk as console_desk  # slow to import, so only when a desk is needed
 
     return console_desk()
+
+
+def _build_live(name: str) -> Any:
+    """The adapter for a configured broker. It only logs in and reads. A seam the tests replace."""
+    from athena.brokers import live  # the live package is slow to import
+
+    return live.build(name)
+
+
+def _paper_broker() -> Any:
+    """The paper book, built the way the console's own desk builds it. A seam the tests replace."""
+    from athena.brokers.paper import PaperBroker
+    from athena.brokers.quotes import terminal_quote
+
+    return PaperBroker(terminal_quote)
+
+
+def _screen_rows() -> list[dict]:
+    """The stored screen rows, which hold each stock's last daily close and the day it is from. A seam the tests replace."""
+    with t_research._warehouse() as warehouse:
+        return warehouse.screen_rows()
 
 
 def _known_failure(exc: Exception) -> dict | None:
@@ -160,6 +183,57 @@ def _book(args: dict) -> dict:
     )
 
 
+def _funds_view(funds: Funds) -> dict:
+    return {"cash": funds.cash, "reserved": funds.reserved, "available": funds.available}
+
+
+def _book_view(broker: Any) -> dict:
+    """Funds and holdings of a broker, read with ``funds()`` and ``holdings()`` only."""
+    funds, holdings = broker.funds(), broker.holdings()
+    return {"funds": _funds_view(funds), "holdings": [dataclasses.asdict(holding) for holding in holdings]}
+
+
+def _real_book(name: str) -> dict:
+    """The configured broker's book, or ``{"name", "error"}`` when it cannot be read: a failed login is a state, never an empty book."""
+    from athena.brokers.live.base import BrokerApiError  # the live package is slow to import
+
+    try:
+        return {"name": name, **_book_view(_build_live(name))}
+    except (BrokerApiError, BrokerError, safety.LimitsError, AthenaError, OSError) as exc:
+        return {"name": name, "error": redact(str(exc) or type(exc).__name__)}
+
+
+def _close_of(row: dict) -> dict | None:
+    close, day = row.get("close"), row.get("data_as_of")
+    if isinstance(close, bool) or not isinstance(close, (int, float)) or not 0 < close < float("inf") or day is None:
+        return None
+    return {"close": float(close), "date": (day.isoformat() if hasattr(day, "isoformat") else str(day))[:10]}
+
+
+def _closes(symbols: set[str]) -> dict:
+    """The stored daily close of each symbol that has a usable one, as the terminal reads it; empty when the warehouse cannot be read."""
+    if not symbols:
+        return {}
+    try:
+        rows = _screen_rows()
+    except Exception:  # noqa: BLE001 - the closes are an addition to the books: whatever stops them from being read, the books are still returned
+        return {}
+    found = {}
+    for row in rows:
+        symbol = row.get("symbol")
+        if symbol in symbols and (close := _close_of(row)) is not None:
+            found[symbol] = close
+    return found
+
+
+def _portfolio(args: dict) -> dict:
+    limits = _limits()
+    broker = _real_book(limits.broker) if limits.broker else None  # read in paper mode too: the owner may hold real shares
+    paper = _book_view(_paper_broker())
+    held = {h["symbol"] for book in (broker, paper) if book for h in book.get("holdings", [])}
+    return ok({"mode": limits.mode, "broker": broker, "paper": paper, "closes": _closes(held)})
+
+
 def _orders(args: dict) -> dict:
     _desk_, broker = _desk()
     return ok([order.to_dict() for order in broker.orders()])
@@ -215,6 +289,15 @@ register(
         summary="The trading mode (paper or live), the broker in use and the brokers Athena knows",
         params=(),
         run=_guarded(_status),
+        read_only=True,
+    )
+)
+register(
+    Tool(
+        name="brokers_portfolio",
+        summary="Funds and holdings of the configured broker (read only) and of the paper book, with each holding's stored daily close",
+        params=(),
+        run=_guarded(_portfolio),
         read_only=True,
     )
 )

@@ -22,6 +22,7 @@ Every answer is one JSON object: `{ok, data, as_of}` when it worked, `{ok: false
 | `agents_setup` | The MCP configuration for one agent client and where it goes; prints it and writes nothing | read-only |
 | `analyse` | A fresh analysis with the models; spends model calls | changes state, spends model calls |
 | `backtest` | Backtest the built-in rules, a ready-made strategy or your own strategy on one stock or ETF. It fetches prices over the network and refreshes reference data in the local store | changes state |
+| `brokers_portfolio` | Funds and holdings of the configured broker (read only) and of the paper book, with each holding's stored daily close | read-only |
 | `brokers_status` | The trading mode (paper or live), the broker in use and the brokers Athena knows | read-only |
 | `dashboard_start` | Start the dashboard in the background (the release build of the terminal), unless it is already up; with --jobs it also starts the background data jobs, which use the network and some call a model | changes state |
 | `dashboard_status` | Is the dashboard up on the port | read-only |

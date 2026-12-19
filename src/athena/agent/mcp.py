@@ -48,8 +48,8 @@ SPENDS_MODEL_CALLS = " Spends model calls."
 DESTRUCTIVE_TOOLS = frozenset({"trade_cancel", "trade_kill", "dashboard_stop"})
 # ``openWorldHint``: the tool reaches a broker, the network or a model. Every ``trade_*`` tool counts, and so
 # does each tool in this set; any other tool counts when the registry says it ``calls_model``.
-# ``brokers_status`` is not in it: it reads the limits file and the list of known brokers, and calls nobody.
-OPEN_WORLD_TOOLS = frozenset({"backtest", "analyse", "verdict", "dashboard_start"})
+# ``brokers_portfolio`` is: it logs in to the configured broker and reads its book. ``brokers_status`` is not in it: it reads the limits file and the list of known brokers, and calls nobody.
+OPEN_WORLD_TOOLS = frozenset({"backtest", "analyse", "verdict", "dashboard_start", "brokers_portfolio"})
 OPEN_WORLD_PREFIXES = ("trade_",)
 
 _JSON_TYPES = {str: "string", int: "integer", float: "number", bool: "boolean"}

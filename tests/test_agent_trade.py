@@ -179,7 +179,7 @@ def test_no_tool_for_resume_pin_or_resolve():
     for name in ("trade_resume", "trade_pin_limits", "trade_resolve", "trade_resolve_send", "trade_settle"):
         assert name not in tools.REGISTRY, name
     trade_like = [n for n in tools.REGISTRY if n.startswith(("trade_", "brokers_"))]
-    assert sorted(trade_like) == ["brokers_status", "trade_book", "trade_cancel", "trade_confirm", "trade_kill", "trade_orders", "trade_preview"]
+    assert sorted(trade_like) == ["brokers_portfolio", "brokers_status", "trade_book", "trade_cancel", "trade_confirm", "trade_kill", "trade_orders", "trade_preview"]
 
 
 def test_kill_is_registered_and_not_read_only():
@@ -532,3 +532,173 @@ def test_the_commands_run_through_the_desk(world, capsys):
     assert json.loads(capsys.readouterr().out)["data"]["order_id"] == "paper-1"
     assert cli.main(["trade", "kill"]) == 0
     assert cli.main(["brokers", "status"]) == 0
+
+
+# ---- brokers portfolio -------------------------------------------------------------------------
+
+class RecordingAdapter:
+    """A live adapter that records every call. The tool may read ``funds`` and ``holdings`` and nothing else."""
+
+    def __init__(self, holdings: list[Holding] | None = None) -> None:
+        self.calls: list[str] = []
+        self.touched: list[str] = []
+        self._holdings = [Holding("INFY", "NSE", 3, 1500.0)] if holdings is None else holdings
+
+    def funds(self) -> Funds:
+        self.calls.append("funds")
+        return Funds(cash=50000.0, reserved=1000.0)
+
+    def holdings(self) -> list[Holding]:
+        self.calls.append("holdings")
+        return list(self._holdings)
+
+    def __getattr__(self, name: str):  # only reached for an attribute the class does not have: place, cancel, orders, kill ...
+        self.touched.append(name)
+        raise AttributeError(name)
+
+
+@pytest.fixture
+def portfolio(monkeypatch, world):
+    """The portfolio tool with its four seams replaced: the live adapter, the paper book, the stored closes."""
+    state = types.SimpleNamespace(adapter=RecordingAdapter(), build_error=None, built=[], screen=[], screen_error=None)
+
+    def build(name: str):
+        state.built.append(name)
+        if state.build_error:
+            raise state.build_error
+        return state.adapter
+
+    def paper_book():
+        return FakeBroker()  # funds 100000 / 2500, holdings SBIN 5 @ 812.5
+
+    def screen_rows():
+        if state.screen_error:
+            raise state.screen_error
+        return state.screen
+
+    monkeypatch.setattr(t_trade, "_build_live", build)
+    monkeypatch.setattr(t_trade, "_paper_broker", paper_book)
+    monkeypatch.setattr(t_trade, "_screen_rows", screen_rows)
+    state.world = world
+    return state
+
+
+PAPER_BOOK = {"funds": {"cash": 100000.0, "reserved": 2500.0, "available": 97500.0}, "holdings": [{"symbol": "SBIN", "exchange": "NSE", "quantity": 5, "average_price": 812.5}]}
+
+
+def test_portfolio_without_a_configured_broker_has_null_broker_and_the_paper_book(portfolio):
+    got = tools.call("brokers_portfolio", {})
+    assert got["ok"] is True
+    data = got["data"]
+    assert data["mode"] == "paper"
+    assert data["broker"] is None
+    assert data["paper"] == PAPER_BOOK
+    assert portfolio.built == []  # nothing to log in to
+    assert portfolio.world.desk_calls == 0  # no desk: it can never place anything
+
+
+def test_portfolio_reads_the_configured_broker_read_only(portfolio):
+    portfolio.world.limits = FakeLimits(LIVE, "angelone")
+    data = tools.call("brokers_portfolio", {})["data"]
+    assert data["mode"] == LIVE
+    assert data["broker"] == {
+        "name": "angelone",
+        "funds": {"cash": 50000.0, "reserved": 1000.0, "available": 49000.0},
+        "holdings": [{"symbol": "INFY", "exchange": "NSE", "quantity": 3, "average_price": 1500.0}],
+    }
+    assert portfolio.built == ["angelone"]
+    assert portfolio.adapter.calls == ["funds", "holdings"]
+    assert portfolio.adapter.touched == []  # no place, cancel, orders, kill or anything else
+    assert portfolio.world.desk_calls == 0
+
+
+def test_portfolio_login_failure_is_a_state_not_empty_holdings(portfolio):
+    portfolio.world.limits = FakeLimits(LIVE, "angelone")
+    portfolio.build_error = BrokerApiError("token=abc12345 refused")
+    got = tools.call("brokers_portfolio", {})
+    assert got["ok"] is True
+    broker = got["data"]["broker"]
+    assert set(broker) == {"name", "error"}
+    assert broker["name"] == "angelone"
+    assert "abc12345" not in broker["error"] and "refused" in broker["error"]
+    assert "holdings" not in broker and "funds" not in broker
+    assert got["data"]["paper"] == PAPER_BOOK  # the paper part is still returned
+
+
+@pytest.mark.parametrize("error", [BrokerError("broker down"), LimitsError("bad file"), OSError("network is unreachable")])
+def test_portfolio_other_broker_errors_are_a_state_too(portfolio, error):
+    portfolio.world.limits = FakeLimits(LIVE, "angelone")
+    portfolio.build_error = error
+    data = tools.call("brokers_portfolio", {})["data"]
+    assert data["broker"]["name"] == "angelone" and str(error) in data["broker"]["error"]
+    assert data["paper"] == PAPER_BOOK
+
+
+def test_portfolio_a_failing_read_after_login_is_a_state_too(portfolio):
+    portfolio.world.limits = FakeLimits(LIVE, "angelone")
+
+    def broken_funds():
+        raise BrokerApiError("session expired, token=zzz98765")
+
+    portfolio.adapter.funds = broken_funds
+    broker = tools.call("brokers_portfolio", {})["data"]["broker"]
+    assert set(broker) == {"name", "error"} and "zzz98765" not in broker["error"]
+
+
+def test_portfolio_paper_mode_still_reads_the_real_broker_when_configured(portfolio):
+    portfolio.world.limits = FakeLimits("paper", "angelone")
+    data = tools.call("brokers_portfolio", {})["data"]
+    assert data["mode"] == "paper"
+    assert data["broker"]["name"] == "angelone"
+    assert data["broker"]["holdings"] == [{"symbol": "INFY", "exchange": "NSE", "quantity": 3, "average_price": 1500.0}]
+    assert data["paper"] == PAPER_BOOK
+    assert portfolio.adapter.calls == ["funds", "holdings"]
+
+
+def test_portfolio_closes_cover_both_books(portfolio):
+    portfolio.world.limits = FakeLimits(LIVE, "angelone")
+    portfolio.screen = [
+        {"symbol": "SBIN", "close": 801.25, "data_as_of": datetime(2026, 12, 18).date()},  # the paper book
+        {"symbol": "INFY", "close": 1612, "data_as_of": "2026-12-18"},  # the broker book, an int close
+        {"symbol": "TCS", "close": 3900.0, "data_as_of": "2026-12-18"},  # held nowhere
+        {"symbol": "ZERO", "close": 0, "data_as_of": "2026-12-18"},
+    ]
+    data = tools.call("brokers_portfolio", {})["data"]
+    assert data["closes"] == {"SBIN": {"close": 801.25, "date": "2026-12-18"}, "INFY": {"close": 1612.0, "date": "2026-12-18"}}
+
+
+def test_portfolio_has_no_close_for_a_symbol_without_a_usable_one(portfolio):
+    portfolio.screen = [{"symbol": "SBIN", "close": None, "data_as_of": "2026-12-18"}]
+    assert tools.call("brokers_portfolio", {})["data"]["closes"] == {}
+    portfolio.screen = [{"symbol": "SBIN", "close": float("nan"), "data_as_of": "2026-12-18"}]
+    assert tools.call("brokers_portfolio", {})["data"]["closes"] == {}
+
+
+def test_portfolio_without_a_warehouse_has_no_closes_but_the_books(portfolio):
+    portfolio.screen_error = ValueError("the market warehouse cannot be opened right now")
+    got = tools.call("brokers_portfolio", {})
+    assert got["ok"] is True and got["data"]["closes"] == {} and got["data"]["paper"] == PAPER_BOOK
+
+
+def test_portfolio_with_an_unreadable_limits_file_is_a_failure(portfolio):
+    portfolio.world.limits_error = LimitsError("mode live_delivery needs a broker")
+    got = tools.call("brokers_portfolio", {})
+    assert got["ok"] is False and "needs a broker" in got["error"]
+
+
+def test_portfolio_is_registered_read_only():
+    tool = tools.REGISTRY["brokers_portfolio"]
+    assert tool.read_only is True and tool.calls_model is False
+    assert tool.params == ()
+    assert tool.cli_path == ["brokers", "portfolio"]
+
+
+def test_portfolio_without_a_broker_file_uses_the_defaults(monkeypatch, tmp_path):
+    """No `.athena/broker.json` is the paper defaults, which name no broker."""
+    monkeypatch.setattr(safety, "LIMITS_PATH", tmp_path / "absent.json")
+    monkeypatch.setattr(t_trade, "_limits", lambda: safety.load_limits(tmp_path / "absent.json"))
+    monkeypatch.setattr(t_trade, "_paper_broker", lambda: FakeBroker())
+    monkeypatch.setattr(t_trade, "_screen_rows", lambda: [])
+    monkeypatch.setattr(t_trade, "_build_live", lambda name: pytest.fail("no broker is configured"))
+    data = tools.call("brokers_portfolio", {})["data"]
+    assert data["mode"] == "paper" and data["broker"] is None and data["closes"] == {}
