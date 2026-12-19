@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 from athena.agent import t_research, t_status
@@ -26,6 +27,7 @@ from athena.brokers.desk import BrokerError, Refused
 from athena.brokers.model import OrderError, OrderRequest
 
 LIVE_MODE = "live_delivery"
+PAPER_MODE = "paper"
 # What a person really does: the desk shows the token only to the person who ran the preview, so the preview is run again at the console.
 CONFIRM_AT_CONSOLE = "a person runs python -m athena.brokers preview SYMBOL SIDE QTY PRICE --reason ... at a console and confirms there"
 REAL_ORDERS_AT_CONSOLE = "real orders are confirmed by a person at a console"
@@ -138,8 +140,11 @@ def _confirm(args: dict) -> dict:
     if _limits().mode == LIVE_MODE:  # decided before a desk exists, so no broker is built or logged in to
         return fail(REAL_ORDERS_AT_CONSOLE, CONFIRM_AT_CONSOLE)
     desk, broker = _desk()
-    # `_desk` reads the limits again: a switch to live between the two reads must not reach `confirm`
-    if getattr(getattr(desk, "limits", None), "mode", None) == LIVE_MODE or getattr(broker, "live", False):
+    # `_desk` reads the limits again: a switch to live between the two reads must not reach `confirm`.
+    # Closed unless both say paper outright: a desk with no limits, or a broker that does not say `live` is False, is refused too.
+    paper_desk = getattr(getattr(desk, "limits", None), "mode", None) == PAPER_MODE
+    paper_broker = getattr(broker, "live", None) is False
+    if not (paper_desk and paper_broker):
         return fail(REAL_ORDERS_AT_CONSOLE, CONFIRM_AT_CONSOLE)
     return ok(desk.confirm(token).to_dict())
 
@@ -166,11 +171,26 @@ def _cancel(args: dict) -> dict:
     return ok(desk.cancel(order_id).to_dict())
 
 
+def _switch_off_without_a_desk(cause: Exception) -> dict:
+    """Write the kill file by hand when the desk could not be built (a broken limits file, a broker that will not log in).
+
+    The kill switch is only a file, and every order the desk would place is refused while it exists, so the switch can be
+    set without a desk. What cannot be done without one is cancelling the open orders, and the answer says so.
+    """
+    reason = redact(str(cause) or type(cause).__name__)
+    try:
+        safety.KILL_PATH.parent.mkdir(parents=True, exist_ok=True)
+        safety.KILL_PATH.write_text(datetime.now(timezone.utc).isoformat(), encoding="utf-8")  # as `Desk.kill` writes it
+    except Exception:  # noqa: BLE001 - not even the file could be written: nothing was switched off, and that must be said
+        return fail(f"the kill switch was NOT set: {reason}", "run python -m athena.brokers kill at a console")
+    return ok({"switched_off": True, "open_orders_cancelled": False, "reason": reason})
+
+
 def _kill(args: dict) -> dict:
     try:
         desk, _broker = _desk()
-    except Exception as exc:  # noqa: BLE001 - whatever the reason, nothing was switched off, and that must be said
-        return fail(f"the kill switch was NOT set: {redact(str(exc) or type(exc).__name__)}", "run python -m athena.brokers kill at a console")
+    except Exception as exc:  # noqa: BLE001 - whatever the reason, the switch is set by hand; if that fails too it is said not to be set
+        return _switch_off_without_a_desk(exc)
     try:
         report = desk.kill()  # the same call as `python -m athena.brokers kill`
     except BrokerError as exc:  # the switch is written first, so trading is off even when the sweep could not finish

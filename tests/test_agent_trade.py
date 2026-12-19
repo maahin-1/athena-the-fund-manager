@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import types
+from datetime import datetime
 
 import pytest
 
@@ -15,6 +16,7 @@ from athena.agent import cli, t_research, t_status, t_trade, tools
 from athena.brokers.desk import BrokerError, KillReport, Refused
 from athena.brokers.live.base import BrokerApiError
 from athena.brokers.model import Funds, Holding, Order, OrderError, OrderRequest
+from athena.brokers import safety
 from athena.brokers.safety import LimitsError
 
 tools.load_all()
@@ -121,7 +123,15 @@ def _order(status: str = "filled") -> Order:
 
 
 @pytest.fixture
-def world(monkeypatch) -> World:
+def kill_path(monkeypatch, tmp_path):
+    """The kill file of the test, never the real ``.athena/broker/KILL``."""
+    path = tmp_path / ".athena" / "broker" / "KILL"
+    monkeypatch.setattr(safety, "KILL_PATH", path)
+    return path
+
+
+@pytest.fixture
+def world(monkeypatch, kill_path) -> World:
     state = World()
 
     def limits():
@@ -347,6 +357,33 @@ def test_confirm_refuses_when_the_desk_is_live_though_the_first_read_said_paper(
     assert TOKEN not in json.dumps(got)
 
 
+_NO_LIMITS = object()
+
+
+@pytest.mark.parametrize(
+    ("desk_limits", "broker"),
+    [
+        (_NO_LIMITS, FakeBroker(False)),  # a desk that does not say what mode it is in
+        (None, FakeBroker(False)),
+        (FakeLimits("read_only"), FakeBroker(False)),  # anything but "paper"
+        (FakeLimits("paper"), object()),  # a broker that does not say whether it is live
+        (FakeLimits("paper"), types.SimpleNamespace(live=None)),
+        (FakeLimits("paper"), types.SimpleNamespace(live=0)),  # only the value False is paper
+    ],
+)
+def test_confirm_is_refused_unless_the_desk_and_the_broker_both_say_paper(world, monkeypatch, desk_limits, broker):
+    desk = FakeDesk(world)
+    if desk_limits is _NO_LIMITS:
+        del desk.limits
+    else:
+        desk.limits = desk_limits
+    monkeypatch.setattr(t_trade, "_desk", lambda: (desk, broker))
+    got = tools.call("trade_confirm", {"token": TOKEN})
+    assert got["ok"] is False
+    assert got["error"] == "real orders are confirmed by a person at a console"
+    assert world.confirms == []  # confirm was never called
+
+
 def test_confirm_with_unreadable_limits_fails_without_touching_the_desk(world):
     world.limits_error = LimitsError("the limits file is not valid JSON")
     got = tools.call("trade_confirm", {"token": TOKEN})
@@ -423,14 +460,30 @@ def test_kill_switches_trading_off_and_reports_what_was_cancelled(world):
 
 
 @pytest.mark.parametrize("error", [LimitsError("the limits file is missing"), BrokerError("login failed for Bearer TOK12345"), RuntimeError("boom")])
-def test_kill_that_cannot_build_a_desk_says_the_switch_was_not_set(world, error):
+def test_kill_that_cannot_build_a_desk_still_writes_the_switch(world, kill_path, error):
+    """The switch is only a file: a broken limits file or a broker that will not log in must not leave trading on."""
     world.desk_error = error
+    got = tools.call("trade_kill", {})
+    assert got["ok"] is True
+    data = got["data"]
+    assert set(data) == {"switched_off", "open_orders_cancelled", "reason"}
+    assert data["switched_off"] is True and data["open_orders_cancelled"] is False
+    assert data["reason"] and "TOK12345" not in json.dumps(got)
+    assert kill_path.is_file()
+    datetime.fromisoformat(kill_path.read_text(encoding="utf-8"))  # written as the desk writes it: a time
+    assert world.kills == 0
+
+
+def test_kill_that_cannot_write_the_switch_says_it_was_not_set(world, monkeypatch, tmp_path):
+    blocker = tmp_path / "a-file-not-a-folder"
+    blocker.write_text("x", encoding="utf-8")
+    monkeypatch.setattr(safety, "KILL_PATH", blocker / "broker" / "KILL")  # its folder cannot be made
+    world.desk_error = BrokerError("login failed for Bearer TOK12345")
     got = tools.call("trade_kill", {})
     assert got["ok"] is False
     assert got["error"].startswith("the kill switch was NOT set: ")
     assert got["hint"] == "run python -m athena.brokers kill at a console"
     assert "TOK12345" not in json.dumps(got)
-    assert world.kills == 0
 
 
 def test_kill_with_an_unresolved_send_is_a_failure_that_says_trading_is_off(world):
