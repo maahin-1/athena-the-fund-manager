@@ -730,3 +730,29 @@ abbr.fact { text-decoration: underline dotted; cursor: help; }
 .tier { font-weight: 600; text-align: center; }
 .tier-A { color: var(--up); }
 .tier-C { color: var(--label); }
+
+/* portfolio column */
+.portfolio .pb { display: flex; flex-direction: column; gap: 4px; padding: 6px; overflow: auto; }
+.pf-head { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; font-variant-numeric: tabular-nums; }
+.pf-head .k { color: var(--fg-dim); }
+.pf-head .pf-name { color: var(--fg-dim); text-transform: uppercase; font-size: 10px; letter-spacing: 0.06em; }
+.pf-collapse { margin-left: auto; }
+.pf-strip { display: none; align-items: baseline; gap: 6px; font-variant-numeric: tabular-nums; }
+.pf-strip-k { color: var(--fg-dim); }
+.pf-strip-v { font-weight: 600; }
+.pf-tabs { display: flex; gap: 4px; }
+.pf-tab.on { border-color: var(--accent); background: var(--grid); }
+.pf-bad { color: var(--dn); overflow-wrap: anywhere; }
+.pf-summary { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; font-variant-numeric: tabular-nums; margin-bottom: 4px; }
+.pf-summary .k { color: var(--fg-dim); } .pf-summary .v { text-align: right; }
+.pf-table .pf-last, .pf-table .pf-src { display: block; }
+.pf-src { font-size: 10px; color: var(--fg-dim); white-space: nowrap; }
+.pf-src-live { color: var(--up); }
+.pf-src-stale { color: var(--label); }
+.pf-table td, .pf-table th { white-space: nowrap; }
+/* shrunk: only the profit or loss and the button to open it again */
+.portfolio.pf-collapsed .pb { flex-direction: row; align-items: center; justify-content: space-between; }
+.portfolio.pf-collapsed .pf-head { order: 2; }
+.portfolio.pf-collapsed .pf-head > :not(.pf-collapse) { display: none; }
+.portfolio.pf-collapsed .pf-strip { display: flex; order: 1; }
+.portfolio.pf-collapsed .pf-tabs, .portfolio.pf-collapsed .pf-status, .portfolio.pf-collapsed .pf-content { display: none; }

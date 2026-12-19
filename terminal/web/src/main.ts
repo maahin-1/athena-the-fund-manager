@@ -34,15 +34,16 @@ import { NotesPanel } from './panels/notes';
 import { badge, readDataSources } from './provenance';
 import { TapePanel } from './panels/tape';
 import { VerdictPanel } from './panels/verdict';
+import { PortfolioPanel } from './panels/portfolio';
 import { WatchlistPanel } from './panels/watchlist';
 
 const STORE_KEY = 'athena.terminal.current';
 const LAST_NAME = '_last';
 const VIEW_KEY = 'athena.terminal.view';
-const NEW_PANEL_TYPES: PanelType[] = ['chart', 'watchlist', 'depth', 'quote', 'details', 'analysis', 'verdict', 'notes', 'tape'];
+const NEW_PANEL_TYPES: PanelType[] = ['chart', 'watchlist', 'depth', 'quote', 'details', 'analysis', 'verdict', 'notes', 'portfolio', 'tape'];
 type View = 'terminal' | 'lab' | 'grid' | 'options' | 'fund' | 'research' | 'sentiment' | 'screen' | 'ipo';
 const BUILDERS: Record<PanelType, new (id: string, ctx: AppContext) => Panel> = {
-  watchlist: WatchlistPanel, chart: ChartPanel, depth: DepthPanel, quote: QuotePanel, tape: TapePanel, analysis: AnalysisPanel, verdict: VerdictPanel, details: DetailsPanel, notes: NotesPanel,
+  watchlist: WatchlistPanel, chart: ChartPanel, depth: DepthPanel, quote: QuotePanel, tape: TapePanel, analysis: AnalysisPanel, verdict: VerdictPanel, details: DetailsPanel, notes: NotesPanel, portfolio: PortfolioPanel,
 };
 
 class App implements AppContext {
@@ -258,7 +259,7 @@ class App implements AppContext {
     const paint = () => {
       const id = group.activePanel?.id;
       dot.dataset.group = (id && this.states[id]?.group) || 'none';
-      dot.hidden = !id || this.states[id]?.type === 'tape';
+      dot.hidden = !id || this.states[id]?.type === 'tape' || this.states[id]?.type === 'portfolio';
       const maximized = group.api.isMaximized();
       const floating = group.api.location.type === 'floating';
       max.textContent = maximized ? '⤡' : '⤢';
@@ -290,8 +291,8 @@ class App implements AppContext {
     while (this.states[`${type}-${n}`]) n++;
     const id = `${type}-${n}`;
     const symbol = this.bus.symbolOf('blue') ?? this.watchlist.items[0] ?? 'SBIN';
-    const state: PanelState = { type, group: type === 'tape' ? 'none' : 'blue' };
-    if (type !== 'watchlist' && type !== 'tape') state.symbol = symbol;
+    const state: PanelState = { type, group: type === 'tape' || type === 'portfolio' ? 'none' : 'blue' };
+    if (type !== 'watchlist' && type !== 'tape' && type !== 'portfolio') state.symbol = symbol;
     if (type === 'chart') state.range = '6M';
     this.states[id] = state;
     const ref = this.dock.activePanel?.id;
@@ -726,7 +727,7 @@ class App implements AppContext {
 
   /** The panel a typed symbol goes to: the active one if it shows a symbol, else the first chart. */
   private focusTarget(type: PanelType | null): string | null {
-    const withSymbol = Object.entries(this.states).filter(([, s]) => s.type !== 'watchlist' && s.type !== 'tape');
+    const withSymbol = Object.entries(this.states).filter(([, s]) => s.type !== 'watchlist' && s.type !== 'tape' && s.type !== 'portfolio');
     if (type) return withSymbol.find(([, s]) => s.type === type)?.[0] ?? null;
     const active = this.dock.activePanel?.id;
     if (active && this.states[active] && withSymbol.some(([id]) => id === active)) return active;

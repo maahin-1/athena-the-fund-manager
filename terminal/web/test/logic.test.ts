@@ -130,11 +130,11 @@ describe('layouts', () => {
   });
   it('presets hold the panels the spec lists', () => {
     const types = (n: 'A' | 'B' | 'C') => Object.values(PRESETS[n]().panels).map((p) => p.type).sort();
-    expect(types('A')).toEqual(['chart', 'depth', 'details', 'quote', 'tape', 'watchlist']);
-    expect(types('B')).toEqual(['chart', 'chart', 'chart', 'chart', 'tape']);
-    expect(types('C')).toEqual(['chart', 'depth', 'quote', 'tape', 'watchlist']);
-    expect(PRESETS.D().arrangement?.length).toBe(5);
-    expect(Object.values(PRESETS.D().panels).map((p) => p.type).sort()).toEqual(['analysis', 'chart', 'tape', 'verdict', 'watchlist']);
+    expect(types('A')).toEqual(['chart', 'depth', 'details', 'portfolio', 'quote', 'tape', 'watchlist']);
+    expect(types('B')).toEqual(['chart', 'chart', 'chart', 'chart', 'portfolio', 'tape']);
+    expect(types('C')).toEqual(['chart', 'depth', 'portfolio', 'quote', 'tape', 'watchlist']);
+    expect(PRESETS.D().arrangement?.length).toBe(6);
+    expect(Object.values(PRESETS.D().panels).map((p) => p.type).sort()).toEqual(['analysis', 'chart', 'portfolio', 'tape', 'verdict', 'watchlist']);
   });
   it('every placement refers to a panel that exists and to an earlier one', () => {
     for (const name of PRESET_NAMES) {
