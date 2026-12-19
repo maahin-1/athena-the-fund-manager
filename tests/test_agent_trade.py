@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import types
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import pytest
 
@@ -561,7 +561,7 @@ class RecordingAdapter:
 @pytest.fixture
 def portfolio(monkeypatch, world):
     """The portfolio tool with its four seams replaced: the live adapter, the paper book, the stored closes."""
-    state = types.SimpleNamespace(adapter=RecordingAdapter(), build_error=None, built=[], screen=[], screen_error=None, paper_error=None, day=date(2026, 12, 19))
+    state = types.SimpleNamespace(adapter=RecordingAdapter(), build_error=None, built=[], screen=[], screen_error=None, paper_error=None, day=date(2026, 12, 19), now=datetime(2026, 12, 19, 10, 0, tzinfo=t_trade.IST), mtime=1)
 
     def build(name: str):
         state.built.append(name)
@@ -580,7 +580,10 @@ def portfolio(monkeypatch, world):
         return state.screen
 
     monkeypatch.setattr(t_trade, "_LIVE", {})  # the helper keeps adapters between calls; a test starts with none
+    monkeypatch.setattr(t_trade, "_WAIT", {})
     monkeypatch.setattr(t_trade, "_today", lambda: state.day)
+    monkeypatch.setattr(t_trade, "_now", lambda: state.now)
+    monkeypatch.setattr(t_trade, "_settings_mtime", lambda: state.mtime)
     monkeypatch.setattr(t_trade, "_build_live", build)
     monkeypatch.setattr(t_trade, "_paper_broker", paper_book)
     monkeypatch.setattr(t_trade, "_screen_rows", screen_rows)
@@ -809,18 +812,124 @@ def test_a_second_refusal_is_a_state_and_costs_no_third_login(issued):
 
 @pytest.mark.parametrize("failure", [BrokerApiError("angelone answered HTTP 500: busy", 500), BrokerApiError("the request did not complete: ConnectionError"), OSError("network is unreachable")])
 def test_any_other_failure_keeps_the_adapter_and_does_not_log_in_again(issued, failure):
-    _issue_adapters(issued, {1: failure})
-    got = tools.call("brokers_portfolio", {})["data"]["broker"]
-    assert set(got) == {"name", "error"}
+    assert "error" not in _broker(issued)  # the first read succeeds, so the adapter is logged in
+    adapter = t_trade._LIVE["angelone"].adapter
+    adapter.refuse = failure
+    got = _broker(issued)
+    assert set(got) == {"name", "error"} and "not tried again" not in got["error"]
+    adapter.refuse = None
+    assert "error" not in _broker(issued)  # no wait: read again at once
     assert len(issued.built) == 1
-    issued.build = lambda name: pytest.fail("a failed read must not build another adapter")
-    tools.call("brokers_portfolio", {})  # the kept adapter is read again (and still refuses); no login is made
 
 
 def test_a_failed_login_is_not_retried_in_the_same_call(issued):
     _issue_adapters(issued, {1: BrokerApiError("angelone login failed: Angel One refused the login: Invalid totp")})
     got = tools.call("brokers_portfolio", {})["data"]["broker"]
     assert "login failed" in got["error"] and len(issued.built) == 1
+
+
+# ---- a failed login is not repeated ------------------------------------------------------------
+
+BAD_PIN = BrokerApiError("angelone login failed: Angel One refused the login: Invalid PIN, token=abc12345")
+
+
+def _broker(state) -> dict:
+    got = tools.call("brokers_portfolio", {})
+    assert got["ok"] is True and got["data"]["paper"] == PAPER_BOOK
+    return got["data"]["broker"]
+
+
+def test_corrected_settings_are_picked_up_at_once(issued):
+    _issue_adapters(issued, {1: BAD_PIN})
+    assert "Invalid PIN" in _broker(issued)["error"]
+    issued.mtime = 2  # the owner saved the settings file
+    assert "error" not in _broker(issued)
+    assert len(issued.built) == 2
+
+
+def test_no_second_login_inside_fifteen_minutes(issued):
+    _issue_adapters(issued, {1: BAD_PIN})
+    _broker(issued)
+    for minutes in (0, 1, 13):
+        issued.now += timedelta(minutes=minutes)
+        got = _broker(issued)
+        assert set(got) == {"name", "error"} and got["name"] == "angelone"
+        assert "Invalid PIN" in got["error"] and "abc12345" not in got["error"]
+        assert "not tried again before 10:15 India time" in got["error"]
+    assert len(issued.built) == 1
+
+
+def test_a_new_attempt_is_made_after_fifteen_minutes(issued):
+    _issue_adapters(issued, {1: BAD_PIN})
+    _broker(issued)
+    issued.now += timedelta(minutes=15)
+    assert "error" not in _broker(issued)
+    assert len(issued.built) == 2
+
+
+@pytest.mark.parametrize("error", [AthenaError("missing in the settings file: ANGEL_PIN"), OSError("network is unreachable"), BrokerError("broker down")])
+def test_a_failed_build_is_not_repeated_inside_the_wait(portfolio, error):
+    portfolio.world.limits = FakeLimits(LIVE, "angelone")
+    portfolio.build_error = error
+    _broker(portfolio)
+    assert str(error) in _broker(portfolio)["error"]
+    assert portfolio.built == ["angelone"]
+
+
+def test_a_refusal_after_the_fresh_retry_starts_the_wait(issued):
+    refuse = BrokerApiError("angelone refused: Invalid Token (errorcode AG8002)")
+    _issue_adapters(issued, {1: refuse, 2: refuse})
+    _broker(issued)
+    assert "not tried again" in _broker(issued)["error"]
+    assert len(issued.built) == 2
+
+
+@pytest.mark.parametrize("failure", [BrokerApiError("angelone answered HTTP 500: busy", 500), OSError("network is unreachable")])
+def test_a_new_adapter_whose_first_read_fails_is_dropped(issued, failure):
+    _issue_adapters(issued, {1: failure})
+    _broker(issued)
+    assert "not tried again" in _broker(issued)["error"]
+    assert len(issued.built) == 1 and "angelone" not in t_trade._LIVE
+
+
+def test_a_login_failure_on_an_adapter_that_had_read_starts_the_wait(issued):
+    _broker(issued)
+    kept = t_trade._LIVE["angelone"]
+    kept.adapter.refuse = BAD_PIN
+    _broker(issued)
+    assert "angelone" not in t_trade._LIVE
+    assert "not tried again" in _broker(issued)["error"]
+    assert len(issued.built) == 1
+
+
+def test_an_unexpected_login_error_waits_too_and_its_text_is_not_kept(issued):
+    _issue_adapters(issued, {1: ImportError("secret-looking detail")})
+    assert tools.call("brokers_portfolio", {})["ok"] is False  # as before: the tool hides it
+    got = _broker(issued)
+    assert "ImportError" in got["error"] and "secret-looking" not in got["error"]
+    assert len(issued.built) == 1
+
+
+def test_settings_saved_while_the_login_runs_end_the_wait(portfolio, monkeypatch):
+    portfolio.world.limits = FakeLimits(LIVE, "angelone")
+
+    def build(name):
+        portfolio.built.append(name)
+        portfolio.mtime += 1
+        raise BrokerError("broker down")
+
+    monkeypatch.setattr(t_trade, "_build_live", build)
+    _broker(portfolio)
+    _broker(portfolio)
+    assert len(portfolio.built) == 2
+
+
+def test_the_settings_stamp_is_the_file_time_and_a_missing_file_is_none(monkeypatch, tmp_path):
+    path = tmp_path / "settings.txt"
+    monkeypatch.setattr(t_trade, "DEFAULT_ENV_FILE", path)
+    assert t_trade._settings_mtime() is None
+    path.write_text("", encoding="utf-8")
+    assert t_trade._settings_mtime() == path.stat().st_mtime_ns
 
 
 def test_the_adapter_is_built_again_when_the_india_day_changes(issued):
@@ -845,6 +954,7 @@ def test_a_failed_build_leaves_no_adapter_kept(portfolio):
     portfolio.build_error = BrokerError("broker down")
     tools.call("brokers_portfolio", {})
     portfolio.build_error = None
+    portfolio.now += timedelta(minutes=15)
     assert "error" not in tools.call("brokers_portfolio", {})["data"]["broker"]
     assert portfolio.built == ["angelone", "angelone"]
 
