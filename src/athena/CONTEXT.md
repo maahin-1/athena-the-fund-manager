@@ -18,6 +18,7 @@ Analysis, valuation, backtests, data jobs, the order desk and the Streamlit dash
 | Saved verdicts and calibration | `src/athena/verdicts/` |
 | Streamlit dashboard | `src/athena/dashboard/` |
 | Helper the Rust terminal starts | `src/athena/terminal_helper.py` |
+| The `athena` command and MCP server (one tool registry) | `src/athena/agent/tools.py`, `src/athena/agent/cli.py`, `src/athena/agent/mcp.py`, `docs/agents.md` |
 
 ## Do not load
 
@@ -37,3 +38,4 @@ From the repo root:
 - `python -m athena.ops check` (jobs and data gates, read-only)
 - `python -m athena.ops.supervisor --list`
 - `python -m athena.dashboard`
+- `python -m athena.agent.mcp` (the MCP server; `athena tools` lists the tools)

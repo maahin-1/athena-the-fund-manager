@@ -1,5 +1,6 @@
 # PROPOSED constraints for the CI install: the package versions of the maintainer's tested Python 3.13.14 / Windows environment on 17 November 2026 (pip list), without athena and the installer tools.
 # Not a lock with hashes: choosing a lock workflow (pip-tools, uv) is an owner decision (README.md, open decisions). A pin with no Windows wheel for the runner fails the install visibly; nothing is hidden by that.
+# The mcp pins and their dependencies were added on 19 December 2026 from a resolved install of mcp==2.4.0.
 # duckdb stays inside pyproject.toml's range (>=1.5.6,<1.6) and is changed together with the Rust crate.
 altair==6.3.0
 annotated-types==0.8.0

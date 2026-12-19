@@ -36,7 +36,8 @@ every coding agent (Claude Code, Codex, Gemini, Hermes, Cursor, Copilot).
   a background process. It builds first (npm and cargo) and opens a browser.
   Live mode also starts the background data-job supervisor (network; some jobs
   call a model). `-Fake` uses made-up prices and starts no jobs.
-- An `athena` command and an MCP server that wrap these are coming.
+- `athena status` and `athena tools` run the same tools with JSON output (after `pip install -e .`). Setup and the tool list: `docs/agents.md`.
+- `python -m athena.agent.mcp` serves them over MCP; `athena agents setup <agent>` prints the client config (`.mcp.json` is set for Claude Code).
 
 ## Models
 
