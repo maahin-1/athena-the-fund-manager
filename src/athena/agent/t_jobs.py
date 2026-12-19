@@ -4,12 +4,10 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from pathlib import Path
 
-from athena.agent import t_status
+from athena.agent import paths, t_status
 from athena.agent.envelope import ok
 from athena.agent.tools import Tool, register
 from athena.ops import supervisor
-
-REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 def _tasks(config: dict) -> list[dict]:
@@ -30,9 +28,9 @@ def _tasks(config: dict) -> list[dict]:
     ]
 
 
-def jobs_list(root: Path = REPO_ROOT) -> dict:
+def jobs_list(root: Path | None = None) -> dict:
     """The health rows ``status`` shows, the supervisor's jobs, and the contents of ``.athena/jobs.json`` when it exists."""
-    path = root / supervisor.CONFIG_PATH
+    path = (root or paths.ROOT) / supervisor.CONFIG_PATH
     present = path.is_file()
     config = supervisor.load_config(path) if present else {}
     shown = {key: config[key] for key in ("disabled", "every_hours") if key in config}  # only the keys the supervisor reads
@@ -50,7 +48,7 @@ register(
         name="jobs_list",
         summary="How the background data jobs are doing, and which the supervisor runs, how often, and which are switched off",
         params=(),
-        run=lambda args: jobs_list(REPO_ROOT),
+        run=lambda args: jobs_list(),
         read_only=True,
     )
 )

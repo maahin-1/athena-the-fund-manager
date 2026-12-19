@@ -17,11 +17,10 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-from athena.agent import t_status
+from athena.agent import paths, t_status
 from athena.agent.envelope import fail, ok
 from athena.agent.tools import Param, Tool, register
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
 PID_FILE = Path(".athena") / "terminal.pid.json"
 WEB_DIR = "terminal/web/dist"
 IMAGE = "athena-terminal"
@@ -201,7 +200,7 @@ def dashboard_stop(root: Path) -> dict:
 
 
 def _start(args: dict) -> dict:
-    return dashboard_start(REPO_ROOT, _flag(args, "fake"), t_status.valid_port(args))
+    return dashboard_start(paths.ROOT, _flag(args, "fake"), t_status.valid_port(args))
 
 
 register(
@@ -230,7 +229,7 @@ register(
         name="dashboard_stop",
         summary="Stop the dashboard that `dashboard start` started; it never stops one started anywhere else",
         params=(),
-        run=lambda args: dashboard_stop(REPO_ROOT),
+        run=lambda args: dashboard_stop(paths.ROOT),
         read_only=False,
     )
 )

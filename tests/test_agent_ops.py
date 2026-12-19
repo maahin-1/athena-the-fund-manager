@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from athena.agent import cli, t_dashboard, t_jobs, t_status, tools
+from athena.agent import cli, paths, t_dashboard, t_jobs, t_status, tools
 from athena.strategies.presets import PRESETS
 
 tools.load_all()
@@ -270,7 +270,7 @@ def test_jobs_list_without_a_config_file_or_with_a_bad_one(tmp_path, monkeypatch
 
 def test_jobs_list_tool_runs_through_the_registry(tmp_path, monkeypatch):
     monkeypatch.setattr(t_status, "_jobs", lambda now: [])
-    monkeypatch.setattr(t_jobs, "REPO_ROOT", tmp_path)  # not the real .athena/jobs.json
+    monkeypatch.setattr(paths, "ROOT", tmp_path)  # not the real .athena/jobs.json
     got = tools.call("jobs_list", {})
     assert got["ok"] is True and got["data"]["switches"]["present"] is False
 
@@ -402,7 +402,7 @@ def test_dashboard_start_checks_its_arguments(dash):
 
 
 def test_dashboard_start_tool_uses_the_repo_root(dash, tmp_path, monkeypatch):
-    monkeypatch.setattr(t_dashboard, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(paths, "ROOT", tmp_path)
     _build(tmp_path)
     got = tools.call("dashboard_start", {"fake": None, "port": None})
     assert got["ok"] is True and got["data"]["port"] == 8700
@@ -456,7 +456,7 @@ def test_dashboard_stop_with_an_unreadable_pid_file_stops_nothing(dash, tmp_path
 
 
 def test_dashboard_stop_tool_reports_an_unreadable_pid_file_as_a_failure(dash, tmp_path, monkeypatch):
-    monkeypatch.setattr(t_dashboard, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(paths, "ROOT", tmp_path)
     _pid_file(tmp_path).write_text("[]", encoding="utf-8")
     got = tools.call("dashboard_stop", {})
     assert got["ok"] is False and "terminal.pid.json" in got["error"]
@@ -471,7 +471,7 @@ def test_dashboard_stop_does_not_hide_a_failed_kill(dash, tmp_path, monkeypatch)
         raise OSError("taskkill failed (exit code 128)")
 
     monkeypatch.setattr(t_dashboard, "_terminate", refuse)
-    monkeypatch.setattr(t_dashboard, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(paths, "ROOT", tmp_path)
     got = tools.call("dashboard_stop", {})
     assert got["ok"] is False and "taskkill" in got["error"]
     assert path.exists()  # still running, so the file stays
@@ -522,7 +522,7 @@ def test_terminate_uses_taskkill_on_windows_and_a_signal_elsewhere(monkeypatch):
 # ---- the command line --------------------------------------------------------------------------
 
 def test_the_athena_command_reaches_the_new_tools(dash, tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(t_dashboard, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(paths, "ROOT", tmp_path)
     assert cli.main(["dashboard", "stop"]) == 1
     out = json.loads(capsys.readouterr().out)
     assert out["ok"] is False and out["error"].startswith("not started by athena")

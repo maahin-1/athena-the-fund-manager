@@ -8,10 +8,10 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from athena.agent import paths
 from athena.agent.envelope import ok
 from athena.agent.tools import REGISTRY, Param, Tool, register
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
 AGENTS = ("claude-code", "codex", "gemini", "cursor", "other")
 
 _MODULE = "athena.agent.mcp"
@@ -90,12 +90,12 @@ def _setup(agent: str, root: Path) -> dict:
     }
 
 
-def agents_setup(args: dict, root: Path = REPO_ROOT) -> dict:
+def agents_setup(args: dict, root: Path | None = None) -> dict:
     """The MCP configuration for one agent client. Prints; writes nothing."""
     agent = args.get("agent")
     if agent not in AGENTS:
         raise ValueError(f"agent must be one of {', '.join(AGENTS)}, got {agent!r}")
-    return ok({"agent": agent, **_setup(agent, root)})
+    return ok({"agent": agent, **_setup(agent, root or paths.ROOT)})
 
 
 register(

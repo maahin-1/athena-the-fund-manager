@@ -14,12 +14,13 @@ import textwrap
 import threading
 import time
 import types
+from pathlib import Path
 
 import anyio
 import pytest
 from mcp import Client
 
-from athena.agent import cli, envelope, mcp as mcp_server, t_status, t_trade, tools
+from athena.agent import cli, envelope, mcp as mcp_server, paths, t_status, t_trade, tools
 
 tools.load_all()
 
@@ -486,6 +487,35 @@ def test_main_serves_stdio_and_returns_zero(monkeypatch):
     monkeypatch.setattr(mcp_server, "stdio_server", lambda: FakeStdio())
     assert mcp_server.main() == 0
     assert calls == ["options", "run R W opts"]
+
+
+def test_main_moves_to_the_repository_root_before_it_serves(monkeypatch, tmp_path):
+    """Every store is a path relative to the working directory, whatever directory the client started the server in."""
+    root, elsewhere = tmp_path / "root", tmp_path / "elsewhere"
+    root.mkdir()
+    elsewhere.mkdir()
+    monkeypatch.setattr(paths, "ROOT", root)
+    monkeypatch.chdir(elsewhere)
+    seen: list[Path] = []
+
+    class FakeServer:
+        def create_initialization_options(self):
+            return "opts"
+
+        async def run(self, read, write, options):
+            seen.append(Path.cwd())
+
+    class FakeStdio:
+        async def __aenter__(self):
+            return "R", "W"
+
+        async def __aexit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(mcp_server, "build_server", lambda: seen.append(Path.cwd()) or FakeServer())
+    monkeypatch.setattr(mcp_server, "stdio_server", lambda: FakeStdio())
+    assert mcp_server.main() == 0
+    assert seen == [root.resolve(), root.resolve()]  # the server is built and run from the root
 
 
 # ---- the real process -----------------------------------------------------------------------------

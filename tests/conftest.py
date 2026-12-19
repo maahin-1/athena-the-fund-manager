@@ -1,3 +1,5 @@
+import os
+
 import pytest
 
 
@@ -19,6 +21,13 @@ def _agent_tests_never_read_settings(monkeypatch):
 
     monkeypatch.setattr(tools, "read_setting", lambda name, *args, **kwargs: "", raising=False)
     monkeypatch.setattr(tools, "_secret_cache", None, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _a_test_cannot_move_the_working_directory_for_the_next(monkeypatch):
+    """The ``athena`` command and the MCP server move to the repository root when they start. A test that runs one leaves the
+    directory it began in for the tests after it."""
+    monkeypatch.chdir(os.getcwd())
 
 
 def pytest_collection_modifyitems(config, items):

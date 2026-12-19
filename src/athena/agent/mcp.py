@@ -28,7 +28,7 @@ import mcp_types as types
 from mcp.server import Server, ServerRequestContext
 from mcp.server.stdio import stdio_server
 
-from athena.agent import tools
+from athena.agent import paths, tools
 from athena.agent.envelope import dumps, fail
 
 SERVER_NAME = "athena"
@@ -158,6 +158,7 @@ def build_server() -> Server:
 
 def main() -> int:
     """Serve over standard input and output until the client closes it. Returns the exit code."""
+    paths.enter_root()  # every store is a path relative to the root, whatever directory the client started this in
     if sys.stdin is None or sys.stdout is None:  # started with a standard stream closed: there is no client to serve
         with contextlib.suppress(Exception):
             print("athena mcp: standard input and output must be open", file=sys.stderr)

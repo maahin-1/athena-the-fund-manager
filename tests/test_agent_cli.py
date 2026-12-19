@@ -3,14 +3,17 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import socket
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 
 import pytest
 
-from athena.agent import cli, envelope, t_status, tools
+from athena.agent import cli, envelope, paths, t_status, t_trade, tools
+from athena.brokers.desk import KillReport
 from athena.ops import gates
 
 
@@ -115,6 +118,62 @@ def test_main_turns_a_crashing_tool_into_a_failure(monkeypatch, capsys):
     res = _only_line(capsys)
     assert res["ok"] is False
     assert res["error"].startswith("internal error")
+
+
+def test_a_tool_that_writes_to_standard_output_cannot_add_a_line(monkeypatch, capfd):
+    """``print``, ``sys.stdout`` and a raw write to descriptor 1 all go to standard error; standard output is the one JSON line."""
+
+    def noisy(args):
+        print("noise")
+        sys.stdout.write("more noise\n")
+        os.write(1, b"raw noise on the descriptor\n")
+        return envelope.ok({"spoke": True})
+
+    monkeypatch.setitem(tools.REGISTRY, "demo_noisy", _fake("demo_noisy", noisy))
+    assert cli.main(["demo_noisy"]) == 0
+    shown = capfd.readouterr()
+    lines = shown.out.splitlines()
+    assert len(lines) == 1 and json.loads(lines[0])["data"] == {"spoke": True}
+    for noise in ("noise\n", "more noise", "raw noise on the descriptor"):
+        assert noise in shown.err
+    print("after")  # the standard output is back to what it was
+    assert capfd.readouterr().out == "after\n"
+
+
+def test_the_command_runs_from_the_repository_root(monkeypatch, tmp_path):
+    """Every store is a path relative to the working directory, so the command moves to the root before any tool runs."""
+    root, elsewhere = tmp_path / "root", tmp_path / "elsewhere"
+    root.mkdir()
+    elsewhere.mkdir()
+    monkeypatch.setattr(paths, "ROOT", root)
+    monkeypatch.chdir(elsewhere)
+    seen: list[Path] = []
+
+    class Desk:
+        def kill(self):
+            seen.append(Path.cwd())
+            return KillReport(["ath-1"])
+
+    monkeypatch.setattr(t_trade, "_desk", lambda: (Desk(), object()))
+    assert cli.main(["trade", "kill"]) == 0
+    assert seen == [root.resolve()]
+    assert Path.cwd() == root.resolve()
+
+
+def test_a_relative_strategy_path_means_the_directory_the_command_was_typed_in(monkeypatch, tmp_path):
+    root = tmp_path / "root"
+    elsewhere = root / "sub"  # a strategy file must be inside the root; the command is typed in a folder of it
+    elsewhere.mkdir(parents=True)
+    (elsewhere / "mine.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(paths, "ROOT", root)
+    monkeypatch.chdir(elsewhere)
+    seen: list[list[str]] = []
+    monkeypatch.setattr("athena.backtest.cli.main", lambda argv: seen.append(list(argv)) or 0)
+    assert cli.main(["backtest", "SBIN", "--strategy", "mine.json"]) == 0
+    assert seen == [["SBIN", f"--strategy={(elsewhere / 'mine.json').resolve()}"]]
+    seen.clear()
+    assert cli.main(["backtest", "SBIN", "--strategy", '{"name": "x"}']) == 0  # JSON text is not a path
+    assert seen and seen[0][1].startswith("--strategy=") and seen[0][1] != '--strategy={"name": "x"}'
 
 
 def test_a_usage_mistake_is_one_json_failure_and_exit_2(capsys):

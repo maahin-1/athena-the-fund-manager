@@ -7,11 +7,14 @@ Required parameters are positional; optional ones are ``--name`` flags.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib
 import json
-from collections.abc import Sequence
+import os
+import sys
+from collections.abc import Iterator, Sequence
 
-from athena.agent import tools
+from athena.agent import paths, tools
 from athena.agent.envelope import dumps, fail
 
 tools.load_all()
@@ -133,6 +136,47 @@ def _serve_mcp() -> int:
     return server.main()
 
 
+def _own_strategy_path(ns: argparse.Namespace) -> None:
+    """Make a relative ``--strategy`` file path absolute against the directory the command was typed in.
+
+    The command moves to the repository root next, so a path left relative would name another file.
+    JSON text given in place of a path is left as it is.
+    """
+    strategy = getattr(ns, "strategy", None)
+    if isinstance(strategy, str) and strategy.strip() and not strategy.lstrip().startswith("{"):
+        ns.strategy = os.path.abspath(strategy)
+
+
+@contextlib.contextmanager
+def _stdout_to_stderr() -> Iterator[None]:
+    """Run with everything meant for standard output going to standard error, both the Python stream and descriptor 1.
+
+    A command prints exactly one JSON line. A wrapped command, a library or a child process that writes
+    to stdout (``print``, or straight to the descriptor) would put a second line in front of it.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        with contextlib.suppress(Exception):
+            stream.flush()
+    try:
+        saved = os.dup(1)
+    except OSError:  # no standard output descriptor to move
+        saved = None
+    try:
+        if saved is not None:
+            with contextlib.suppress(OSError):
+                os.dup2(2, 1)
+        with contextlib.redirect_stdout(sys.stderr):
+            yield
+    finally:
+        for stream in (sys.stdout, sys.stderr):
+            with contextlib.suppress(Exception):
+                stream.flush()
+        if saved is not None:
+            with contextlib.suppress(OSError):
+                os.dup2(saved, 1)
+            os.close(saved)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     try:
@@ -142,8 +186,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     except SystemExit as exc:  # --help
         return exc.code if isinstance(exc.code, int) else 0
+    _own_strategy_path(ns)
+    paths.enter_root()  # every store is a path relative to the root, wherever the command was typed
     if getattr(ns, "_mcp", False):
         return _serve_mcp()
-    result = tools.call(ns._tool, _args_for(tools.REGISTRY[ns._tool], ns))
+    with _stdout_to_stderr():
+        result = tools.call(ns._tool, _args_for(tools.REGISTRY[ns._tool], ns))
     _emit(render_text(result) if getattr(ns, "as_text", False) else dumps(result))
     return 0 if result.get("ok") else 1
