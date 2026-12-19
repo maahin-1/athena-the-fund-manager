@@ -384,7 +384,7 @@ def test_missing_store_gives_hint(world, monkeypatch):
     assert valuation["ok"] is False and valuation["error"].startswith("no data yet: ")
 
     market.DEFAULT_PATH.unlink()
-    for name, args in (("verdict", {"symbol": "SBIN"}), ("screen", {}), ("search", {"text": "state bank"})):
+    for name, args in (("verdict", {"symbol": "SBIN"}), ("analyse", {"symbol": "SBIN"}), ("screen", {}), ("search", {"text": "state bank"})):
         got = tools.call(name, args)
         assert got["ok"] is False, name
         assert got["error"].startswith("no data yet: ") and str(market.DEFAULT_PATH) in got["error"], name
@@ -464,7 +464,28 @@ def test_analyse_returns_the_report_text(world, monkeypatch, capsys):
     assert capsys.readouterr().out == ""
 
 
+def test_analyse_refuses_an_unknown_symbol_before_spending_a_model_call(world, monkeypatch):
+    _no_call_made(monkeypatch, world)
+    got = tools.call("analyse", {"symbol": "NOTASTOCK"})
+    assert got["ok"] is False and got["error"] == "unknown symbol: NOTASTOCK" and got["hint"] == "athena search NOTASTOCK"
+    assert world.calls == []  # the analysis, which calls the models, was never started
+
+
+def test_analyse_hides_a_key_that_reaches_its_report(world, monkeypatch):
+    def main(argv):
+        print("SBIN: hold. sent with Authorization: Bearer TOK12345 and token=abc123")
+        return 0
+
+    monkeypatch.setattr("athena.cli.main", main)
+    got = tools.call("analyse", {"symbol": "SBIN"})
+    assert got["ok"] is True
+    assert "TOK12345" not in json.dumps(got) and "abc123" not in json.dumps(got)
+    assert "SBIN: hold." in got["data"]["text"]
+
+
 def test_analyse_that_needs_clarification_is_a_failure_with_a_search_hint(world, monkeypatch):
+    world.universe.append({"symbol": "NOTASTOCK", "kind": "stock", "name": "Not A Stock Ltd", "isin": ""})  # known, but the name fits more than one
+
     def main(argv):
         print("Which instrument did you mean?\n  1. NOTASTOCK LTD")
         return 2

@@ -154,12 +154,46 @@ def test_backtest_strategy_text_goes_through_a_temporary_file(fake_backtest):
     assert not path.exists()  # removed afterwards
 
 
-def test_backtest_strategy_path_is_passed_as_given(fake_backtest, tmp_path):
-    spec = tmp_path / "mine.json"
+def test_backtest_strategy_path_inside_the_root_is_passed_as_its_full_path(fake_backtest, tmp_path, monkeypatch):
+    monkeypatch.setattr(paths, "ROOT", tmp_path)
+    spec = tmp_path / "strategies" / "mine.json"
+    spec.parent.mkdir()
     spec.write_text("{}", encoding="utf-8")
     assert tools.call("backtest", {"symbol": "SBIN", "strategy": str(spec)})["ok"]
-    assert fake_backtest["argv"] == [["SBIN", f"--strategy={spec}"]]
+    assert fake_backtest["argv"] == [["SBIN", f"--strategy={spec.resolve()}"]]
+    assert tools.call("backtest", {"symbol": "SBIN", "strategy": "strategies/../strategies/mine.json"})["ok"]  # relative to the root the tools run in
     assert spec.exists()  # the person's own file is left alone
+
+
+def test_backtest_refuses_a_strategy_file_outside_the_root(fake_backtest, tmp_path, monkeypatch):
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    root.mkdir()
+    outside.mkdir()
+    monkeypatch.setattr(paths, "ROOT", root)
+    monkeypatch.chdir(root)
+    (outside / "secret.json").write_text('{"token": "x"}', encoding="utf-8")
+    for path in (outside / "secret.json", "../outside/secret.json", outside / "missing.json"):
+        got = tools.call("backtest", {"symbol": "SBIN", "strategy": str(path)})
+        assert got["ok"] is False and "inside the Athena folder" in got["error"], path
+        assert "secret" not in got["error"]
+    assert fake_backtest["argv"] == []  # the command never saw the path
+
+
+def test_backtest_strategy_text_is_accepted_wherever_it_comes_from(fake_backtest, tmp_path, monkeypatch):
+    monkeypatch.setattr(paths, "ROOT", tmp_path / "root")  # not where the temporary file lives
+    assert tools.call("backtest", {"symbol": "SBIN", "strategy": json.dumps({"name": "mine"})})["ok"]
+
+
+def test_backtest_does_not_echo_the_contents_of_a_bad_strategy(monkeypatch, tmp_path):
+    monkeypatch.setattr(paths, "ROOT", tmp_path)
+    spec = tmp_path / "mine.json"
+    spec.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr("athena.backtest.cli.main", lambda argv: print("error: strategy: unexpected key 'PRIVATE_WORD'") or 1)
+    got = tools.call("backtest", {"symbol": "SBIN", "strategy": str(spec)})
+    assert got["ok"] is False and "PRIVATE_WORD" not in json.dumps(got)
+    assert "unexpected key" in got["error"]  # what is wrong is still said
+    bad_text = tools.call("backtest", {"symbol": "SBIN", "strategy": '{"entry": PRIVATE_WORD'})
+    assert bad_text["ok"] is False and "PRIVATE_WORD" not in json.dumps(bad_text) and "line 1 column" in bad_text["error"]
 
 
 def test_backtest_refuses_bad_arguments_without_running(fake_backtest):

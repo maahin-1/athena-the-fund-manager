@@ -253,15 +253,23 @@ def test_status_never_prints_key_values(monkeypatch, quiet_status, capsys):
     out = capsys.readouterr().out
     assert "sk-secret" not in out
     res = json.loads(out)
-    assert res["data"]["keys"] == {"OPENROUTER_API_KEY": "set", "NVIDIA_API_KEY": "set", "OPENAI_API_KEY": "set"}
+    assert _states(res["data"]["keys"]) == {"OPENROUTER_API_KEY": "set", "NVIDIA_API_KEY": "set", "OPENAI_API_KEY": "set"}
 
     assert cli.main(["--text", "status"]) == 0
     assert "sk-secret" not in capsys.readouterr().out
 
 
-def test_status_reports_keys_that_are_not_set(quiet_status):
+def _states(keys: dict) -> dict[str, str]:
+    return {name: entry["state"] for name, entry in keys.items()}
+
+
+def test_status_reports_keys_that_are_not_set_and_what_each_one_switches_off(quiet_status):
     res = tools.call("status", {})
-    assert res["data"]["keys"] == {"OPENROUTER_API_KEY": "not set", "NVIDIA_API_KEY": "not set", "OPENAI_API_KEY": "not set"}
+    keys = res["data"]["keys"]
+    assert _states(keys) == {"OPENROUTER_API_KEY": "not set", "NVIDIA_API_KEY": "not set", "OPENAI_API_KEY": "not set"}
+    assert all(set(entry) == {"state", "without"} and entry["without"] for entry in keys.values())
+    assert keys["OPENROUTER_API_KEY"]["without"] == "model calls use NVIDIA or OpenAI if set; otherwise analyse and verdict --fresh fail"
+    assert "OpenRouter" not in keys["OPENROUTER_API_KEY"]["without"]  # it names the others, not itself
 
 
 def test_status_data_shape(monkeypatch, quiet_status):
@@ -399,7 +407,7 @@ def test_status_shows_a_key_it_cannot_read_as_unknown(monkeypatch, quiet_status)
     monkeypatch.setattr(t_status, "read_setting", broken)
     res = tools.call("status", {})
     assert res["ok"] is True
-    assert res["data"]["keys"] == {"OPENROUTER_API_KEY": "set", "NVIDIA_API_KEY": "unknown", "OPENAI_API_KEY": "set"}
+    assert _states(res["data"]["keys"]) == {"OPENROUTER_API_KEY": "set", "NVIDIA_API_KEY": "unknown", "OPENAI_API_KEY": "set"}
 
 
 def test_status_hides_query_strings_in_job_and_gate_text(monkeypatch, quiet_status, capsys):

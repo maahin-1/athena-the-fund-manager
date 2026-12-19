@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 from pathlib import Path
 from typing import Any
 
+from athena.agent import paths
 from athena.agent.capture import run_main
 from athena.agent.envelope import fail, ok
 from athena.agent.tools import Param, Tool, clean_symbol, redact, register
@@ -22,6 +24,7 @@ from athena.strategies.presets import PRESET_DATA, PRESETS
 RULES = ("trend", "persona", "both")
 MAX_YEARS = 30
 STRATEGY_TEXT_MAX = 100_000
+_QUOTED = re.compile(r"""'[^']{0,200}'|"[^"]{0,200}\"""")  # a name or value the strategy parser quotes back in its message
 DEFAULT_YEARS = 8  # what ``python -m athena.backtest`` uses when no years are given
 
 
@@ -60,18 +63,37 @@ def _strategy_text(args: dict) -> str | None:
     return strategy
 
 
+def _own_file(text: str) -> str:
+    """The strategy file as an absolute path, if it is inside the Athena folder.
+
+    A tool must not be a way to point the backtest at any file on the machine, and its error text can
+    quote what it found there. JSON text has no such limit, since it is the caller's own.
+    """
+    try:
+        # a relative path is relative to the root, where every tool runs; ``resolve`` follows links and ``..``: what is checked is where the file really is
+        resolved = (paths.ROOT / text).resolve()
+        resolved.relative_to(paths.ROOT.resolve())
+    except ValueError:  # outside the folder, or a text that is not a path at all
+        raise ValueError("a strategy file must be inside the Athena folder; give the strategy as JSON text instead") from None
+    except OSError:
+        raise ValueError("the strategy file path cannot be used") from None
+    return str(resolved)
+
+
 def _strategy_file(text: str) -> tuple[str, str | None]:
     """The path to give the command, and a temp file to delete afterwards (or None).
 
     The command reads a strategy from a file, so JSON text is checked here and written to
-    a temporary one.
+    a temporary one; a path must lead to a file inside the Athena folder.
     """
     if not text.lstrip().startswith("{"):
-        return text, None
+        return _own_file(text), None
     try:
         json.loads(text)
-    except ValueError as exc:
-        raise ValueError(f"strategy is not valid JSON: {exc}") from exc
+    except json.JSONDecodeError as exc:  # the position only: the message of a parse error can quote the text
+        raise ValueError(f"strategy is not valid JSON ({exc.msg} at line {exc.lineno} column {exc.colno})") from None
+    except ValueError:
+        raise ValueError("strategy is not valid JSON") from None
     handle, name = tempfile.mkstemp(prefix="athena-strategy-", suffix=".json")
     with os.fdopen(handle, "w", encoding="utf-8") as out:
         out.write(text)
@@ -90,9 +112,11 @@ def _backtest(args: dict) -> dict:
     if preset:
         argv += ["--preset", preset]
     temp: str | None = None
+    from_file = False
     try:
         if strategy:
             path, temp = _strategy_file(strategy)
+            from_file = temp is None
             argv.append(f"--strategy={path}")  # one item, so a path that starts with "-" is still a value
         if years:
             argv += ["--years", str(years)]
@@ -107,6 +131,8 @@ def _backtest(args: dict) -> dict:
         return ok({"text": text})
     # the command reports its errors on stdout; when it says nothing there, what it wrote to stderr is the reason
     short = " ".join((text or redact(got.err)).split())[:300]
+    if from_file:  # the message may quote a key or value out of the person's file: say what is wrong, not what it said
+        short = _QUOTED.sub(lambda found: found.group(0)[0] + "..." + found.group(0)[0], short)
     if got.code == 2:  # the name fits more than one instrument
         return fail(f"{symbol} could be more than one instrument: {short}", f"find the exact symbol with `athena search {symbol}`")
     return fail(f"the backtest of {symbol} failed: {short}", "check the symbol, the strategy and the years, then try again")

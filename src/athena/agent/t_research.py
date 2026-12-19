@@ -243,11 +243,14 @@ def _research(args: dict) -> dict:
 
 def _analyse(args: dict) -> dict:
     symbol = _symbol(args)
+    with _warehouse() as warehouse:  # refuse a made-up symbol before any model call is spent, as `verdict --fresh` does
+        if not _known(warehouse, symbol):
+            return fail(f"unknown symbol: {symbol}", _search_hint(symbol))
     from athena import cli as athena_cli  # heavy imports, only needed for a fresh analysis
 
     got = run_main(athena_cli.main, [symbol])
     if got.code == 0:
-        return ok(as_data(got.out))
+        return ok(as_data(redact(got.out)))  # the report is model output: a key that slipped into it is hidden, as for a failure
     text = redact(" ".join(got.out.split())[:300])
     if got.code == 2:  # the analysis could not settle which instrument was meant
         return fail(f"{symbol} is not a known symbol, or is ambiguous: {text}", _search_hint(symbol))

@@ -28,8 +28,8 @@ tools.load_all()
 DESTRUCTIVE = {"trade_cancel", "trade_kill", "dashboard_stop"}
 OPEN_WORLD = {
     "trade_book", "trade_cancel", "trade_confirm", "trade_kill", "trade_orders", "trade_preview",
-    "brokers_status", "backtest", "analyse", "verdict", "dashboard_start",
-}
+    "backtest", "analyse", "verdict", "dashboard_start",
+}  # brokers_status is not here: it reads the limits file and calls nobody
 
 LIVE = "live_delivery"
 REAL_ORDERS_AT_CONSOLE = "real orders are confirmed by a person at a console"
@@ -100,12 +100,16 @@ def test_descriptions_say_when_a_tool_changes_state_or_spends_model_calls():
     for name, source in tools.REGISTRY.items():
         text = by_name[name].description
         assert text.startswith(source.summary), name
-        assert (" Changes local state." in text) is (not source.read_only), name
+        changes = " Changes local state; in live mode acts on real orders at the broker." if name in ("trade_cancel", "trade_kill") else " Changes local state."
+        assert (changes in text) is (not source.read_only), name
+        assert (" Changes local state." in text) is (not source.read_only and name not in ("trade_cancel", "trade_kill")), name
         assert ("model call" in text.lower()) is source.calls_model, name
         assert text.lower().count("model call") <= 1, name  # said once, not twice
     assert by_name["status"].description == tools.REGISTRY["status"].summary  # nothing to add to a read-only tool
     kill = tools.REGISTRY["trade_kill"].summary
-    assert not kill.endswith(".") and by_name["trade_kill"].description == kill + ". Changes local state."  # a full stop first
+    assert not kill.endswith(".")  # a full stop first
+    assert by_name["trade_kill"].description == kill + ". Changes local state; in live mode acts on real orders at the broker."
+    assert by_name["trade_cancel"].description == tools.REGISTRY["trade_cancel"].summary + ". Changes local state; in live mode acts on real orders at the broker."
     verdict = tools.REGISTRY["verdict"].summary
     assert by_name["verdict"].description == verdict + ". Changes local state."  # its summary already says it spends model calls
 
@@ -272,6 +276,20 @@ def test_bad_arguments_are_a_failure_with_the_tools_own_message(quiet_status):
     got = _session(lambda client: client.call_tool("status", {"port": "eighty"}))
     assert got.is_error is True
     assert "port must be a whole number" in _envelope(got)["error"]
+
+
+def test_an_argument_the_tool_does_not_have_is_an_error_not_silently_dropped(monkeypatch):
+    ran: list[dict] = []
+    monkeypatch.setattr("athena.backtest.cli.main", lambda argv: ran.append(list(argv)) or 0)
+    for args in ({"from": "2019-01-01"}, {"symbol": "SBIN", "from": "2019-01-01", "years": 5}, {"symbol": "SBIN", "yeras": 5}):
+        got = _session(lambda client, args=args: client.call_tool("backtest", args))
+        assert got.is_error is True, args
+        result = _envelope(got)
+        assert result["ok"] is False and "unknown argument" in result["error"]
+        assert "symbol, rule, preset, strategy, years" in result["hint"]  # what it does take
+    assert ran == []  # the backtest never started
+    ok_call = _session(lambda client: client.call_tool("backtest", {"symbol": "SBIN", "years": None}))  # a known option left null is still fine
+    assert ok_call.is_error is False and ran == [["SBIN"]]
 
 
 def test_the_text_is_strict_ascii_json_even_with_nan_and_non_ascii(monkeypatch):

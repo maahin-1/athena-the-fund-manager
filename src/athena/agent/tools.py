@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib
 import re
+import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -52,7 +53,8 @@ SECRET_SETTINGS = (
 _SECRET_MIN_LENGTH = 8  # a shorter value would also hide ordinary words
 REDACT_MAX_CHARS = 20000  # error text longer than this is cut, so the patterns below stay fast
 _TRUNCATED = " ...[truncated]"
-_secret_cache: tuple[str, ...] | None = None
+SECRET_CACHE_SECONDS = 300  # a key set or changed while the process runs is hidden from the next read after this long
+_secret_cache: tuple[tuple[str, ...], float] | None = None  # the values, and when they were read
 
 # Tool modules ``load_all`` imports. Each module registers its tools on import.
 _TOOL_MODULES = ("t_status", "t_research", "t_backtest", "t_jobs", "t_dashboard", "t_trade", "t_agents")
@@ -102,10 +104,19 @@ def hide_queries(message: str) -> str:
     return _REQUEST_PATH_QUERY.sub(r"\1?<redacted>", message)
 
 
+def _now() -> float:
+    """A clock that only goes forward. A seam the tests replace."""
+    return time.monotonic()
+
+
 def _configured_secrets() -> tuple[str, ...]:
-    """The values of the configured key settings, longest first. Read once per process, never shown."""
+    """The values of the configured key settings, longest first. Read again after ``SECRET_CACHE_SECONDS``, never shown.
+
+    A server that runs for days would otherwise keep hiding only the keys it saw at start: a key added later to the settings
+    file would show in error text.
+    """
     global _secret_cache
-    if _secret_cache is None:
+    if _secret_cache is None or _now() - _secret_cache[1] >= SECRET_CACHE_SECONDS:
         found: set[str] = set()
         for name in SECRET_SETTINGS:
             try:
@@ -114,8 +125,8 @@ def _configured_secrets() -> tuple[str, ...]:
                 continue
             if isinstance(value, str) and len(value) >= _SECRET_MIN_LENGTH:
                 found.add(value)
-        _secret_cache = tuple(sorted(found, key=len, reverse=True))
-    return _secret_cache
+        _secret_cache = (tuple(sorted(found, key=len, reverse=True)), _now())
+    return _secret_cache[0]
 
 
 def redact(text: str) -> str:

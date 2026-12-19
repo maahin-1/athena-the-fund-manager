@@ -81,6 +81,30 @@ def test_as_data_json_or_text():
     assert capture.as_data("") == {"text": ""}
 
 
+def test_the_configured_secret_values_are_read_again_after_five_minutes(monkeypatch):
+    """A long-running server must start hiding a key that was added after it started."""
+    now = [1000.0]
+    settings = {"OPENAI_API_KEY": ""}
+    reads: list[str] = []
+    monkeypatch.setattr(tools, "_now", lambda: now[0])
+    monkeypatch.setattr(tools, "read_setting", lambda name, *a, **k: reads.append(name) or settings.get(name, ""))
+    monkeypatch.setattr(tools, "_secret_cache", None)
+    text = "refused for sk-late-1234567890"
+    assert tools.redact(text) == text  # no key is set yet
+    first_reads = len(reads)
+    assert first_reads == len(tools.SECRET_SETTINGS)
+
+    settings["OPENAI_API_KEY"] = "sk-late-1234567890"
+    now[0] += tools.SECRET_CACHE_SECONDS - 1
+    assert tools.redact(text) == text  # still the earlier read: the settings file is not opened on every error
+    assert len(reads) == first_reads
+
+    now[0] += 1
+    assert tools.redact(text) == "refused for <redacted>"
+    assert len(reads) == 2 * first_reads
+    assert tools.redact(text) == "refused for <redacted>" and len(reads) == 2 * first_reads  # and cached again
+
+
 def test_clean_symbol():
     assert tools.clean_symbol(" sbin ") == "SBIN"
     assert tools.clean_symbol("M&M") == "M&M"

@@ -13,7 +13,12 @@ from athena.ops.cli import assess_job
 from athena.ops.jobs import all_status
 
 DEFAULT_PORT = 8700
-KEYS = ("OPENROUTER_API_KEY", "NVIDIA_API_KEY", "OPENAI_API_KEY")
+# Each model key, and what is switched off when it is not set: the other providers take over, and with none set the model tools fail.
+KEYS = {
+    "OPENROUTER_API_KEY": "model calls use NVIDIA or OpenAI if set; otherwise analyse and verdict --fresh fail",
+    "NVIDIA_API_KEY": "model calls use OpenRouter or OpenAI if set; otherwise analyse and verdict --fresh fail",
+    "OPENAI_API_KEY": "model calls use OpenRouter or NVIDIA if set; otherwise analyse and verdict --fresh fail",
+}
 _PROBE_SECONDS = 2
 _PROBE_BODY_MAX = 65536
 
@@ -64,14 +69,15 @@ def _data(now: datetime) -> list[dict]:
         return [{"level": gates.WARN, "line": f"could not run the data checks: {type(exc).__name__}"}]
 
 
-def _keys() -> dict[str, str]:
-    """Only whether each key is set. The value is never kept, shown or logged."""
-    out: dict[str, str] = {}
-    for name in KEYS:
+def _keys() -> dict[str, dict[str, str]]:
+    """Whether each key is set, and what is switched off without it. The value is never kept, shown or logged."""
+    out: dict[str, dict[str, str]] = {}
+    for name, without in KEYS.items():
         try:
-            out[name] = "set" if read_setting(name) else "not set"
+            state = "set" if read_setting(name) else "not set"
         except Exception:  # noqa: BLE001 - an unreadable settings file must not break status
-            out[name] = "unknown"
+            state = "unknown"
+        out[name] = {"state": state, "without": without}
     return out
 
 

@@ -11,7 +11,7 @@ pip install -e .
 athena status
 ```
 
-`athena status` answers with JSON: whether the dashboard is up, how the background jobs are doing, whether the data is fresh and which keys are set (never their values). If it prints `{"ok": true, ...}`, the install works. `athena tools` lists every tool, and `athena <command> --help` shows the arguments of one. Add `--text` to print for a person instead of JSON.
+`athena status` answers with JSON: whether the dashboard is up, how the background jobs are doing, whether the data is fresh and which keys are set (never their values), with what each key switches off when it is not set. If it prints `{"ok": true, ...}`, the install works. `athena tools` lists every tool, and `athena <command> --help` shows the arguments of one. Add `--text` to print for a person instead of JSON.
 
 Every answer is one JSON object: `{ok, data, as_of}` when it worked, `{ok: false, error, hint}` when it did not. The command exits 0 on success, 1 on a failed tool and 2 on a usage mistake.
 
@@ -44,7 +44,7 @@ Every answer is one JSON object: `{ok, data, as_of}` when it worked, `{ok: false
 | `valuation` | Low, base and high value per share for one company, with the assumptions behind them | read-only |
 | `verdict` | The stored verdict for one company; --fresh makes a new one with the models and spends model calls | changes state, spends model calls |
 
-"Changes state" means the tool writes to local files, starts or stops a process, or places or cancels a paper order. "Spends model calls" means it calls a language model and counts against the daily request caps; run those only when a person asks for a fresh analysis or verdict. `backtest` also reaches the network for prices.
+"Changes state" means the tool writes to local files, starts or stops a process, or places or cancels a paper order. In live mode `trade_cancel` and `trade_kill` act on real orders at the broker. "Spends model calls" means it calls a language model and counts against the daily request caps; run those only when a person asks for a fresh analysis or verdict. `backtest` also reaches the network for prices. Its `strategy` is the strategy as JSON text, or the path of a JSON file inside the Athena folder; a path anywhere else is refused.
 
 `trade_preview` checks the limit price against a live price, and the only live price Athena has is the dashboard's own stream on port 8700. With the dashboard not running it answers `ok: false`, "no live price: the dashboard on port 8700 is not running", with the hint `athena dashboard start`; with it running but no price for the symbol it says so, and for a symbol that is not in the universe it points at `athena search SYMBOL`. `dashboard_start` starts the dashboard without its background data jobs (they use the network and some call a model); add `jobs` (`athena dashboard start --jobs`) to start them too.
 
@@ -77,7 +77,9 @@ An agent with no MCP support can run `athena <command>` in a shell instead.
 
 - Paper mode is the default. `trade_preview` and `trade_confirm` work on the paper desk.
 - No agent sends a real order. Real orders need live mode set by a person, a pinned limits file and the order typed back at a console by that person. In live mode `trade_preview` returns no token and `trade_confirm` refuses.
-- `trade_kill` is always safe: it switches trading off and cancels open orders.
+- `trade_kill` is always safe: it switches trading off and cancels open orders. If the order desk cannot be built (a broken limits file, a broker that will not log in) it still writes the kill switch and says that the open orders were not cancelled, so cancel them at the broker. In live mode the cancels reach real orders.
+- MCP calls run one at a time, so `trade_kill` waits behind a running `backtest` or `analyse`. For an urgent stop use `python -m athena.brokers kill` at a console.
+- The `athena` command and the MCP server move to the repository root when they start, because every store is a path relative to it; a relative `--strategy` path is read as typed.
 - Never print keys or tokens. Error text from every tool is scrubbed of key values, and `status` shows which keys are set, not what they are.
 - Do not read, search within, edit or print environment files (`.env`, `.env.*`, `*.env`, `.envrc`) at any depth. See `AGENTS.md` for the full access policy.
 - Everything binds to `127.0.0.1`.
