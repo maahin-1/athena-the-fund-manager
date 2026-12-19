@@ -7,6 +7,7 @@ Required parameters are positional; optional ones are ``--name`` flags.
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 from collections.abc import Sequence
 
@@ -68,6 +69,7 @@ def build_parser() -> argparse.ArgumentParser:
         for param in tool.params:
             _add_param(leaf, param)
         leaf.set_defaults(_tool=tool.name)
+    top.add_parser("mcp", help="serve every tool over MCP on standard input and output (for an agent client)").set_defaults(_mcp=True)
     return parser
 
 
@@ -105,6 +107,16 @@ def _emit(text: str) -> None:
         print(text.encode("ascii", "replace").decode("ascii"))
 
 
+def _serve_mcp() -> int:
+    """``athena mcp``: not a registry tool, since it serves the registry rather than being in it."""
+    try:
+        server = importlib.import_module("athena.agent.mcp")  # by name, so a missing SDK is reported here and not at startup
+    except ImportError:
+        print(dumps(fail("the MCP server needs the mcp package, which is not installed", "pip install mcp==2.4.0")))
+        return 1
+    return server.main()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     try:
@@ -114,6 +126,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     except SystemExit as exc:  # --help
         return exc.code if isinstance(exc.code, int) else 0
+    if getattr(ns, "_mcp", False):
+        return _serve_mcp()
     result = tools.call(ns._tool, _args_for(tools.REGISTRY[ns._tool], ns))
     _emit(render_text(result) if getattr(ns, "as_text", False) else dumps(result))
     return 0 if result.get("ok") else 1
