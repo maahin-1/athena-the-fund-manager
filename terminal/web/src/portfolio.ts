@@ -70,13 +70,23 @@ export interface Totals {
 const finite = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n);
 const positive = (n: unknown): n is number => finite(n) && n > 0;
 
-/** The holdings with a price each: the live quote if it is at most AGE_LIVE_MS old, else the stored close (labelled with its day), else an older quote labelled with its age, else none. */
+/** A series suffix the exchange or broker adds to a trading symbol: a dash and a letter followed by a letter or a digit (SBIN-EQ, IDEA-BE, X-BZ, Y-BL, Z-N1). Angel One's
+ * tradingsymbols look like SBIN-EQ; the feed and the stored closes are named SBIN. */
+const SERIES_SUFFIX = /-[A-Z][A-Z0-9]$/i;
+
+/** The symbol without its series suffix, or the symbol itself when it has none. */
+export const baseSymbol = (symbol: string): string => symbol.replace(SERIES_SUFFIX, '');
+
+/** The holdings with a price each: the live quote if it is at most AGE_LIVE_MS old, else the stored close (labelled with its day), else an older quote labelled with its age, else none.
+ * A symbol is looked up as given first, then without its series suffix (SBIN-EQ then SBIN). */
 export function rows(holdings: readonly Holding[], closes: Readonly<Record<string, Close>>, quotes: ReadonlyMap<string, QuoteLike>, now: number): Row[] {
   return holdings.map((h) => {
-    const quote = quotes.get(h.symbol) ?? quotes.get(h.symbol.toUpperCase());
+    const names = [...new Set([h.symbol, h.symbol.toUpperCase(), baseSymbol(h.symbol), baseSymbol(h.symbol).toUpperCase()])];
+    const quote = names.map((n) => quotes.get(n)).find((q) => q !== undefined);
     const quoted = quote && positive(quote.l) ? quote : undefined;
     const quoteAge = quoted && finite(quoted.t) && quoted.t > 0 ? Math.max(0, now - quoted.t) : null; // a quote with no exchange time has an unknown age: it is not called live
-    const stored = Object.hasOwn(closes, h.symbol) ? closes[h.symbol] : undefined;
+    const closeKey = names.find((n) => Object.hasOwn(closes, n));
+    const stored = closeKey === undefined ? undefined : closes[closeKey];
     let last: number | null = null;
     let lastSource: Row['lastSource'] = null;
     let lastLabel = '';
@@ -127,8 +137,12 @@ export function totals(list: readonly Row[]): Totals {
 export function watched(p: Portfolio | null): string[] {
   if (!p) return [];
   const all = new Set<string>();
-  for (const h of p.paper.holdings) all.add(h.symbol);
-  if (p.broker && 'holdings' in p.broker) for (const h of p.broker.holdings) all.add(h.symbol);
+  const add = (symbol: string): void => {
+    all.add(symbol);
+    all.add(baseSymbol(symbol)); // the feed names SBIN where the broker says SBIN-EQ
+  };
+  for (const h of p.paper.holdings) add(h.symbol);
+  if (p.broker && 'holdings' in p.broker) for (const h of p.broker.holdings) add(h.symbol);
   return [...all].sort();
 }
 
@@ -162,7 +176,7 @@ export function readPortfolio(body: unknown): Portfolio | null {
   if (body.broker !== null && body.broker !== undefined) {
     const b = body.broker;
     if (!isObject(b) || typeof b.name !== 'string') return null;
-    if (b.error !== undefined) broker = { name: b.name, error: String(b.error) };
+    if ('error' in b) broker = { name: b.name, error: typeof b.error === 'string' && b.error !== '' ? b.error : 'the broker gave no reason' }; // null or a non-string is never shown as "null"
     else {
       const book = readBook(b);
       if (!book) return null;

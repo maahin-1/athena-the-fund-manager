@@ -4,7 +4,7 @@ import { Feed, type Quote, type SocketLike } from '../src/feed';
 import type { PanelState } from '../src/layout';
 import { LinkBus } from '../src/links';
 import type { AppContext } from '../src/panels/base';
-import { NO_BROKER_TEXT, POLL_MS, PortfolioPanel } from '../src/panels/portfolio';
+import { DEFAULT_WIDE_PX, NO_BROKER_TEXT, POLL_MS, PortfolioPanel, STRIP_PX } from '../src/panels/portfolio';
 
 const SBIN = { symbol: 'SBIN', exchange: 'NSE', quantity: 10, average_price: 100 };
 const TCS = { symbol: 'TCS', exchange: 'NSE', quantity: 2, average_price: 3000 };
@@ -44,6 +44,9 @@ interface Rig {
   socket: FakeSocket;
   states: Record<string, PanelState>;
   changed: ReturnType<typeof vi.fn>;
+  sizeColumn: ReturnType<typeof vi.fn>;
+  /** The width the fake dock reports for the panel's group. */
+  width: { px: number };
 }
 
 function rig(states: Record<string, PanelState> = { 'portfolio-1': { type: 'portfolio', group: 'none' } }): Rig {
@@ -52,6 +55,8 @@ function rig(states: Record<string, PanelState> = { 'portfolio-1': { type: 'port
   feed.connect();
   socket.onopen?.({});
   const changed = vi.fn();
+  const sizeColumn = vi.fn();
+  const width = { px: 420 };
   const ctx = {
     feed,
     bus: new LinkBus(),
@@ -59,8 +64,10 @@ function rig(states: Record<string, PanelState> = { 'portfolio-1': { type: 'port
     changed,
     retitle: () => {},
     linkChanged: () => {},
+    sizeColumn,
+    columnWidth: () => width.px,
   } as unknown as AppContext;
-  return { ctx, feed, socket, states, changed };
+  return { ctx, feed, socket, states, changed, sizeColumn, width };
 }
 
 /** Let the pending fetch and its promise chain finish. */
@@ -220,6 +227,56 @@ describe('the portfolio panel', () => {
     click(again, '.pf-collapse');
     expect(r.states['portfolio-1']!.shrunk).toBe(false);
     expect(again.element.classList.contains('pf-collapsed')).toBe(false);
+  });
+
+  it('shrinking sizes the column to a strip and saves its width; opening it gives the width back', async () => {
+    const r = rig();
+    const p = await open(r);
+    r.width.px = 412.4;
+    click(p, '.pf-collapse');
+    expect(r.sizeColumn).toHaveBeenLastCalledWith('portfolio-1', STRIP_PX);
+    expect(STRIP_PX).toBe(150);
+    expect(r.states['portfolio-1']!.wide).toBe(412);
+    r.width.px = STRIP_PX;
+    click(p, '.pf-collapse');
+    expect(r.sizeColumn).toHaveBeenLastCalledWith('portfolio-1', 412);
+    expect(r.sizeColumn).toHaveBeenCalledTimes(2);
+    // shrunk again while it is already no wider than a strip: the saved width is not overwritten with the strip's
+    r.width.px = 100;
+    click(p, '.pf-collapse');
+    expect(r.states['portfolio-1']!.wide).toBe(412);
+  });
+
+  it('opens to 300 px when no width was saved', async () => {
+    const r = rig({ 'portfolio-1': { type: 'portfolio', group: 'none', shrunk: true } });
+    const p = await open(r);
+    expect(r.sizeColumn).not.toHaveBeenCalled(); // restoring a saved layout leaves the dock's own widths alone
+    click(p, '.pf-collapse');
+    expect(r.sizeColumn).toHaveBeenCalledWith('portfolio-1', DEFAULT_WIDE_PX);
+    expect(DEFAULT_WIDE_PX).toBe(300);
+  });
+
+  it('rebuilds the table on quote ticks at most once a second', async () => {
+    const r = rig();
+    const p = await open(r);
+    const tick = (price: number): void => {
+      r.socket.onmessage?.({ data: JSON.stringify({ type: 'q', q: [quote('SBIN', price, Date.now())] }) });
+    };
+    const last = (): string => p.element.querySelector('tr[data-symbol="SBIN"] .pf-last')!.textContent!;
+    tick(110);
+    expect(last()).toBe('110.00'); // the first tick paints at once
+    vi.advanceTimersByTime(300);
+    tick(111);
+    vi.advanceTimersByTime(300);
+    tick(112);
+    expect(last()).toBe('110.00'); // within the second: not yet
+    vi.advanceTimersByTime(399);
+    expect(last()).toBe('110.00');
+    vi.advanceTimersByTime(1);
+    expect(last()).toBe('112.00'); // one paint at the end of the second, with the newest price
+    vi.advanceTimersByTime(1000);
+    tick(113);
+    expect(last()).toBe('113.00');
   });
 
   it('colours the strip red for a loss and keeps the chosen tab on reload', async () => {

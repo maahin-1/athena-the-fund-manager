@@ -751,7 +751,8 @@ abbr.fact { text-decoration: underline dotted; cursor: help; }
 .pf-src-stale { color: var(--label); }
 .pf-table td, .pf-table th { white-space: nowrap; }
 /* shrunk: only the profit or loss and the button to open it again */
-.portfolio.pf-collapsed .pb { flex-direction: row; align-items: center; justify-content: space-between; }
+.portfolio.pf-collapsed .pb { flex-direction: row; flex-wrap: wrap; align-items: center; justify-content: space-between; }
+.portfolio.pf-collapsed .pf-strip { flex-wrap: wrap; gap: 0 6px; min-width: 0; }
 .portfolio.pf-collapsed .pf-head { order: 2; }
 .portfolio.pf-collapsed .pf-head > :not(.pf-collapse) { display: none; }
 .portfolio.pf-collapsed .pf-strip { display: flex; order: 1; }

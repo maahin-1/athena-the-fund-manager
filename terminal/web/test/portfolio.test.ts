@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { AGE_LIVE_MS } from '../src/feed';
 import { deserialize, PANEL_TYPES, PRESET_NAMES, PRESETS, serialize } from '../src/layout';
-import { failureText, readPortfolio, rows, totals, watched, type Close, type Holding, type Row } from '../src/portfolio';
+import { baseSymbol, failureText, readPortfolio, rows, totals, watched, type Close, type Holding, type Row } from '../src/portfolio';
 
 const NOW = Date.UTC(2026, 11, 19, 10, 0, 0);
 const hold = (symbol: string, quantity: number, average_price: number): Holding => ({ symbol, exchange: 'NSE', quantity, average_price });
@@ -51,6 +51,26 @@ describe('rows', () => {
     expect(hours).toMatchObject({ lastSource: 'stale', lastLabel: '3h old' });
     expect(unknown).toMatchObject({ lastSource: 'stale', lastLabel: 'age unknown' });
     for (const r of [five, hours, unknown]) expect(r.lastLabel).not.toContain('live');
+  });
+
+  it('has no percent for a quantity of zero', () => {
+    const [r] = rows([hold('SBIN', 0, 100)], {}, quotes({ SBIN: { l: 110, t: NOW } }), NOW);
+    expect(r).toMatchObject({ value: 0, pnl: 0, pnlPct: null });
+  });
+
+  it('finds the price of a broker symbol with a series suffix under the plain name, and prefers the name as given', () => {
+    const q = quotes({ SBIN: { l: 810, t: NOW }, 'IDEA-BE': { l: 9, t: NOW } });
+    const c: Record<string, Close> = { TCS: { close: 4000, date: '2026-12-18' } };
+    const [sbin, tcs, idea, bz, none] = rows([hold('SBIN-EQ', 1, 700), hold('TCS-EQ', 1, 3000), hold('IDEA-BE', 1, 8), hold('YES-BZ', 1, 20), hold('NOPE-EQ', 1, 5)], c, q, NOW);
+    expect(sbin).toMatchObject({ symbol: 'SBIN-EQ', last: 810, lastSource: 'live' }); // the row keeps the broker's name
+    expect(tcs).toMatchObject({ last: 4000, lastSource: 'close' });
+    expect(idea).toMatchObject({ last: 9 }); // its own name has a quote: used as given
+    expect(bz.last).toBeNull();
+    expect(none.last).toBeNull();
+    expect(baseSymbol('SBIN-EQ')).toBe('SBIN');
+    expect(baseSymbol('X-BL')).toBe('X');
+    expect(baseSymbol('BAJAJ-AUTO')).toBe('BAJAJ-AUTO'); // a dash inside a name is not a series
+    expect(baseSymbol('M&M')).toBe('M&M');
   });
 
   it('ignores a quote or close that is not a usable price', () => {
@@ -110,6 +130,15 @@ describe('reading the server answer', () => {
     const p = readPortfolio({ mode: 'paper', broker: { name: 'a', ...book, holdings: [...book.holdings, { symbol: 'TCS', exchange: 'NSE', quantity: 1, average_price: 1 }] }, paper: book, closes: {} });
     expect(watched(p)).toEqual(['SBIN', 'TCS']);
     expect(watched(null)).toEqual([]);
+    const suffixed = readPortfolio({ mode: 'paper', broker: { name: 'a', ...book, holdings: [{ symbol: 'SBIN-EQ', exchange: 'NSE', quantity: 1, average_price: 1 }] }, paper: { ...book, holdings: [] }, closes: {} });
+    expect(watched(suffixed)).toEqual(['SBIN', 'SBIN-EQ']); // the feed's name is watched too
+  });
+
+  it('never shows a missing broker error as the word null', () => {
+    for (const error of [null, 5, '', { code: 1 }]) {
+      const p = readPortfolio({ mode: 'paper', broker: { name: 'angel', error }, paper: book, closes: {} });
+      expect(p?.broker).toEqual({ name: 'angel', error: 'the broker gave no reason' });
+    }
   });
 
   it('words a failed fetch from the status and body', () => {
@@ -132,7 +161,8 @@ describe('the layout', () => {
       expect(ids).toHaveLength(1);
       const place = model.arrangement?.find((p) => p.id === ids[0]);
       expect(place?.type).toBe('portfolio');
-      expect(place?.ref && model.arrangement?.some((p) => p.id === place.ref)).toBe(true); // placed beside a panel the layout has
+      expect(place).toMatchObject({ direction: 'right', size: 260 });
+      expect(place?.ref).toBeUndefined(); // no reference panel: it docks at the right edge of the whole layout
       expect(model.panels[ids[0]!]?.group).toBe('none'); // it follows no symbol
       expect(deserialize(serialize(model)).panels[ids[0]!]?.type).toBe('portfolio');
     }

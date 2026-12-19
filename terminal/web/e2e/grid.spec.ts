@@ -1,4 +1,4 @@
-import { expect as baseExpect, test, type Page } from '@playwright/test';
+import { expect as baseExpect, test, type Page } from './fixtures';
 
 // the charts' daily bars come from a real server that is sometimes busy: a load takes seconds, not milliseconds
 const expect = baseExpect.configure({ timeout: 15_000 });

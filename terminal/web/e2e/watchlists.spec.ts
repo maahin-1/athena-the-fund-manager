@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page } from './fixtures';
 
 const command = (page: Page) => page.getByLabel('command line');
 const row = (page: Page, symbol: string) => page.locator(`.wl-row[data-symbol="${symbol}"]`);

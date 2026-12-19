@@ -7,6 +7,11 @@ import { el, Panel, type AppContext } from './base';
 export const POLL_MS = 30_000;
 /** How often the ages on the screen are redrawn between fetches. */
 const REPAINT_MS = 5_000;
+/** The table is rebuilt on a quote tick at most this often. */
+const TICK_PAINT_MS = 1_000;
+/** The width of the column when it is a strip, and the width it opens to when no earlier width was saved. */
+export const STRIP_PX = 150;
+export const DEFAULT_WIDE_PX = 300;
 
 export const NO_BROKER_TEXT = 'No broker connected: set `broker` in .athena/broker.json and run `python -m athena.brokers check --broker NAME`';
 
@@ -22,6 +27,8 @@ export class PortfolioPanel extends Panel {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private repaint: ReturnType<typeof setInterval> | null = null;
   private inFlight = false;
+  private tickTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastTickPaint = 0;
   private readonly head = el('div', 'pf-head');
   private readonly strip = el('div', 'pf-strip');
   private readonly tabs = el('div', 'pf-tabs');
@@ -51,7 +58,13 @@ export class PortfolioPanel extends Panel {
   protected build(): void {
     this.collapse.type = 'button';
     this.collapse.addEventListener('click', () => {
-      this.state.shrunk = !this.shrunk;
+      const shrinking = !this.shrunk;
+      if (shrinking) {
+        const now = this.ctx.columnWidth(this.id);
+        if (now > STRIP_PX) this.state.wide = Math.round(now); // what opening it again gives back
+        this.ctx.sizeColumn(this.id, STRIP_PX);
+      } else this.ctx.sizeColumn(this.id, this.state.wide ?? DEFAULT_WIDE_PX);
+      this.state.shrunk = shrinking;
       this.ctx.changed();
       this.paint();
     });
@@ -121,7 +134,20 @@ export class PortfolioPanel extends Panel {
   protected onQuotes(quotes: Quote[]): void {
     if (!this.data) return;
     const held = new Set(watched(this.data));
-    if (quotes.some((q) => held.has(q.s))) this.paint();
+    if (!quotes.some((q) => held.has(q.s))) return;
+    // the first tick paints at once; the ones after it within a second wait for one paint at the end of that second
+    if (this.tickTimer) return;
+    const wait = this.lastTickPaint + TICK_PAINT_MS - Date.now();
+    if (wait <= 0) {
+      this.lastTickPaint = Date.now();
+      this.paint();
+    } else {
+      this.tickTimer = setTimeout(() => {
+        this.tickTimer = null;
+        this.lastTickPaint = Date.now();
+        this.paint();
+      }, wait);
+    }
   }
 
   private book(): { book: Book | null; name: string; note: string } {
@@ -244,6 +270,7 @@ export class PortfolioPanel extends Panel {
   dispose(): void {
     if (this.timer) clearTimeout(this.timer);
     if (this.repaint) clearInterval(this.repaint);
+    if (this.tickTimer) clearTimeout(this.tickTimer);
     super.dispose(); // sets disposed and lets the feed forget this panel's symbols
   }
 }

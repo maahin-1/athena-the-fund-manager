@@ -1,4 +1,4 @@
-import { expect as baseExpect, test, type Page } from '@playwright/test';
+import { expect as baseExpect, test, type Page } from './fixtures';
 import { expiryIn, FIXTURE_EXPIRIES } from './derivs-fixture';
 
 const expect = baseExpect.configure({ timeout: 15_000 });

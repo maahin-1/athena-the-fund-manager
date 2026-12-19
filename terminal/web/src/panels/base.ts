@@ -24,6 +24,8 @@ export interface AppContext {
   retitle(id: string, text: string): void; // the panel's tab shows this
   linkChanged(id: string): void; // a panel's link colour changed
   isKnown(symbol: string): Promise<boolean>; // whether the market lists this stock, ETF or index
+  sizeColumn(id: string, width: number): void; // make the dock group holding this panel this many pixels wide
+  columnWidth(id: string): number; // the width of the dock group holding this panel now, 0 when it is not known
 }
 
 export const TITLES: Record<PanelType, string> = { watchlist: 'Watchlist', chart: 'Chart', depth: 'Depth', quote: 'Quote', tape: 'Tape', analysis: 'Analysis', verdict: 'Verdict', details: 'Details', notes: 'Notes', portfolio: 'Portfolio' };

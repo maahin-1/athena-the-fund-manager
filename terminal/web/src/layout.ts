@@ -12,6 +12,7 @@ export interface PanelState {
   collapsed?: string[]; // the Details panel's sections that are shut
   shrunk?: boolean; // the Portfolio panel is shrunk to its profit-or-loss strip (`collapsed` is the Details panel's list of shut sections)
   tab?: 'broker' | 'paper'; // the Portfolio panel's chosen tab
+  wide?: number; // the Portfolio column's width in pixels before it was shrunk, so opening it again gives that width back
 }
 
 /** Where a panel goes when a layout is built from a recipe (the presets) rather than from a saved dock. */
@@ -95,7 +96,7 @@ export const PRESETS: Record<PresetName, () => LayoutModel> = {
         { id: 'quote-1', type: 'quote', ref: 'depth-1', direction: 'below', size: 310 },
         { id: 'details-1', type: 'details', ref: 'watchlist-1', direction: 'below', size: 420 },
         { id: 'tape-1', type: 'tape', ref: 'chart-1', direction: 'below', size: 40 },
-        { id: 'portfolio-1', type: 'portfolio', ref: 'depth-1', direction: 'right', size: 300 },
+        { id: 'portfolio-1', type: 'portfolio', direction: 'right', size: 260 },
       ],
     ),
   B: () =>
@@ -114,7 +115,7 @@ export const PRESETS: Record<PresetName, () => LayoutModel> = {
         { id: 'chart-3', type: 'chart', ref: 'chart-1', direction: 'below' },
         { id: 'chart-4', type: 'chart', ref: 'chart-2', direction: 'below' },
         { id: 'tape-1', type: 'tape', ref: 'chart-3', direction: 'below', size: 40 },
-        { id: 'portfolio-1', type: 'portfolio', ref: 'chart-2', direction: 'right', size: 300 },
+        { id: 'portfolio-1', type: 'portfolio', direction: 'right', size: 260 },
       ],
     ),
   C: () =>
@@ -133,7 +134,7 @@ export const PRESETS: Record<PresetName, () => LayoutModel> = {
         { id: 'depth-1', type: 'depth', ref: 'quote-1', direction: 'below', size: 260 },
         { id: 'watchlist-1', type: 'watchlist', ref: 'chart-1', direction: 'right', size: 300 },
         { id: 'tape-1', type: 'tape', ref: 'chart-1', direction: 'below', size: 40 },
-        { id: 'portfolio-1', type: 'portfolio', ref: 'watchlist-1', direction: 'below', size: 260 },
+        { id: 'portfolio-1', type: 'portfolio', direction: 'right', size: 260 },
       ],
     ),
   M: () =>
@@ -171,7 +172,7 @@ export const PRESETS: Record<PresetName, () => LayoutModel> = {
         { id: 'analysis-1', type: 'analysis', ref: 'chart-1', direction: 'right', size: 420 },
         { id: 'verdict-1', type: 'verdict', ref: 'analysis-1', direction: 'below', size: 380 },
         { id: 'tape-1', type: 'tape', ref: 'chart-1', direction: 'below', size: 40 },
-        { id: 'portfolio-1', type: 'portfolio', ref: 'analysis-1', direction: 'right', size: 300 },
+        { id: 'portfolio-1', type: 'portfolio', direction: 'right', size: 260 },
       ],
     ),
 };

@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page } from './fixtures';
 
 /** The page fills the window it is given and nothing sticks out of it: at desktop, laptop, tablet and phone sizes, in every view, after resizing the
  * window, when a layout saved in another window size is restored, and for the pop-ups. */

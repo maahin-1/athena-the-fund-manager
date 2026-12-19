@@ -173,6 +173,14 @@ class App implements AppContext {
     this.dock?.getPanel(id)?.api.setTitle(text);
   }
 
+  sizeColumn(id: string, width: number): void {
+    this.dock.getPanel(id)?.group.api.setSize({ width });
+  }
+
+  columnWidth(id: string): number {
+    return this.dock.getPanel(id)?.group.api.width ?? 0;
+  }
+
   linkChanged(_id: string): void {
     this.paintHeaders();
   }
@@ -322,7 +330,8 @@ class App implements AppContext {
           const horizontal = p.direction === 'left' || p.direction === 'right';
           this.dock.addPanel({
             id: p.id, component: p.type, title: TITLES[p.type],
-            ...(p.ref && p.direction ? { position: { referencePanel: p.ref, direction: p.direction } } : {}),
+            // a placement with no reference panel docks at the edge of the whole layout (the portfolio column is at the right edge, whatever the rest of the preset is)
+            ...(p.ref && p.direction ? { position: { referencePanel: p.ref, direction: p.direction } } : !p.ref && p.direction && p.direction !== 'within' ? { position: { direction: p.direction } } : {}),
             ...(p.size ? (horizontal ? { initialWidth: p.size } : { initialHeight: p.size }) : {}),
           });
         }
