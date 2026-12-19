@@ -10,11 +10,11 @@ def pytest_configure(config):
 
 
 @pytest.fixture(autouse=True)
-def _agent_tests_never_read_settings(request, monkeypatch):
-    """The agent tools redact the configured key values from error text. In the agent tests that
-    lookup is a fake that finds nothing, so the real settings file is never opened."""
-    if not request.node.path.name.startswith("test_agent_"):
-        return
+def _agent_tests_never_read_settings(monkeypatch):
+    """The agent tools redact the configured key values from error text. In every test the lookup
+    they use is a fake that finds nothing, so the real settings file is never opened, whichever
+    test module reaches ``athena.agent.tools``. Only that module's own name is replaced; nothing
+    else sees the change."""
     from athena.agent import tools
 
     monkeypatch.setattr(tools, "read_setting", lambda name, *args, **kwargs: "", raising=False)

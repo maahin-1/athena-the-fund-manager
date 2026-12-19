@@ -23,7 +23,9 @@ from athena.brokers.desk import BrokerError, Refused
 from athena.brokers.model import OrderError, OrderRequest
 
 LIVE_MODE = "live_delivery"
-CONFIRM_AT_CONSOLE = "type python -m athena.brokers confirm TOKEN at a console"
+# What a person really does: the desk shows the token only to the person who ran the preview, so the preview is run again at the console.
+CONFIRM_AT_CONSOLE = "a person runs python -m athena.brokers preview SYMBOL SIDE QTY PRICE --reason ... at a console and confirms there"
+REAL_ORDERS_AT_CONSOLE = "real orders are confirmed by a person at a console"
 TOKEN_MAX = 200
 ORDER_ID_MAX = 100
 DEFAULT_EXCHANGE = "NSE"
@@ -82,7 +84,9 @@ def _text(args: dict, name: str, longest: int) -> str:
 
 def _status(args: dict) -> dict:
     limits = _limits()
-    return ok({"mode": limits.mode, "broker": limits.broker or "paper", "known": registry.describe()})
+    live = limits.mode == LIVE_MODE
+    # `broker` is the one orders go to: the configured one only in live mode, paper otherwise
+    return ok({"mode": limits.mode, "broker": (limits.broker or "paper") if live else "paper", "configured_broker": limits.broker or "", "known": registry.describe()})
 
 
 def _preview(args: dict) -> dict:
@@ -100,8 +104,8 @@ def _preview(args: dict) -> dict:
     token = getattr(view, "token", "") or ""
     lines = [str(line) for line in view.lines()]
     if live:
-        if token:
-            lines = [line.replace(token, "TOKEN") for line in lines]
+        if token:  # a line that carries the token says what a person does instead
+            lines = [CONFIRM_AT_CONSOLE if token in line else line for line in lines]
         data = {"ok_to_send": bool(view.ok), "lines": lines, "token": None, "mode": LIVE_MODE, "confirm": CONFIRM_AT_CONSOLE}
     else:
         data = {"ok_to_send": bool(view.ok), "lines": lines, "token": token or None, "mode": limits.mode}
@@ -111,8 +115,11 @@ def _preview(args: dict) -> dict:
 def _confirm(args: dict) -> dict:
     token = _text(args, "token", TOKEN_MAX)
     if _limits().mode == LIVE_MODE:  # decided before a desk exists, so no broker is built or logged in to
-        return fail("real orders are confirmed by a person at a console", "python -m athena.brokers confirm TOKEN")
-    desk, _broker = _desk()
+        return fail(REAL_ORDERS_AT_CONSOLE, CONFIRM_AT_CONSOLE)
+    desk, broker = _desk()
+    # `_desk` reads the limits again: a switch to live between the two reads must not reach `confirm`
+    if getattr(getattr(desk, "limits", None), "mode", None) == LIVE_MODE or getattr(broker, "live", False):
+        return fail(REAL_ORDERS_AT_CONSOLE, CONFIRM_AT_CONSOLE)
     return ok(desk.confirm(token).to_dict())
 
 
@@ -139,7 +146,10 @@ def _cancel(args: dict) -> dict:
 
 
 def _kill(args: dict) -> dict:
-    desk, _broker = _desk()
+    try:
+        desk, _broker = _desk()
+    except Exception as exc:  # noqa: BLE001 - whatever the reason, nothing was switched off, and that must be said
+        return fail(f"the kill switch was NOT set: {redact(str(exc) or type(exc).__name__)}", "run python -m athena.brokers kill at a console")
     try:
         report = desk.kill()  # the same call as `python -m athena.brokers kill`
     except BrokerError as exc:  # the switch is written first, so trading is off even when the sweep could not finish

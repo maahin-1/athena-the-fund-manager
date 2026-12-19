@@ -20,7 +20,7 @@ tools.load_all()
 
 TOKEN = "tok-AbCd1234EfGh"
 LIVE = "live_delivery"
-CONFIRM_AT_CONSOLE = "type python -m athena.brokers confirm TOKEN at a console"
+CONFIRM_AT_CONSOLE = "a person runs python -m athena.brokers preview SYMBOL SIDE QTY PRICE --reason ... at a console and confirms there"
 
 
 class FakeLimits:
@@ -44,6 +44,7 @@ class FakeView:
 class FakeDesk:
     def __init__(self, world: "World") -> None:
         self.world = world
+        self.limits = FakeLimits(world.desk_mode)  # what `_desk` read, which can differ from an earlier read
 
     def preview(self, request: OrderRequest) -> FakeView:
         self.world.previews.append(request)
@@ -73,6 +74,9 @@ class FakeDesk:
 
 
 class FakeBroker:
+    def __init__(self, live: bool = False) -> None:
+        self.live = live
+
     def funds(self) -> Funds:
         return Funds(cash=100000.0, reserved=2500.0)
 
@@ -87,6 +91,9 @@ class World:
     def __init__(self) -> None:
         self.limits = FakeLimits()
         self.limits_error: Exception | None = None
+        self.desk_mode = "paper"
+        self.broker_live = False
+        self.desk_error: Exception | None = None
         self.view_ok = True
         self.view_mode = ""
         self.preview_error: Exception | None = None
@@ -117,7 +124,9 @@ def world(monkeypatch) -> World:
 
     def desk():
         state.desk_calls += 1
-        return FakeDesk(state), FakeBroker()
+        if state.desk_error:
+            raise state.desk_error
+        return FakeDesk(state), FakeBroker(state.broker_live)
 
     monkeypatch.setattr(t_trade, "_limits", limits)
     monkeypatch.setattr(t_trade, "_desk", desk)
@@ -163,11 +172,21 @@ def test_brokers_status_gives_mode_broker_and_the_known_brokers(world):
     assert got["ok"] is True
     assert got["data"]["mode"] == "paper"
     assert got["data"]["broker"] == "paper"
+    assert got["data"]["configured_broker"] == ""
     assert any("Zerodha" in line for line in got["data"]["known"])
     assert world.desk_calls == 0
 
     world.limits = FakeLimits(LIVE, "zerodha")
-    assert tools.call("brokers_status", {})["data"]["broker"] == "zerodha"
+    live = tools.call("brokers_status", {})["data"]
+    assert live["broker"] == "zerodha" and live["configured_broker"] == "zerodha"
+
+
+def test_brokers_status_in_paper_mode_names_the_configured_broker_separately(world):
+    world.limits = FakeLimits("paper", "zerodha")
+    data = tools.call("brokers_status", {})["data"]
+    assert data["mode"] == "paper"
+    assert data["broker"] == "paper"  # orders go to the paper broker
+    assert data["configured_broker"] == "zerodha"
 
 
 def test_brokers_status_with_a_bad_limits_file_is_a_failure(world):
@@ -200,7 +219,8 @@ def test_preview_in_live_mode_returns_no_token(world):
     assert data["mode"] == LIVE
     assert data["ok_to_send"] is True
     assert TOKEN not in json.dumps(got)  # not in `lines`, not anywhere
-    assert any("confirm TOKEN" in line for line in data["lines"])
+    assert CONFIRM_AT_CONSOLE in data["lines"]  # the line that carried the token says what a person does instead
+    assert not any("confirm TOKEN" in line for line in data["lines"])
 
 
 def test_preview_is_live_when_the_desk_says_so_even_if_the_limits_read_says_paper(world):
@@ -260,8 +280,24 @@ def test_confirm_refused_in_live_mode_without_touching_the_desk(world):
     got = tools.call("trade_confirm", {"token": TOKEN})
     assert got["ok"] is False
     assert got["error"] == "real orders are confirmed by a person at a console"
-    assert got["hint"] == "python -m athena.brokers confirm TOKEN"
+    assert got["hint"] == CONFIRM_AT_CONSOLE
     assert world.desk_calls == 0 and world.confirms == []
+    assert TOKEN not in json.dumps(got)
+
+
+@pytest.mark.parametrize("flip", ["desk_mode", "broker_live"])
+def test_confirm_refuses_when_the_desk_is_live_though_the_first_read_said_paper(world, flip):
+    """The limits file switched to live between the tool's read and the desk's own read."""
+    assert world.limits.mode == "paper"
+    if flip == "desk_mode":
+        world.desk_mode = LIVE
+    else:
+        world.broker_live = True
+    got = tools.call("trade_confirm", {"token": TOKEN})
+    assert got["ok"] is False
+    assert got["error"] == "real orders are confirmed by a person at a console"
+    assert got["hint"] == CONFIRM_AT_CONSOLE
+    assert world.confirms == []  # confirm was never called
     assert TOKEN not in json.dumps(got)
 
 
@@ -338,6 +374,17 @@ def test_kill_switches_trading_off_and_reports_what_was_cancelled(world):
     assert got["data"]["message"].startswith("trading is off; cancelled: ath-1, ath-2")
     assert got["data"]["unresolved"] == [] and got["data"]["failed"] == []
     assert "part-filled" in got["data"]["message"]
+
+
+@pytest.mark.parametrize("error", [LimitsError("the limits file is missing"), BrokerError("login failed for Bearer TOK12345"), RuntimeError("boom")])
+def test_kill_that_cannot_build_a_desk_says_the_switch_was_not_set(world, error):
+    world.desk_error = error
+    got = tools.call("trade_kill", {})
+    assert got["ok"] is False
+    assert got["error"].startswith("the kill switch was NOT set: ")
+    assert got["hint"] == "run python -m athena.brokers kill at a console"
+    assert "TOK12345" not in json.dumps(got)
+    assert world.kills == 0
 
 
 def test_kill_with_an_unresolved_send_is_a_failure_that_says_trading_is_off(world):

@@ -246,7 +246,8 @@ def test_redact_hides_url_userinfo():
 
 
 def test_redact_hides_bearer_tokens():
-    assert tools.redact("sent Authorization: Bearer abc.DEF-123_x= and failed") == "sent Authorization: Bearer <redacted> and failed"
+    assert tools.redact("sent Authorization: Bearer abc.DEF-123_x= and failed") == "sent Authorization: <redacted> and failed"
+    assert tools.redact("sent Bearer abc.DEF-123_x= and failed") == "sent Bearer <redacted> and failed"
     assert tools.redact("header bearer  xyz789 end") == "header bearer <redacted> end"
     assert tools.redact("Bearer <redacted>") == "Bearer <redacted>"
 
@@ -264,23 +265,87 @@ def test_redact_hides_bearer_tokens():
         ("OPENROUTER_API_KEY=sk-live-xyz", "OPENROUTER_API_KEY=<redacted>"),
         ("{'api-key': 'abc'}", "{'api-key': <redacted>}"),
         ("the key was not found", "the key was not found"),
-        ("monkey: 5 and keyboard: 6", "monkey: 5 and keyboard: 6"),
+        ("keyboard: 6 and tokens: 7", "keyboard: 6 and tokens: 7"),
+        ("monkey: 5", "monkey: <redacted>"),  # over-redaction is accepted: a name that ends in key is hidden
         ("key=<redacted>", "key=<redacted>"),
+        ("note: key=abc", "note: key=<redacted>"),  # a name that is not secret does not swallow the value after it
     ],
 )
 def test_redact_hides_key_value_pairs(text, expected):
     assert tools.redact(text) == expected
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ('{"jwtToken": "abc12345", "refreshToken": "def67890"}', '{"jwtToken": <redacted>, "refreshToken": <redacted>}'),
+        ("X-PrivateKey: pk123456", "X-PrivateKey: <redacted>"),
+        ("X-SessionToken: st123", "X-SessionToken: <redacted>"),
+        ("X-AppKey: ak1", "X-AppKey: <redacted>"),
+        ("clientSecret=cs999&next=1", "clientSecret=<redacted>&next=1"),
+        ("ANGEL_PIN=1234 and totp: 123456", "ANGEL_PIN=<redacted> and totp: <redacted>"),
+        ("Authorization: token kiteKEY:kiteTOK", "Authorization: <redacted>"),
+        ("Authorization: Basic dXNlcjpwYXNz failed", "Authorization: <redacted> failed"),
+        ('{"Authorization": "Bearer abc"}', '{"Authorization": <redacted>}'),
+        ("authorization=Bearer abc.def", "authorization=<redacted>"),
+        ("Proxy-Authorization: Basic abc", "Proxy-Authorization: <redacted>"),
+        ("sent Bearer abc.def to the broker", "sent Bearer <redacted> to the broker"),
+    ],
+)
+def test_redact_hides_broker_credential_and_header_shapes(text, expected):
+    assert tools.redact(text) == expected
+
+
+def test_redact_is_linear_on_long_hostile_text():
+    import time
+
+    for text in ("a_a_" * 13000, "key=" * 13000, "a-" * 25000, 'token="' * 7000, "Authorization: " * 3500):
+        started = time.perf_counter()
+        out = tools.redact(text)
+        assert time.perf_counter() - started < 0.5, text[:12]
+        assert len(out) <= 2 * tools.REDACT_MAX_CHARS  # a replacement can be longer than what it hides
+
+
+def test_redact_truncates_long_text_with_a_note():
+    out = tools.redact("x " * 30000)
+    assert out.endswith("[truncated]")
+    assert len(out) < tools.REDACT_MAX_CHARS + 50
+
+
+def test_redact_hides_a_configured_value_that_sits_across_the_cut(monkeypatch):
+    value = "sk-test-1234567890"
+    monkeypatch.setattr(tools, "read_setting", lambda name, *a, **k: value if name == "OPENAI_API_KEY" else "")
+    monkeypatch.setattr(tools, "_secret_cache", None)
+    text = "x" * (tools.REDACT_MAX_CHARS - 5) + value
+    out = tools.redact(text)
+    assert "sk-t" not in out and "sk-" not in out
+
+
 def test_redact_hides_the_configured_key_values_and_only_replaces_them(configured_key):
     assert tools.redact(f"401 for {FAKE_KEY} on x, again {FAKE_KEY}") == "401 for <redacted> on x, again <redacted>"
-    assert sorted(set(configured_key)) == ["NVIDIA_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"]
+    assert set(configured_key) == set(tools.SECRET_SETTINGS)
+
+
+def test_the_settings_whose_values_are_hidden_include_every_broker_credential():
+    expected = {
+        "OPENROUTER_API_KEY", "NVIDIA_API_KEY", "OPENAI_API_KEY",
+        "KITE_API_KEY", "KITE_ACCESS_TOKEN", "KITE_API_SECRET", "ANGEL_API_KEY", "ANGEL_TOTP_SECRET", "ANGEL_PIN",
+        "GROWW_ACCESS_TOKEN", "ICICI_APP_KEY", "ICICI_SECRET_KEY", "ICICI_SESSION_TOKEN",
+        "UPSTOX_ACCESS_TOKEN", "UPSTOX_API_KEY", "UPSTOX_API_SECRET",
+    }
+    assert set(tools.SECRET_SETTINGS) == expected
+
+
+def test_redact_hides_a_broker_credential_value_wherever_it_appears(monkeypatch):
+    monkeypatch.setattr(tools, "read_setting", lambda name, *a, **k: "kite-access-98765" if name == "KITE_ACCESS_TOKEN" else "1234")
+    monkeypatch.setattr(tools, "_secret_cache", None)
+    assert tools.redact("failed for kite-access-98765 (pin 1234)") == "failed for <redacted> (pin 1234)"  # 1234 is under 8 characters: kept
 
 
 def test_redact_reads_the_settings_once_per_process(configured_key):
     tools.redact("a")
     tools.redact("b")
-    assert len(configured_key) == 3
+    assert len(configured_key) == len(tools.SECRET_SETTINGS)
 
 
 def test_redact_skips_values_shorter_than_eight_characters(monkeypatch):

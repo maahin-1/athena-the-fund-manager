@@ -21,20 +21,37 @@ _SYMBOL = re.compile(r"[A-Z0-9][A-Z0-9&.-]{0,19}")
 
 # ``https://host/path?<query>`` and the path-only form that ``requests`` prints
 # (``with url: /path?<query>``).
-_URL_QUERY = re.compile(r"""([A-Za-z][A-Za-z0-9+.-]*://[^\s?'"]*)\?[^\s'"]*""")
+_URL_QUERY = re.compile(r"""([A-Za-z][A-Za-z0-9+.-]{0,31}://[^\s?'"]*)\?[^\s'"]*""")  # the scheme is bounded: an unbounded one is quadratic on "a-a-a-..."
 _REQUEST_PATH_QUERY = re.compile(r"""(\burl: [^\s?'"]*)\?[^\s'"]*""")
 # ``https://user:pass@host``: everything between the scheme and the last ``@`` of the authority.
-_URL_USERINFO = re.compile(r"""(\b[A-Za-z][A-Za-z0-9+.-]*://)[^\s/?#'"]+@""")
+_URL_USERINFO = re.compile(r"""(\b[A-Za-z][A-Za-z0-9+.-]{0,31}://)[^\s/?#'"]+@""")
 _BEARER = re.compile(r"""\b(Bearer)\s+[^\s'",;]+""", re.IGNORECASE)
-# ``name=value`` or ``name: value`` where the name ends in a secret word (``OPENAI_API_KEY``, ``access_token``).
+# A quoted value, else a bare one. The quoted forms are bounded so a stray quote cannot make a scan run to the end of the text.
+_VALUE = r"""(?:"[^"]{0,5000}"|'[^']{0,5000}'|["']?[^\s"'&,;]+)"""
+# ``Authorization: <scheme> <value>`` in any case, as a header or a JSON key: the scheme (Bearer, Basic, token, ...) and the value both go.
+_AUTHORIZATION = re.compile(
+    r"""(?<![A-Za-z0-9])(Authorization["']?\s*[=:]\s*)(?:"[^"]{0,5000}"|'[^']{0,5000}'|["']?[^\s"',;]+(?:[ \t]+[^\s"',;]+)?)""",
+    re.IGNORECASE,
+)
+# ``name=value`` or ``name: value`` where the name ends in a secret word: OPENAI_API_KEY, access_token,
+# X-PrivateKey, clientSecret, jwtToken, ANGEL_PIN, totp. The name is at most 64 characters, so the scan stays linear.
 _SECRET_PAIR = re.compile(
-    r"""(?<![A-Za-z0-9])((?:[A-Za-z0-9]+[_-])*(?:api[_-]?key|access[_-]?token|key|token|secret|password))(["']?\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\s"'&,;]+)""",
+    r"(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{0,63}?(?:key|token|secret|password|pin|totp))([\"']?\s*[=:]\s*)" + _VALUE,
     re.IGNORECASE,
 )
 
-# The settings whose values are replaced wherever they turn up in error text.
-SECRET_SETTINGS = ("OPENROUTER_API_KEY", "NVIDIA_API_KEY", "OPENAI_API_KEY")
+# The settings whose values are replaced wherever they turn up in error text: the model keys and every broker credential.
+SECRET_SETTINGS = (
+    "OPENROUTER_API_KEY", "NVIDIA_API_KEY", "OPENAI_API_KEY",
+    "KITE_API_KEY", "KITE_ACCESS_TOKEN", "KITE_API_SECRET",
+    "ANGEL_API_KEY", "ANGEL_TOTP_SECRET", "ANGEL_PIN",
+    "GROWW_ACCESS_TOKEN",
+    "ICICI_APP_KEY", "ICICI_SECRET_KEY", "ICICI_SESSION_TOKEN",
+    "UPSTOX_ACCESS_TOKEN", "UPSTOX_API_KEY", "UPSTOX_API_SECRET",
+)
 _SECRET_MIN_LENGTH = 8  # a shorter value would also hide ordinary words
+REDACT_MAX_CHARS = 20000  # error text longer than this is cut, so the patterns below stay fast
+_TRUNCATED = " ...[truncated]"
 _secret_cache: tuple[str, ...] | None = None
 
 # Tool modules ``load_all`` imports. Each module registers its tools on import.
@@ -104,12 +121,16 @@ def _configured_secrets() -> tuple[str, ...]:
 def redact(text: str) -> str:
     """Hide anything in ``text`` that can be a credential, so error text is safe to return.
 
-    Covers the configured key values, the user and password of a URL, URL query strings,
-    ``Bearer`` tokens and ``key=value`` pairs for the usual secret names. It only replaces;
-    a key value is never printed or logged.
+    Covers the configured key and broker credential values, the user and password of a URL,
+    URL query strings, ``Authorization`` headers, ``Bearer`` tokens and ``name=value`` pairs
+    whose name ends in key, token, secret, password, pin or totp. It only replaces; a key
+    value is never printed or logged. Text over ``REDACT_MAX_CHARS`` is cut with a note.
     """
-    for secret in _configured_secrets():
+    for secret in _configured_secrets():  # on the whole text, so a value near the cut is not left half showing
         text = text.replace(secret, "<redacted>")
+    if len(text) > REDACT_MAX_CHARS:
+        text = text[:REDACT_MAX_CHARS] + _TRUNCATED
+    text = _AUTHORIZATION.sub(r"\1<redacted>", text)
     text = _URL_USERINFO.sub(r"\1<redacted>@", text)
     text = hide_queries(text)
     text = _BEARER.sub(r"\1 <redacted>", text)
