@@ -412,6 +412,7 @@ def test_a_live_preview_over_mcp_returns_no_token(monkeypatch):
 
     monkeypatch.setattr(t_trade, "_limits", lambda: _FakeLimits(LIVE, "zerodha"))
     monkeypatch.setattr(t_trade, "_desk", lambda: (Desk(), object()))
+    monkeypatch.setattr(t_status, "_probe_dashboard", lambda port: True)  # the preview wants the dashboard's live price
     args = {"symbol": "sbin", "side": "BUY", "quantity": 5, "price": 940.5, "reason": "a small starter position"}
     got = _session(lambda client: client.call_tool("trade_preview", args))
     assert got.is_error is False

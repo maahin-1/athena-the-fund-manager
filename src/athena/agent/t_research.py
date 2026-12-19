@@ -178,6 +178,15 @@ def _known(warehouse: Any, symbol: str) -> bool:
     return not rows or any(row["symbol"] == symbol for row in rows)
 
 
+def symbol_is_unknown(symbol: str) -> bool:
+    """True only when the warehouse holds a universe and the symbol is not in it. Any doubt (no warehouse, one that cannot be read) is False."""
+    try:
+        with _warehouse() as warehouse:
+            return not _known(warehouse, symbol)
+    except Exception:  # noqa: BLE001 - the caller uses this to word a refusal; it must not turn into another failure
+        return False
+
+
 def _stored_verdict(symbol: str) -> dict:
     with _warehouse() as warehouse:
         row = warehouse.latest_verdict(symbol)

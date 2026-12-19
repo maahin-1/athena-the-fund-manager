@@ -23,7 +23,7 @@ Every answer is one JSON object: `{ok, data, as_of}` when it worked, `{ok: false
 | `analyse` | A fresh analysis with the models; spends model calls | changes state, spends model calls |
 | `backtest` | Backtest the built-in rules, a ready-made strategy or your own strategy on one stock or ETF. It fetches prices over the network and refreshes reference data in the local store | changes state |
 | `brokers_status` | The trading mode (paper or live), the broker in use and the brokers Athena knows | read-only |
-| `dashboard_start` | Start the dashboard in the background (the release build of the terminal), unless it is already up | changes state |
+| `dashboard_start` | Start the dashboard in the background (the release build of the terminal), unless it is already up; with --jobs it also starts the background data jobs, which use the network and some call a model | changes state |
 | `dashboard_status` | Is the dashboard up on the port | read-only |
 | `dashboard_stop` | Stop the dashboard that `dashboard start` started; it never stops one started anywhere else | changes state |
 | `fundamentals` | Key figures, quarters, annual statements, ratios and growth for one company, from the stored filings | read-only |
@@ -40,11 +40,13 @@ Every answer is one JSON object: `{ok, data, as_of}` when it worked, `{ok: false
 | `trade_confirm` | Send the previewed order with its token (paper only; a real order is confirmed by a person at a console) | changes state |
 | `trade_kill` | Kill switch: switch trading off and cancel open orders; always safe | changes state |
 | `trade_orders` | The orders the broker in use knows | read-only |
-| `trade_preview` | Check an order against every limit and, in paper mode, get the one-time token that trade_confirm needs. In live mode no token is returned: a person confirms at a console | changes state |
+| `trade_preview` | Check an order against every limit and, in paper mode, get the one-time token that trade_confirm needs. It needs the dashboard running, for the live price. In live mode no token is returned: a person confirms at a console | changes state |
 | `valuation` | Low, base and high value per share for one company, with the assumptions behind them | read-only |
 | `verdict` | The stored verdict for one company; --fresh makes a new one with the models and spends model calls | changes state, spends model calls |
 
 "Changes state" means the tool writes to local files, starts or stops a process, or places or cancels a paper order. "Spends model calls" means it calls a language model and counts against the daily request caps; run those only when a person asks for a fresh analysis or verdict. `backtest` also reaches the network for prices.
+
+`trade_preview` checks the limit price against a live price, and the only live price Athena has is the dashboard's own stream on port 8700. With the dashboard not running it answers `ok: false`, "no live price: the dashboard on port 8700 is not running", with the hint `athena dashboard start`; with it running but no price for the symbol it says so, and for a symbol that is not in the universe it points at `athena search SYMBOL`. `dashboard_start` starts the dashboard without its background data jobs (they use the network and some call a model); add `jobs` (`athena dashboard start --jobs`) to start them too.
 
 The command names follow the tool names: `trade_preview` is `athena trade preview`, `jobs_list` is `athena jobs list`, `agents_setup` is `athena agents setup`; a tool with no underscore is `athena <name>`.
 

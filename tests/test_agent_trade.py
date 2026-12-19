@@ -7,10 +7,11 @@ tool asked for a desk at all.
 from __future__ import annotations
 
 import json
+import types
 
 import pytest
 
-from athena.agent import cli, t_trade, tools
+from athena.agent import cli, t_research, t_status, t_trade, tools
 from athena.brokers.desk import BrokerError, KillReport, Refused
 from athena.brokers.live.base import BrokerApiError
 from athena.brokers.model import Funds, Holding, Order, OrderError, OrderRequest
@@ -32,8 +33,10 @@ class FakeLimits:
 class FakeView:
     """What ``Desk.preview`` returns: ``lines()`` prints the token, as the real one does."""
 
-    def __init__(self, request: OrderRequest, ok: bool, token: str, mode: str) -> None:
+    def __init__(self, request: OrderRequest, ok: bool, token: str, mode: str, no_price: bool = False) -> None:
         self.request, self.ok, self.token, self.mode = request, ok, token, mode
+        if no_price:  # what ``safety.check`` adds when the dashboard gave no quote
+            self.findings = types.SimpleNamespace(items=[("price check", False, "no live price for this symbol, so the limit price cannot be checked")])
 
     def lines(self) -> list[str]:
         out = [f"{self.request.side} {self.request.quantity} {self.request.symbol} at Rs {self.request.limit_price:,.2f}", "  ok     limits: within"]
@@ -51,7 +54,7 @@ class FakeDesk:
         if self.world.preview_error:
             raise self.world.preview_error
         view_mode = self.world.view_mode or self.world.limits.mode
-        return FakeView(request, self.world.view_ok, TOKEN if self.world.view_ok else "", view_mode)
+        return FakeView(request, self.world.view_ok, TOKEN if self.world.view_ok else "", view_mode, self.world.no_price)
 
     def confirm(self, token: str) -> Order:
         self.world.confirms.append(token)
@@ -96,6 +99,10 @@ class World:
         self.desk_error: Exception | None = None
         self.view_ok = True
         self.view_mode = ""
+        self.no_price = False
+        self.dashboard_up = True
+        self.dashboard_probes: list[int] = []
+        self.unknown_symbol = False
         self.preview_error: Exception | None = None
         self.cancel_error: Exception | None = None
         self.kill_error: Exception | None = None
@@ -128,8 +135,14 @@ def world(monkeypatch) -> World:
             raise state.desk_error
         return FakeDesk(state), FakeBroker(state.broker_live)
 
+    def probe(port: int) -> bool:
+        state.dashboard_probes.append(port)
+        return state.dashboard_up
+
     monkeypatch.setattr(t_trade, "_limits", limits)
     monkeypatch.setattr(t_trade, "_desk", desk)
+    monkeypatch.setattr(t_status, "_probe_dashboard", probe)
+    monkeypatch.setattr(t_research, "symbol_is_unknown", lambda symbol: state.unknown_symbol)
     return state
 
 
@@ -265,6 +278,39 @@ def test_preview_refuses_a_bad_order_without_building_a_desk(world, bad):
     got = tools.call("trade_preview", {**PREVIEW, **bad})
     assert got["ok"] is False
     assert world.desk_calls == 0 and world.previews == []
+
+
+def test_preview_needs_the_dashboard_for_a_live_price_and_says_how_to_start_it(world):
+    world.dashboard_up = False
+    got = tools.call("trade_preview", PREVIEW)
+    assert got["ok"] is False
+    assert got["error"] == "no live price: the dashboard on port 8700 is not running"
+    assert got["hint"] == "athena dashboard start"
+    assert world.dashboard_probes == [8700]
+    assert world.desk_calls == 0 and world.previews == []  # no desk was built, so nothing was logged in to or written
+
+
+def test_preview_with_a_running_dashboard_asks_the_desk(world):
+    assert tools.call("trade_preview", PREVIEW)["ok"] is True
+    assert world.dashboard_probes == [8700] and len(world.previews) == 1
+
+
+def test_preview_where_the_desk_found_no_price_is_a_failure_not_a_refused_order(world):
+    world.no_price = True
+    got = tools.call("trade_preview", PREVIEW)
+    assert got["ok"] is False
+    assert got["error"].startswith("no live price: the dashboard on port 8700 has no live price for SBIN")
+    assert "athena dashboard" in got["hint"]
+    assert len(world.previews) == 1  # the desk was asked, and it was the desk that said there is no price
+
+
+def test_preview_of_an_unknown_symbol_points_at_search(world):
+    world.no_price = True
+    world.unknown_symbol = True
+    got = tools.call("trade_preview", {**PREVIEW, "symbol": "notastock"})
+    assert got["ok"] is False
+    assert got["error"] == "unknown symbol: NOTASTOCK"
+    assert got["hint"] == "athena search NOTASTOCK"
 
 
 def test_preview_without_a_reason_is_refused_by_the_desk_text(world):

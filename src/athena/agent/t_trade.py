@@ -4,7 +4,9 @@ They drive the same order desk as ``python -m athena.brokers`` (``athena.brokers
 so every limit, the kill switch and the audit log apply unchanged. What a tool can do is
 narrower than the console:
 
-- In paper mode ``trade_preview`` gives the one-time token, so ``trade_confirm`` can follow.
+- In paper mode ``trade_preview`` gives the one-time token, so ``trade_confirm`` can follow. It needs the
+  dashboard on port 8700, the only source of a live price, and says so, with the command that starts it,
+  when the dashboard is not running.
 - In live mode the token is never returned and ``trade_confirm`` refuses without building a
   desk or logging in to a broker: a real order is typed back at a console by a person.
 - Nothing here resumes trading, pins the limits file, resolves an unknown send or settles.
@@ -16,6 +18,7 @@ import dataclasses
 import functools
 from typing import Any, Callable
 
+from athena.agent import t_research, t_status
 from athena.agent.envelope import fail, ok
 from athena.agent.tools import Param, Tool, clean_symbol, redact, register
 from athena.brokers import registry, safety
@@ -29,6 +32,8 @@ REAL_ORDERS_AT_CONSOLE = "real orders are confirmed by a person at a console"
 TOKEN_MAX = 200
 ORDER_ID_MAX = 100
 DEFAULT_EXCHANGE = "NSE"
+DASHBOARD_PORT = t_status.DEFAULT_PORT  # the one port ``athena.brokers.quotes`` reads quotes from
+NO_PRICE_TEXT = "no live price"  # how ``athena.brokers.safety.check`` words the finding when there is no quote
 
 
 def _limits() -> safety.Limits:
@@ -89,6 +94,12 @@ def _status(args: dict) -> dict:
     return ok({"mode": limits.mode, "broker": (limits.broker or "paper") if live else "paper", "configured_broker": limits.broker or "", "known": registry.describe()})
 
 
+def _has_no_price_finding(view: Any) -> bool:
+    """Did the desk say it found no live price (the ``price check`` rule, with the words ``safety.check`` uses for that)?"""
+    items = getattr(getattr(view, "findings", None), "items", None) or []
+    return any(rule == "price check" and not passed and str(text).startswith(NO_PRICE_TEXT) for rule, passed, text in items)
+
+
 def _preview(args: dict) -> dict:
     reason, side = args.get("reason"), args.get("side")
     exchange = DEFAULT_EXCHANGE if args.get("exchange") is None else args.get("exchange")
@@ -97,9 +108,19 @@ def _preview(args: dict) -> dict:
     request = OrderRequest(  # checked before any desk is built
         clean_symbol(args.get("symbol")), side, args.get("quantity"), args.get("price"), exchange, reason=reason,
     )
+    # The desk checks the limit price against a live quote, and a quote comes only from the dashboard's stream: say so now, not after a desk exists
+    if not t_status._probe_dashboard(DASHBOARD_PORT):
+        return fail(f"no live price: the dashboard on port {DASHBOARD_PORT} is not running", "athena dashboard start")
     limits = _limits()
     desk, _broker = _desk()
     view = desk.preview(request)
+    if _has_no_price_finding(view):  # the dashboard answers, yet it holds no price for this symbol
+        if t_research.symbol_is_unknown(request.symbol):
+            return fail(f"unknown symbol: {request.symbol}", f"athena search {request.symbol}")
+        return fail(
+            f"no live price: the dashboard on port {DASHBOARD_PORT} has no live price for {request.symbol} (its feed is not live, or the market is closed)",
+            "athena dashboard status; `athena dashboard start` starts it if it is not running",
+        )
     live = LIVE_MODE in (limits.mode, getattr(view, "mode", None))  # either one saying live is enough
     token = getattr(view, "token", "") or ""
     lines = [str(line) for line in view.lines()]
@@ -182,7 +203,7 @@ register(
         name="trade_preview",
         summary=(
             "Check an order against every limit and, in paper mode, get the one-time token that trade_confirm needs. "
-            "In live mode no token is returned: a person confirms at a console"
+            "It needs the dashboard running, for the live price. In live mode no token is returned: a person confirms at a console"
         ),
         params=(
             Param("symbol", str, "ticker, for example SBIN"),

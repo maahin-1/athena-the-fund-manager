@@ -359,7 +359,7 @@ def test_dashboard_start_writes_pid_file(dash, tmp_path):
     assert got["data"]["pid"] == 4321 and got["data"]["port"] == 8712
     assert json.loads((tmp_path / ".athena" / "terminal.pid.json").read_text(encoding="utf-8")) == got["data"]
     (proc,) = FakePopen.started
-    assert proc.command == [str(binary), "--port", "8712", "--web-dir", "terminal/web/dist", "--fake-feed"]
+    assert proc.command == [str(binary), "--port", "8712", "--web-dir", "terminal/web/dist", "--no-jobs", "--fake-feed"]
     assert proc.kwargs["cwd"] == tmp_path
     assert "shell" not in proc.kwargs
     if sys.platform == "win32":
@@ -374,6 +374,32 @@ def test_dashboard_start_without_fake_has_no_fake_flag(dash, tmp_path):
     _build(tmp_path)
     assert t_dashboard.dashboard_start(tmp_path, False, 8700)["ok"]
     assert "--fake-feed" not in FakePopen.started[0].command
+
+
+def test_dashboard_start_leaves_the_background_data_jobs_off_unless_asked(dash, tmp_path):
+    """The terminal's supervisor of data jobs uses the network and some jobs call a model."""
+    binary = _build(tmp_path)
+    assert t_dashboard.dashboard_start(tmp_path, False, 8700)["ok"]
+    assert FakePopen.started[0].command == [str(binary), "--port", "8700", "--web-dir", "terminal/web/dist", "--no-jobs"]
+    dash.up = False
+    assert t_dashboard.dashboard_start(tmp_path, False, 8700, jobs=True)["ok"]
+    assert FakePopen.started[1].command == [str(binary), "--port", "8700", "--web-dir", "terminal/web/dist"]
+    assert "--no-jobs" not in FakePopen.started[1].command
+
+
+def test_the_dashboard_start_tool_and_command_take_jobs(dash, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(paths, "ROOT", tmp_path)
+    _build(tmp_path)
+    jobs = {p.name: p for p in tools.REGISTRY["dashboard_start"].params}["jobs"]
+    assert jobs.kind is bool and not jobs.required
+    assert "background data jobs" in tools.REGISTRY["dashboard_start"].summary and "call a model" in tools.REGISTRY["dashboard_start"].summary
+    assert tools.call("dashboard_start", {"jobs": "yes"})["ok"] is False
+    assert tools.call("dashboard_start", {"jobs": True})["ok"] is True
+    assert "--no-jobs" not in FakePopen.started[0].command
+    (tmp_path / t_dashboard.PID_FILE).unlink()
+    assert cli.main(["dashboard", "start"]) == 0
+    capsys.readouterr()
+    assert "--no-jobs" in FakePopen.started[1].command
 
 
 def test_dashboard_start_does_not_start_a_second_copy_beside_a_live_earlier_one(dash, tmp_path):

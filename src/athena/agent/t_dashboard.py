@@ -148,8 +148,12 @@ def dashboard_status(port: int) -> dict:
     return ok({"up": t_status._probe_dashboard(port), "port": port})
 
 
-def dashboard_start(root: Path, fake: bool, port: int) -> dict:
-    """Start the terminal in the background unless one already answers or the port is taken."""
+def dashboard_start(root: Path, fake: bool, port: int, jobs: bool = False) -> dict:
+    """Start the terminal in the background unless one already answers or the port is taken.
+
+    Without ``jobs`` the terminal is started with ``--no-jobs``: its supervisor of background data jobs
+    uses the network and some jobs call a model, so it runs only when it is asked for.
+    """
     if t_status._probe_dashboard(port):
         return ok({"already_running": True})
     try:
@@ -170,6 +174,8 @@ def dashboard_start(root: Path, fake: bool, port: int) -> dict:
     stamp = datetime.now(timezone.utc)
     name = stamp.strftime("%Y%m%d-%H%M%S")
     command = [str(binary), "--port", str(port), "--web-dir", WEB_DIR]
+    if not jobs:
+        command.append("--no-jobs")  # the terminal's own flag: no background data jobs
     if fake:
         command.append("--fake-feed")  # the binary's name for the fake feed; a plain --fake would be ignored
     proc = _spawn(root, command, root / "logs" / f"terminal-agent-{name}.out", root / "logs" / f"terminal-agent-{name}.err")
@@ -200,7 +206,7 @@ def dashboard_stop(root: Path) -> dict:
 
 
 def _start(args: dict) -> dict:
-    return dashboard_start(paths.ROOT, _flag(args, "fake"), t_status.valid_port(args))
+    return dashboard_start(paths.ROOT, _flag(args, "fake"), t_status.valid_port(args), _flag(args, "jobs"))
 
 
 register(
@@ -215,10 +221,14 @@ register(
 register(
     Tool(
         name="dashboard_start",
-        summary="Start the dashboard in the background (the release build of the terminal), unless it is already up",
+        summary=(
+            "Start the dashboard in the background (the release build of the terminal), unless it is already up; "
+            "with --jobs it also starts the background data jobs, which use the network and some call a model"
+        ),
         params=(
             Param("fake", bool, "use the fake price feed, to try the screen without a broker login", required=False),
             Param("port", int, "port to serve on", required=False, default=t_status.DEFAULT_PORT),
+            Param("jobs", bool, "also start the background data jobs (network use; some call a model)", required=False),
         ),
         run=_start,
         read_only=False,
