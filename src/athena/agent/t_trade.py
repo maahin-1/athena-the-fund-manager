@@ -1,0 +1,284 @@
+"""The brokers status and paper trade tools.
+
+They drive the same order desk as ``python -m athena.brokers`` (``athena.brokers.cli._desk``),
+so every limit, the kill switch and the audit log apply unchanged. What a tool can do is
+narrower than the console:
+
+- In paper mode ``trade_preview`` gives the one-time token, so ``trade_confirm`` can follow. It needs the
+  dashboard on port 8700, the only source of a live price, and says so, with the command that starts it,
+  when the dashboard is not running.
+- In live mode the token is never returned and ``trade_confirm`` refuses without building a
+  desk or logging in to a broker: a real order is typed back at a console by a person.
+- Nothing here resumes trading, pins the limits file, resolves an unknown send or settles.
+  Those stay at the console.
+"""
+from __future__ import annotations
+
+import dataclasses
+import functools
+from datetime import datetime, timezone
+from typing import Any, Callable
+
+from athena.agent import t_research, t_status
+from athena.agent.envelope import fail, ok
+from athena.agent.tools import Param, Tool, clean_symbol, redact, register
+from athena.brokers import registry, safety
+from athena.brokers.desk import BrokerError, Refused
+from athena.brokers.model import OrderError, OrderRequest
+
+LIVE_MODE = "live_delivery"
+PAPER_MODE = "paper"
+# What a person really does: the desk shows the token only to the person who ran the preview, so the preview is run again at the console.
+CONFIRM_AT_CONSOLE = "a person runs python -m athena.brokers preview SYMBOL SIDE QTY PRICE --reason ... at a console and confirms there"
+REAL_ORDERS_AT_CONSOLE = "real orders are confirmed by a person at a console"
+TOKEN_MAX = 200
+ORDER_ID_MAX = 100
+DEFAULT_EXCHANGE = "NSE"
+DASHBOARD_PORT = t_status.DEFAULT_PORT  # the one port ``athena.brokers.quotes`` reads quotes from
+NO_PRICE_TEXT = "no live price"  # how ``athena.brokers.safety.check`` words the finding when there is no quote
+
+
+def _limits() -> safety.Limits:
+    """The limits file as it is now. A seam the tests replace."""
+    return safety.load_limits()
+
+
+def _desk() -> tuple[Any, Any]:
+    """The console's own desk and broker; never a second one. A seam the tests replace."""
+    from athena.brokers.cli import _desk as console_desk  # slow to import, so only when a desk is needed
+
+    return console_desk()
+
+
+def _known_failure(exc: Exception) -> dict | None:
+    """The failure for an error the desk or a broker raises on purpose, or None for anything else."""
+    from athena.brokers.live.base import BrokerApiError  # the live package is slow to import
+
+    text = redact(str(exc))
+    if isinstance(exc, Refused):
+        return fail(text, "the desk will not send this; the limits are changed by a person in .athena/broker.json, not by a tool")
+    if isinstance(exc, (BrokerError, BrokerApiError)):
+        return fail(text, "the broker failed; look at `athena trade orders` before trying again")
+    if isinstance(exc, OrderError):
+        return fail(text, "check the symbol, side, quantity and price")
+    if isinstance(exc, safety.LimitsError):
+        return fail(text, "the limits file .athena/broker.json is missing or not valid; a person fixes it")
+    return None
+
+
+def _guarded(run: Callable[[dict], dict]) -> Callable[[dict], dict]:
+    """Turn the errors the desk and brokers raise on purpose into failures with redacted text."""
+
+    @functools.wraps(run)
+    def wrapped(args: dict) -> dict:
+        try:
+            return run(args)
+        except Exception as exc:  # noqa: BLE001 - anything unexpected goes on to ``call``, which hides its text
+            failure = _known_failure(exc)
+            if failure is None:
+                raise
+            return failure
+
+    return wrapped
+
+
+def _text(args: dict, name: str, longest: int) -> str:
+    value = args.get(name)
+    if not isinstance(value, str) or not value.strip() or len(value) > longest:
+        raise ValueError(f"{name} must be a short piece of text")
+    return value.strip()
+
+
+def _status(args: dict) -> dict:
+    limits = _limits()
+    live = limits.mode == LIVE_MODE
+    # `broker` is the one orders go to: the configured one only in live mode, paper otherwise
+    return ok({"mode": limits.mode, "broker": (limits.broker or "paper") if live else "paper", "configured_broker": limits.broker or "", "known": registry.describe()})
+
+
+def _has_no_price_finding(view: Any) -> bool:
+    """Did the desk say it found no live price (the ``price check`` rule, with the words ``safety.check`` uses for that)?"""
+    items = getattr(getattr(view, "findings", None), "items", None) or []
+    return any(rule == "price check" and not passed and str(text).startswith(NO_PRICE_TEXT) for rule, passed, text in items)
+
+
+def _preview(args: dict) -> dict:
+    reason, side = args.get("reason"), args.get("side")
+    exchange = DEFAULT_EXCHANGE if args.get("exchange") is None else args.get("exchange")
+    if not all(isinstance(value, str) for value in (reason, side, exchange)):
+        raise ValueError("side, exchange and reason must be text")
+    request = OrderRequest(  # checked before any desk is built
+        clean_symbol(args.get("symbol")), side, args.get("quantity"), args.get("price"), exchange, reason=reason,
+    )
+    # The desk checks the limit price against a live quote, and a quote comes only from the dashboard's stream: say so now, not after a desk exists
+    if not t_status._probe_dashboard(DASHBOARD_PORT):
+        return fail(f"no live price: the dashboard on port {DASHBOARD_PORT} is not running", "athena dashboard start")
+    limits = _limits()
+    desk, _broker = _desk()
+    view = desk.preview(request)
+    if _has_no_price_finding(view):  # the dashboard answers, yet it holds no price for this symbol
+        if t_research.symbol_is_unknown(request.symbol):
+            return fail(f"unknown symbol: {request.symbol}", f"athena search {request.symbol}")
+        return fail(
+            f"no live price: the dashboard on port {DASHBOARD_PORT} has no live price for {request.symbol} (its feed is not live, or the market is closed)",
+            "athena dashboard status; `athena dashboard start` starts it if it is not running",
+        )
+    live = LIVE_MODE in (limits.mode, getattr(view, "mode", None))  # either one saying live is enough
+    token = getattr(view, "token", "") or ""
+    lines = [str(line) for line in view.lines()]
+    if live:
+        if token:  # a line that carries the token says what a person does instead
+            lines = [CONFIRM_AT_CONSOLE if token in line else line for line in lines]
+        data = {"ok_to_send": bool(view.ok), "lines": lines, "token": None, "mode": LIVE_MODE, "confirm": CONFIRM_AT_CONSOLE}
+    else:
+        data = {"ok_to_send": bool(view.ok), "lines": lines, "token": token or None, "mode": limits.mode}
+    return ok(data)
+
+
+def _confirm(args: dict) -> dict:
+    token = _text(args, "token", TOKEN_MAX)
+    if _limits().mode == LIVE_MODE:  # decided before a desk exists, so no broker is built or logged in to
+        return fail(REAL_ORDERS_AT_CONSOLE, CONFIRM_AT_CONSOLE)
+    desk, broker = _desk()
+    # `_desk` reads the limits again: a switch to live between the two reads must not reach `confirm`.
+    # Closed unless both say paper outright: a desk with no limits, or a broker that does not say `live` is False, is refused too.
+    paper_desk = getattr(getattr(desk, "limits", None), "mode", None) == PAPER_MODE
+    paper_broker = getattr(broker, "live", None) is False
+    if not (paper_desk and paper_broker):
+        return fail(REAL_ORDERS_AT_CONSOLE, CONFIRM_AT_CONSOLE)
+    return ok(desk.confirm(token).to_dict())
+
+
+def _book(args: dict) -> dict:
+    _desk_, broker = _desk()
+    funds = broker.funds()
+    return ok(
+        {
+            "funds": {"cash": funds.cash, "reserved": funds.reserved, "available": funds.available},
+            "holdings": [dataclasses.asdict(holding) for holding in broker.holdings()],
+        }
+    )
+
+
+def _orders(args: dict) -> dict:
+    _desk_, broker = _desk()
+    return ok([order.to_dict() for order in broker.orders()])
+
+
+def _cancel(args: dict) -> dict:
+    order_id = _text(args, "order_id", ORDER_ID_MAX)
+    desk, _broker = _desk()
+    return ok(desk.cancel(order_id).to_dict())
+
+
+def _switch_off_without_a_desk(cause: Exception) -> dict:
+    """Write the kill file by hand when the desk could not be built (a broken limits file, a broker that will not log in).
+
+    The kill switch is only a file, and every order the desk would place is refused while it exists, so the switch can be
+    set without a desk. What cannot be done without one is cancelling the open orders, and the answer says so.
+    """
+    reason = redact(str(cause) or type(cause).__name__)
+    try:
+        safety.KILL_PATH.parent.mkdir(parents=True, exist_ok=True)
+        safety.KILL_PATH.write_text(datetime.now(timezone.utc).isoformat(), encoding="utf-8")  # as `Desk.kill` writes it
+    except Exception:  # noqa: BLE001 - not even the file could be written: nothing was switched off, and that must be said
+        return fail(f"the kill switch was NOT set: {reason}", "run python -m athena.brokers kill at a console")
+    return ok({"switched_off": True, "open_orders_cancelled": False, "reason": reason})
+
+
+def _kill(args: dict) -> dict:
+    try:
+        desk, _broker = _desk()
+    except Exception as exc:  # noqa: BLE001 - whatever the reason, the switch is set by hand; if that fails too it is said not to be set
+        return _switch_off_without_a_desk(exc)
+    try:
+        report = desk.kill()  # the same call as `python -m athena.brokers kill`
+    except BrokerError as exc:  # the switch is written first, so trading is off even when the sweep could not finish
+        return fail(redact(str(exc)), "trading is switched off; look at the broker's own order list, then a person clears any unknown send at a console")
+    return ok(
+        {
+            "message": report.message(),
+            "cancelled": list(report),
+            "filled_in_transit": list(report.filled_in_transit),
+            "filled_during_cancel": list(report.filled_during_cancel),
+            "partial": list(report.partial),
+            "unresolved": list(report.unresolved),
+            "failed": list(report.failed),
+            "in_transit": bool(report.in_transit),
+        }
+    )
+
+
+register(
+    Tool(
+        name="brokers_status",
+        summary="The trading mode (paper or live), the broker in use and the brokers Athena knows",
+        params=(),
+        run=_guarded(_status),
+        read_only=True,
+    )
+)
+register(
+    Tool(
+        name="trade_preview",
+        summary=(
+            "Check an order against every limit and, in paper mode, get the one-time token that trade_confirm needs. "
+            "It needs the dashboard running, for the live price. In live mode no token is returned: a person confirms at a console"
+        ),
+        params=(
+            Param("symbol", str, "ticker, for example SBIN"),
+            Param("side", str, "BUY or SELL", choices=("BUY", "SELL")),
+            Param("quantity", int, "number of shares, a whole number above zero"),
+            Param("price", float, "limit price in rupees (market orders are not allowed)"),
+            Param("reason", str, "why, in your own words; kept in the audit log"),
+            Param("exchange", str, "NSE or BSE", required=False, default=DEFAULT_EXCHANGE),
+        ),
+        run=_guarded(_preview),
+        read_only=False,  # it writes a one-time token and an audit line
+    )
+)
+register(
+    Tool(
+        name="trade_confirm",
+        summary="Send the previewed order with its token (paper only; a real order is confirmed by a person at a console)",
+        params=(Param("token", str, "the token trade_preview returned"),),
+        run=_guarded(_confirm),
+        read_only=False,
+    )
+)
+register(
+    Tool(
+        name="trade_book",
+        summary="Funds and holdings at the broker in use",
+        params=(),
+        run=_guarded(_book),
+        read_only=True,
+    )
+)
+register(
+    Tool(
+        name="trade_orders",
+        summary="The orders the broker in use knows",
+        params=(),
+        run=_guarded(_orders),
+        read_only=True,
+    )
+)
+register(
+    Tool(
+        name="trade_cancel",
+        summary="Cancel one open order",
+        params=(Param("order_id", str, "the order id, from `athena trade orders`"),),
+        run=_guarded(_cancel),
+        read_only=False,
+    )
+)
+register(
+    Tool(
+        name="trade_kill",
+        summary="Kill switch: switch trading off and cancel open orders; always safe",
+        params=(),
+        run=_guarded(_kill),
+        read_only=False,
+    )
+)

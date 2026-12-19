@@ -1,3 +1,5 @@
+import os
+
 import pytest
 
 
@@ -7,6 +9,25 @@ def pytest_addoption(parser):
 
 def pytest_configure(config):
     config.addinivalue_line("markers", "live: hits real network data sources (needs --live)")
+
+
+@pytest.fixture(autouse=True)
+def _agent_tests_never_read_settings(monkeypatch):
+    """The agent tools redact the configured key values from error text. In every test the lookup
+    they use is a fake that finds nothing, so the real settings file is never opened, whichever
+    test module reaches ``athena.agent.tools``. Only that module's own name is replaced; nothing
+    else sees the change."""
+    from athena.agent import tools
+
+    monkeypatch.setattr(tools, "read_setting", lambda name, *args, **kwargs: "", raising=False)
+    monkeypatch.setattr(tools, "_secret_cache", None, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _a_test_cannot_move_the_working_directory_for_the_next(monkeypatch):
+    """The ``athena`` command and the MCP server move to the repository root when they start. A test that runs one leaves the
+    directory it began in for the tests after it."""
+    monkeypatch.chdir(os.getcwd())
 
 
 def pytest_collection_modifyitems(config, items):

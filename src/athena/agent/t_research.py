@@ -1,0 +1,391 @@
+"""The research tools: fundamentals, valuation, verdict, research, analyse, screen and search.
+
+Each one wraps an existing page or command, so the numbers are the ones the terminal and the
+``python -m`` commands already give. Stores are opened read-only. Only ``analyse`` and
+``verdict --fresh`` can spend model calls, and both say so in the registry.
+"""
+from __future__ import annotations
+
+import contextlib
+import json
+from collections.abc import Callable, Iterator, Sequence
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import duckdb
+
+from athena.agent import tools
+from athena.agent.capture import as_data, run_main
+from athena.agent.envelope import fail, ok
+from athena.agent.tools import Param, Tool, clean_symbol, redact, register
+from athena.contracts import UnknownInstrument
+from athena.fundamentals import page as fundamentals_page
+from athena.fundamentals import store as fundamentals_store
+from athena.reference import store as reference_store
+from athena.valuation import page as valuation_page
+from athena.warehouse import warehouse as market
+
+BASES = ("consolidated", "standalone")
+SEARCH_LIMIT = 10
+SEARCH_TEXT_MAX = 80
+EXCHANGE = "NSE"  # the universe is built from the NSE master lists and price files
+
+FUNDAMENTALS_FILL = "python -m athena.fundamentals.ingest"
+REFERENCE_FILL = "python -m athena.reference load"
+WAREHOUSE_FILL = "python -m athena.warehouse.build"
+
+
+class _NoData(Exception):
+    """A store this tool reads has not been built yet."""
+
+    def __init__(self, path: Any, hint: str):
+        super().__init__(str(path))
+        self.path = path
+        self.hint = hint
+
+
+def _guarded(run: Callable[[dict], dict]) -> Callable[[dict], dict]:
+    """Turn a missing store into ``no data yet: <path>`` plus the command that fills it."""
+
+    def guarded(args: dict) -> dict:
+        try:
+            return run(args)
+        except _NoData as exc:
+            return fail(f"no data yet: {exc.path}", exc.hint)
+        except FileNotFoundError as exc:
+            return fail(f"no data yet: {exc.filename or 'a data file'}", "run `athena status` to see which data is missing")
+
+    return guarded
+
+
+def _need(path: Any, hint: str) -> None:
+    if not Path(path).exists():
+        raise _NoData(path, hint)
+
+
+@contextlib.contextmanager
+def _warehouse() -> Iterator[Any]:
+    """The market warehouse, opened read-only so a running job is never blocked."""
+    path = market.DEFAULT_PATH
+    _need(path, WAREHOUSE_FILL)
+    try:
+        with market.Warehouse(path, read_only=True) as warehouse:
+            yield warehouse
+    except duckdb.CatalogException as exc:  # a database built before this table existed
+        raise _NoData(path, WAREHOUSE_FILL) from exc
+    except duckdb.IOException as exc:  # held by a writer with no snapshot to fall back to
+        raise ValueError(f"the market warehouse cannot be opened right now: {redact((str(exc).splitlines() or [''])[0])}") from exc
+
+
+def _symbol(args: dict) -> str:
+    return clean_symbol(args.get("symbol"))
+
+
+def _search_hint(symbol: str) -> str:
+    return f"athena search {symbol}"
+
+
+def _page(main: Callable[[Sequence[str]], int | None], argv: list[str], symbol: str, what: str, fill: str) -> dict:
+    """Run a page ``main`` with its output captured and turn its JSON into an envelope.
+
+    The pages exit 0 even when they have nothing, and put the reason in an ``error`` key,
+    so an ``error`` key is where an unknown or unloaded symbol shows up.
+    """
+    got = run_main(main, argv)
+    try:
+        doc = json.loads(got.out)
+    except ValueError:
+        doc = None
+    if got.code != 0 or not isinstance(doc, dict):
+        return fail(f"the {what} page gave no usable answer for {symbol} (exit code {got.code})", f"run `python -m athena.{what}.page {symbol}` to see why")
+    error = doc.get("error")
+    if error:
+        text = redact(str(error))
+        if doc.get("busy"):  # a missing or locked store; the page reports it the same way
+            return fail(text, f"if the store is missing, run `{fill}`; if it is busy, try again shortly")
+        return fail(f"no {what} data for {symbol}: {text}", f"check the symbol with `{_search_hint(symbol)}`; statements are loaded by `{fill}`")
+    return ok(doc)
+
+
+def _basis(args: dict) -> str:
+    basis = args.get("basis") or BASES[0]
+    if basis not in BASES:
+        raise ValueError(f"basis must be one of {', '.join(BASES)}, got {basis!r}")
+    return basis
+
+
+def _price_text(value: float) -> str:
+    """A price the way the terminal writes it (Rust's ``f64::to_string``): the shortest text that reads back, no exponent, no ``.0``."""
+    text = format(Decimal(repr(value)), "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def _warehouse_price(symbol: str) -> list[str]:
+    """``--price <close> --price-note "warehouse close <day>"`` for the symbol, as the terminal passes them; empty when there is no usable close.
+
+    The terminal reads each stock's last close and the day it is from out of the warehouse ``screen`` table and hands both to the fundamentals and
+    valuation pages; without them the pages have no Current Price, Market Cap, P/E or P/B, and the valuation has no company price. A missing or
+    unreadable warehouse, an index, an unknown symbol and a close that is not a positive number all give no flags, which is what the terminal does.
+    """
+    try:
+        with _warehouse() as warehouse:
+            rows = warehouse.screen_rows()
+    except Exception:  # noqa: BLE001 - the price is an addition to the page: whatever stops it from being read, the page is still asked for
+        return []
+    for row in rows:
+        if row.get("symbol") != symbol:
+            continue
+        close = row.get("close")
+        if isinstance(close, bool) or not isinstance(close, (int, float)) or not 0 < close < float("inf"):
+            return []
+        day = row.get("data_as_of")
+        return ["--price", _price_text(float(close)), "--price-note", f"warehouse close {'' if day is None else day}"]
+    return []
+
+
+def _fundamentals(args: dict) -> dict:
+    symbol = _symbol(args)
+    basis = _basis(args)
+    store = fundamentals_store.DEFAULT_PATH
+    _need(store, FUNDAMENTALS_FILL)
+    argv = [symbol, "--basis", basis, "--store", str(store), *_warehouse_price(symbol)]
+    return _page(fundamentals_page.main, argv, symbol, "fundamentals", FUNDAMENTALS_FILL)
+
+
+def _valuation(args: dict) -> dict:
+    symbol = _symbol(args)
+    basis = _basis(args)
+    store, reference = fundamentals_store.DEFAULT_PATH, reference_store.DEFAULT_PATH
+    missing = [(path, fill) for path, fill in ((store, FUNDAMENTALS_FILL), (reference, REFERENCE_FILL)) if not Path(path).exists()]
+    if missing:  # name every store that is absent, so one fix is not followed by a second surprise
+        raise _NoData(" and ".join(str(path) for path, _ in missing), "; ".join(fill for _, fill in missing))
+    argv = [symbol, "--basis", basis, "--store", str(store), "--reference", str(reference), *_warehouse_price(symbol)]
+    return _page(valuation_page.main, argv, symbol, "valuation", FUNDAMENTALS_FILL)
+
+
+def _iso(value: Any) -> Any:
+    return value.isoformat() if hasattr(value, "isoformat") else value
+
+
+def _verdict_view(row: dict) -> dict:
+    return {**row, "made_at": _iso(row.get("made_at")), "data_as_of": _iso(row.get("data_as_of"))}
+
+
+def _known(warehouse: Any, symbol: str) -> bool:
+    """False only when the warehouse holds a universe and the symbol is not in it."""
+    rows = warehouse.universe()
+    return not rows or any(row["symbol"] == symbol for row in rows)
+
+
+def symbol_is_unknown(symbol: str) -> bool:
+    """True only when the warehouse holds a universe and the symbol is not in it. Any doubt (no warehouse, one that cannot be read) is False."""
+    try:
+        with _warehouse() as warehouse:
+            return not _known(warehouse, symbol)
+    except Exception:  # noqa: BLE001 - the caller uses this to word a refusal; it must not turn into another failure
+        return False
+
+
+def _stored_verdict(symbol: str) -> dict:
+    with _warehouse() as warehouse:
+        row = warehouse.latest_verdict(symbol)
+        if row is not None:
+            return ok(_verdict_view(row))
+        if not _known(warehouse, symbol):
+            return fail(f"unknown symbol: {symbol}", _search_hint(symbol))
+    return fail(f"no verdict stored for {symbol}", f"athena verdict {symbol} --fresh")
+
+
+def _verdict(args: dict) -> dict:
+    symbol = _symbol(args)
+    fresh = args.get("fresh")
+    if fresh is None:  # an MCP client may send null for an option it leaves out
+        fresh = False
+    if not isinstance(fresh, bool):
+        raise ValueError(f"fresh must be true or false, got {fresh!r}")
+    if not fresh:
+        return _stored_verdict(symbol)
+    with _warehouse() as warehouse:  # refuse a made-up symbol before any model call is spent
+        if not _known(warehouse, symbol):
+            return fail(f"unknown symbol: {symbol}", _search_hint(symbol))
+    from athena.verdicts import cli as verdicts_cli  # heavy imports, only needed to make a verdict
+
+    got = run_main(verdicts_cli.main, ["--symbol", symbol])
+    if got.code != 0:
+        return fail(f"the verdict run for {symbol} failed (exit code {got.code})", "run `python -m athena.verdicts.cli --symbol " + symbol + "` to see why")
+    stored = _stored_verdict(symbol)
+    if stored["ok"]:
+        stored["data"]["fresh"] = True
+    return stored
+
+
+def _research(args: dict) -> dict:
+    symbol = _symbol(args)
+    parts: dict[str, Any] = {}
+    errors: list[str] = []
+    hints: list[str] = []
+    for name in ("fundamentals", "valuation", "verdict"):
+        got = tools.call(name, {"symbol": symbol})  # never raises; one broken store does not hide the rest
+        if got.get("ok"):
+            parts[name] = got["data"]
+        else:
+            parts[name] = {"error": got.get("error", ""), **({"hint": got["hint"]} if got.get("hint") else {})}
+            errors.append(f"{name}: {got.get('error', '')}")
+            for piece in (got.get("hint") or "").split("; "):  # a part's hint can itself hold several commands
+                if piece and piece not in hints:
+                    hints.append(piece)
+    if len(errors) == len(parts):
+        # the parts' own hints carry the fill commands, which is what a fresh clone needs
+        return fail(f"nothing found for {symbol} ({'; '.join(errors)})", "; ".join(hints) or _search_hint(symbol))
+    return ok(parts)
+
+
+def _analyse(args: dict) -> dict:
+    symbol = _symbol(args)
+    with _warehouse() as warehouse:  # refuse a made-up symbol before any model call is spent, as `verdict --fresh` does
+        if not _known(warehouse, symbol):
+            return fail(f"unknown symbol: {symbol}", _search_hint(symbol))
+    from athena import cli as athena_cli  # heavy imports, only needed for a fresh analysis
+
+    got = run_main(athena_cli.main, [symbol])
+    if got.code == 0:
+        return ok(as_data(redact(got.out)))  # the report is model output: a key that slipped into it is hidden, as for a failure
+    text = redact(" ".join(got.out.split())[:300])
+    if got.code == 2:  # the analysis could not settle which instrument was meant
+        return fail(f"{symbol} is not a known symbol, or is ambiguous: {text}", _search_hint(symbol))
+    return fail(f"the analysis of {symbol} failed: {text}", f"check the symbol with `{_search_hint(symbol)}`")
+
+
+def _kinds(args: dict) -> list[str] | None:
+    kinds = args.get("kinds")
+    if kinds is None:
+        return None
+    if isinstance(kinds, str):
+        kinds = [kinds]
+    if not isinstance(kinds, (list, tuple)) or not all(isinstance(k, str) and 0 < len(k) <= 20 for k in kinds):
+        raise ValueError(f"kinds must be a list of short names such as stock or etf, got {kinds!r}")
+    return list(kinds)
+
+
+def _screen(args: dict) -> dict:
+    kinds = _kinds(args)
+    with _warehouse() as warehouse:
+        return ok(warehouse.screen_rows(kinds))
+
+
+def _search_text(args: dict) -> str:
+    text = args.get("text")
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("search text must be a non-empty string")
+    text = text.strip()
+    if len(text) > SEARCH_TEXT_MAX:
+        raise ValueError(f"search text is longer than {SEARCH_TEXT_MAX} characters")
+    return text
+
+
+def _search(args: dict) -> dict:
+    """Look a name, ticker or ISIN up in the instrument index.
+
+    ``python -m athena.cli`` builds its index from freshly downloaded NSE master lists and a
+    model router, which needs the network and keys. This builds the same ``InstrumentIndex``
+    and ``InstrumentResolver`` from the universe table the nightly build saved from those
+    same lists, and gives the resolver no model, so a vague query lists candidates and is
+    never settled by a guess.
+    """
+    from athena.resolver import Ambiguity, InstrumentIndex, InstrumentResolver, _Entry, normalize_name
+
+    text = _search_text(args)
+    with _warehouse() as warehouse:
+        universe = warehouse.universe()
+    entries = [
+        _Entry("etf" if row["kind"] == "etf" else "equity", row["symbol"], row["name"] or "", row["isin"] or "", normalize_name(row["name"] or "") or row["symbol"].lower())
+        for row in universe
+    ]
+    resolver = InstrumentResolver(InstrumentIndex(entries), confirm_related=True)
+    try:
+        found = resolver.resolve(text, list_relatives=True)
+    except UnknownInstrument:
+        return ok([])
+    candidates = found.candidates if isinstance(found, Ambiguity) else [found]  # an Ambiguity lists them; a Resolution is one
+    seen: set[str] = set()
+    out: list[dict[str, str]] = []
+    for candidate in candidates:
+        symbol = candidate.identifier
+        if symbol in seen:
+            continue
+        seen.add(symbol)
+        out.append({"symbol": symbol, "name": candidate.name, "exchange": EXCHANGE})
+        if len(out) == SEARCH_LIMIT:
+            break
+    return ok(out)
+
+
+_SYMBOL = Param("symbol", str, "ticker, for example SBIN")
+_BASIS = Param("basis", str, "consolidated or standalone statements", required=False, default=BASES[0], choices=BASES)
+
+register(
+    Tool(
+        name="fundamentals",
+        summary="Key figures, quarters, annual statements, ratios and growth for one company, from the stored filings",
+        params=(_SYMBOL, _BASIS),
+        run=_guarded(_fundamentals),
+        read_only=True,
+    )
+)
+register(
+    Tool(
+        name="valuation",
+        summary="Low, base and high value per share for one company, with the assumptions behind them",
+        params=(_SYMBOL, _BASIS),
+        run=_guarded(_valuation),
+        read_only=True,
+    )
+)
+register(
+    Tool(
+        name="verdict",
+        summary="The stored verdict for one company; --fresh makes a new one with the models and spends model calls",
+        params=(_SYMBOL, Param("fresh", bool, "make a new verdict now (spends model calls)", required=False)),
+        run=_guarded(_verdict),
+        read_only=False,  # --fresh writes the new verdict and spends model calls
+        calls_model=True,
+    )
+)
+register(
+    Tool(
+        name="research",
+        summary="Fundamentals, valuation and the stored verdict for one company in one answer; a part that fails is reported, not hidden",
+        params=(_SYMBOL,),
+        run=_guarded(_research),
+        read_only=True,
+    )
+)
+register(
+    Tool(
+        name="analyse",
+        summary="A fresh analysis with the models; spends model calls",
+        params=(_SYMBOL,),
+        run=_guarded(_analyse),
+        read_only=False,  # it writes run logs
+        calls_model=True,
+    )
+)
+register(
+    Tool(
+        name="screen",
+        summary="The stored screen rows for every stock, or only the given kinds (stock, etf, ...)",
+        params=(Param("kinds", str, "only these kinds, for example stock etf", required=False, many=True),),
+        run=_guarded(_screen),
+        read_only=True,
+    )
+)
+register(
+    Tool(
+        name="search",
+        summary="Find a ticker from part of a name, a ticker or an ISIN (up to 10 candidates)",
+        params=(Param("text", str, f"what to look for, at most {SEARCH_TEXT_MAX} characters"),),
+        run=_guarded(_search),
+        read_only=True,
+    )
+)

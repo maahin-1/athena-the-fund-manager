@@ -1,0 +1,86 @@
+# Connect an agent to Athena
+
+Athena gives any coding agent the same tools in two forms: the `athena` command (one JSON object per command) and an MCP server (`python -m athena.agent.mcp`, also started by `athena mcp`). Both are built from one list of tools, so they cannot differ. Athena is research output, not investment advice.
+
+## Install
+
+From the repository root, in the Python you want the agent to use:
+
+```
+pip install -e .
+athena status
+```
+
+`athena status` answers with JSON: whether the dashboard is up, how the background jobs are doing, whether the data is fresh and which keys are set (never their values), with what each key switches off when it is not set. If it prints `{"ok": true, ...}`, the install works. `athena tools` lists every tool, and `athena <command> --help` shows the arguments of one. Add `--text` to print for a person instead of JSON.
+
+Every answer is one JSON object: `{ok, data, as_of}` when it worked, `{ok: false, error, hint}` when it did not. The command exits 0 on success, 1 on a failed tool and 2 on a usage mistake.
+
+## The tools
+
+| Tool | What it does | Kind |
+|---|---|---|
+| `agents_setup` | The MCP configuration for one agent client and where it goes; prints it and writes nothing | read-only |
+| `analyse` | A fresh analysis with the models; spends model calls | changes state, spends model calls |
+| `backtest` | Backtest the built-in rules, a ready-made strategy or your own strategy on one stock or ETF. It fetches prices over the network and refreshes reference data in the local store | changes state |
+| `brokers_status` | The trading mode (paper or live), the broker in use and the brokers Athena knows | read-only |
+| `dashboard_start` | Start the dashboard in the background (the release build of the terminal), unless it is already up; with --jobs it also starts the background data jobs, which use the network and some call a model | changes state |
+| `dashboard_status` | Is the dashboard up on the port | read-only |
+| `dashboard_stop` | Stop the dashboard that `dashboard start` started; it never stops one started anywhere else | changes state |
+| `fundamentals` | Key figures, quarters, annual statements, ratios and growth for one company, from the stored filings | read-only |
+| `jobs_list` | How the background data jobs are doing, and which the supervisor runs, how often, and which are switched off | read-only |
+| `research` | Fundamentals, valuation and the stored verdict for one company in one answer; a part that fails is reported, not hidden | read-only |
+| `screen` | The stored screen rows for every stock, or only the given kinds (stock, etf, ...) | read-only |
+| `search` | Find a ticker from part of a name, a ticker or an ISIN (up to 10 candidates) | read-only |
+| `status` | Is the dashboard up, how are the background jobs, is the data fresh, which keys are set | read-only |
+| `strategies_list` | The ready-made strategies, each with a one-line description | read-only |
+| `strategies_show` | One ready-made strategy in words and as its JSON definition | read-only |
+| `tools` | List every tool: its name, what it does, whether it only reads and whether it calls a model | read-only |
+| `trade_book` | Funds and holdings at the broker in use | read-only |
+| `trade_cancel` | Cancel one open order | changes state |
+| `trade_confirm` | Send the previewed order with its token (paper only; a real order is confirmed by a person at a console) | changes state |
+| `trade_kill` | Kill switch: switch trading off and cancel open orders; always safe | changes state |
+| `trade_orders` | The orders the broker in use knows | read-only |
+| `trade_preview` | Check an order against every limit and, in paper mode, get the one-time token that trade_confirm needs. It needs the dashboard running, for the live price. In live mode no token is returned: a person confirms at a console | changes state |
+| `valuation` | Low, base and high value per share for one company, with the assumptions behind them | read-only |
+| `verdict` | The stored verdict for one company; --fresh makes a new one with the models and spends model calls | changes state, spends model calls |
+
+"Changes state" means the tool writes to local files, starts or stops a process, or places or cancels a paper order. In live mode `trade_cancel` and `trade_kill` act on real orders at the broker. "Spends model calls" means it calls a language model and counts against the daily request caps; run those only when a person asks for a fresh analysis or verdict. `backtest` also reaches the network for prices. Its `strategy` is the strategy as JSON text, or the path of a JSON file inside the Athena folder; a path anywhere else is refused.
+
+`trade_preview` checks the limit price against a live price, and the only live price Athena has is the dashboard's own stream on port 8700. With the dashboard not running it answers `ok: false`, "no live price: the dashboard on port 8700 is not running", with the hint `athena dashboard start`; with it running but no price for the symbol it says so, and for a symbol that is not in the universe it points at `athena search SYMBOL`. `dashboard_start` starts the dashboard without its background data jobs (they use the network and some call a model); add `jobs` (`athena dashboard start --jobs`) to start them too.
+
+The command names follow the tool names: `trade_preview` is `athena trade preview`, `jobs_list` is `athena jobs list`, `agents_setup` is `athena agents setup`; a tool with no underscore is `athena <name>`.
+
+## Set up an agent
+
+`athena agents setup <agent>` prints the MCP configuration for one agent and where it goes. It writes nothing: you copy the snippet. Every snippet runs `python -m athena.agent.mcp` with the repository root as the working directory. `python` must be the interpreter where `pip install -e .` was run.
+
+| Agent | Command | Where the snippet goes |
+|---|---|---|
+| Claude Code | `athena agents setup claude-code` | `.mcp.json` in the repository root (already committed; approve the server when Claude Code asks) |
+| Codex | `athena agents setup codex` | `~/.codex/config.toml`, under `[mcp_servers.athena]` |
+| Gemini CLI | `athena agents setup gemini` | `.gemini/settings.json`, under `mcpServers` |
+| Cursor | `athena agents setup cursor` | `.cursor/mcp.json` |
+| Any other client | `athena agents setup other` | the MCP configuration of your client |
+
+For example, `athena agents setup codex` gives a block like this (the path is your repository root):
+
+```
+[mcp_servers.athena]
+command = "python"
+args = ["-m", "athena.agent.mcp"]
+cwd = "D:/path/to/athena"
+```
+
+An agent with no MCP support can run `athena <command>` in a shell instead.
+
+## Safety rules
+
+- Paper mode is the default. `trade_preview` and `trade_confirm` work on the paper desk.
+- No agent sends a real order. Real orders need live mode set by a person, a pinned limits file and the order typed back at a console by that person. In live mode `trade_preview` returns no token and `trade_confirm` refuses.
+- `trade_kill` is always safe: it switches trading off and cancels open orders. If the order desk cannot be built (a broken limits file, a broker that will not log in) it still writes the kill switch and says that the open orders were not cancelled, so cancel them at the broker. In live mode the cancels reach real orders.
+- MCP calls run one at a time, so `trade_kill` waits behind a running `backtest` or `analyse`. For an urgent stop use `python -m athena.brokers kill` at a console.
+- The `athena` command and the MCP server move to the repository root when they start, because every store is a path relative to it; a relative `--strategy` path is read as typed.
+- Never print keys or tokens. Error text from every tool is scrubbed of key values, and `status` shows which keys are set, not what they are.
+- Do not read, search within, edit or print environment files (`.env`, `.env.*`, `*.env`, `.envrc`) at any depth. See `AGENTS.md` for the full access policy.
+- Everything binds to `127.0.0.1`.
+- A fix applies to every symbol, never to one ticker.
