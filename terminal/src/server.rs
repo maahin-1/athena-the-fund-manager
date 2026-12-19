@@ -61,6 +61,8 @@ pub struct AppState {
     pub deriv_quotes: crate::deriv_quotes::DerivQuotes,
     /// False under the fake feed: there is no broker stream to ask, and the quotes route says so.
     pub live_derivs: bool,
+    /// The portfolio column's funds and holdings, read through a warm helper and kept 30 s.
+    pub portfolio: Arc<crate::portfolio::PortfolioCache>,
 }
 
 /// An Origin header is acceptable only when it is this server's own page.
@@ -893,6 +895,16 @@ async fn layouts_delete(State(state): State<AppState>, Path(name): Path<String>)
     }
 }
 
+/// The portfolio column: funds and holdings, read-only. 200 with the data and `fetched_at`; 502 when the broker read itself failed; 503 when the helper could not be had.
+async fn api_portfolio(State(state): State<AppState>) -> Response {
+    use crate::portfolio::Reply;
+    match state.portfolio.get().await {
+        Reply::Data(body) => Json(body).into_response(),
+        Reply::Failed { error, hint } => (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": error, "hint": hint}))).into_response(),
+        Reply::Unavailable(reason) => (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error": "the portfolio could not be read now", "reason": reason}))).into_response(),
+    }
+}
+
 async fn ws_upgrade(State(state): State<AppState>, upgrade: WebSocketUpgrade) -> Response {
     upgrade.on_upgrade(move |socket| client_loop(socket, state))
 }
@@ -1005,6 +1017,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/fund/:symbol", get(api_fund))
         .route("/api/valuation/:symbol", get(api_valuation))
         .route("/api/flow/board", get(api_flow_board))
+        .route("/api/portfolio", get(api_portfolio))
         .route("/api/chart/explain", axum::routing::post(api_chart_explain))
         .route("/api/sentiment/:symbol", get(api_sentiment))
         .route("/api/ipo", get(api_ipo))
@@ -1078,6 +1091,18 @@ mod tests {
 
     /// As `start_custom`, with the analysis worker the test chooses (a stand-in child that is slow, for instance).
     async fn start_full(warehouse: PathBuf, live_derivs: bool, adjust: crate::bars::AdjustFetcher, analyse: Arc<crate::analyse_worker::AnalyseWorker>) -> (u16, AppState, CancellationToken) {
+        // the portfolio's helper is one that cannot start, unless a test says otherwise (`start_portfolio`)
+        let portfolio = crate::portfolio::PortfolioCache::new(Arc::new(|| Box::pin(async { crate::helper::HelperResult::Failed("start_failed") })));
+        start_all(warehouse, live_derivs, adjust, analyse, portfolio).await
+    }
+
+    /// As `start`, with the function that stands in for the portfolio helper (its answer, and how often it is asked, are the test's to see).
+    async fn start_portfolio(source: crate::portfolio::PortfolioSource) -> (u16, AppState, CancellationToken) {
+        let adjust: crate::bars::AdjustFetcher = Arc::new(|_s| Box::pin(async { None }));
+        start_all(PathBuf::from("no/such.duckdb"), false, adjust, Arc::new(crate::analyse_worker::AnalyseWorker::new(vec!["no-such-program-xyz".into()])), crate::portfolio::PortfolioCache::new(source)).await
+    }
+
+    async fn start_all(warehouse: PathBuf, live_derivs: bool, adjust: crate::bars::AdjustFetcher, analyse: Arc<crate::analyse_worker::AnalyseWorker>, portfolio: Arc<crate::portfolio::PortfolioCache>) -> (u16, AppState, CancellationToken) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (status, _rx) = watch::channel(FeedStatus::On);
@@ -1088,7 +1113,7 @@ mod tests {
         let work = Arc::new(crate::bounded::WorkRegistry::new());
         work.register(analyse.pool_view());
         let fundamentals = Arc::new(FundamentalsJobs::new(vec!["no-such-program-xyz".into()], vec!["no-such-program-xyz".into()], PathBuf::from("no/such.duckdb"), PathBuf::from("no/such-f.duckdb")));
-        let state = AppState { hub: Hub::new(), status, port, web_dir: std::env::temp_dir(), bars, layouts, verdicts, analyse, work, fundamentals, flow_board: Arc::new(crate::flow_board::FlowBoard::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such-derivs.duckdb"))), chart_explain: Arc::new(crate::chart_explain::ChartExplain::new(vec!["no-such-program-xyz".into()])), sentiment: Arc::new(crate::sentiment::SentimentJobs::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such.duckdb"))), ipo: Arc::new(crate::ipo::IpoJobs::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such.duckdb"))), forensic: crate::forensic_job::ForensicJobs::new(Arc::new(|_u, _c, _k| tokio::process::Command::new("no-such-program-xyz"))), indices: crate::indices::IndexStore::new(), search: Arc::new(crate::search::SearchCache::new(PathBuf::from("no/such.duckdb"))), fund_fetch: crate::fund_fetch::FundFetch::new(Arc::new(|_m, _s| tokio::process::Command::new("no-such-program-xyz"))), lists: Arc::new(LayoutStore::new(std::env::temp_dir().join(format!("athena-srv-lists-{port}")))), pyind: crate::pyind::PyInd::new("no-such-python", std::path::Path::new("no/such/runner.py"), &std::env::temp_dir().join(format!("athena-srv-ind-{port}"))), derivs: crate::derivs::DerivsStore::new(), deriv_quotes: crate::deriv_quotes::DerivQuotes::new(), live_derivs };
+        let state = AppState { hub: Hub::new(), status, port, web_dir: std::env::temp_dir(), bars, layouts, verdicts, analyse, work, fundamentals, flow_board: Arc::new(crate::flow_board::FlowBoard::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such-derivs.duckdb"))), chart_explain: Arc::new(crate::chart_explain::ChartExplain::new(vec!["no-such-program-xyz".into()])), sentiment: Arc::new(crate::sentiment::SentimentJobs::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such.duckdb"))), ipo: Arc::new(crate::ipo::IpoJobs::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such.duckdb"))), forensic: crate::forensic_job::ForensicJobs::new(Arc::new(|_u, _c, _k| tokio::process::Command::new("no-such-program-xyz"))), indices: crate::indices::IndexStore::new(), search: Arc::new(crate::search::SearchCache::new(PathBuf::from("no/such.duckdb"))), fund_fetch: crate::fund_fetch::FundFetch::new(Arc::new(|_m, _s| tokio::process::Command::new("no-such-program-xyz"))), lists: Arc::new(LayoutStore::new(std::env::temp_dir().join(format!("athena-srv-lists-{port}")))), pyind: crate::pyind::PyInd::new("no-such-python", std::path::Path::new("no/such/runner.py"), &std::env::temp_dir().join(format!("athena-srv-ind-{port}"))), derivs: crate::derivs::DerivsStore::new(), deriv_quotes: crate::deriv_quotes::DerivQuotes::new(), live_derivs, portfolio };
         let stop = CancellationToken::new();
         tokio::spawn(run_fake(state.hub.clone(), stop.clone()));
         let app = router(state.clone());
@@ -2054,6 +2079,153 @@ for line in sys.stdin:
         let body: serde_json::Value = reply.json().await.unwrap();
         assert_eq!(body["reason"], "not_blocked", "it is refused as nothing being blocked (a retry of a held worker would say it holds none): {body}");
         assert_eq!(post(serde_json::json!({"pool": "analyse", "job": 0, "action": "forget", "operator": "asha", "reason": "looked"})).await, 400);
+        stop.cancel();
+    }
+
+    // ---- the portfolio column: GET /api/portfolio through the warm helper, kept 30 s ----
+    use crate::helper::HelperResult;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const GOOD: &str = r#"{"ok":true,"data":{"funds":{"cash":1000.5},"holdings":[{"symbol":"TCS","qty":3}]},"as_of":"2026-12-19"}"#;
+
+    /// A stand-in for the helper that counts how often it is asked and answers with `reply` after `delay`.
+    fn counting(reply: HelperResult, delay: Duration) -> (crate::portfolio::PortfolioSource, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let source: crate::portfolio::PortfolioSource = Arc::new(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+            let reply = reply.clone();
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                reply
+            })
+        });
+        (source, calls)
+    }
+
+    async fn get_portfolio(port: u16) -> reqwest::Response {
+        reqwest::Client::new().get(format!("http://127.0.0.1:{port}/api/portfolio")).header("Origin", format!("http://127.0.0.1:{port}")).send().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn portfolio_route_is_refused_for_a_foreign_origin() {
+        let (source, calls) = counting(HelperResult::Output(GOOD.as_bytes().to_vec()), Duration::ZERO);
+        let (port, _state, stop) = start_portfolio(source).await;
+        let r = reqwest::Client::new().get(format!("http://127.0.0.1:{port}/api/portfolio")).header("Origin", "http://evil.example").send().await.unwrap();
+        assert_eq!(r.status(), 403);
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "a refused request never reaches the broker");
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn portfolio_route_serves_the_helper_data_with_fetched_at() {
+        let (source, calls) = counting(HelperResult::Output(GOOD.as_bytes().to_vec()), Duration::ZERO);
+        let (port, _state, stop) = start_portfolio(source).await;
+        let r = get_portfolio(port).await;
+        assert_eq!(r.status(), 200);
+        let body: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(body["funds"]["cash"], 1000.5);
+        assert_eq!(body["holdings"][0]["symbol"], "TCS");
+        let at = body["fetched_at"].as_str().expect("fetched_at is text");
+        assert!(at.ends_with('Z') && chrono::DateTime::parse_from_rfc3339(at).is_ok(), "RFC 3339 UTC: {at}");
+        assert!(body.get("ok").is_none() && body.get("data").is_none(), "the envelope's data, not the envelope: {body}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn portfolio_route_caches_for_thirty_seconds() {
+        let (source, calls) = counting(HelperResult::Output(GOOD.as_bytes().to_vec()), Duration::ZERO);
+        let (port, state, stop) = start_portfolio(source).await;
+        let first: serde_json::Value = get_portfolio(port).await.json().await.unwrap();
+        let second: serde_json::Value = get_portfolio(port).await.json().await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the second request is served from the kept answer");
+        assert_eq!(first, second);
+        state.portfolio.advance_clock(Duration::from_secs(29));
+        get_portfolio(port).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "29 s is still inside the 30 s");
+        state.portfolio.advance_clock(Duration::from_secs(2));
+        get_portfolio(port).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "31 s on, the helper is asked again");
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn portfolio_route_reports_a_failed_envelope_as_502_and_does_not_keep_it() {
+        let (source, calls) = counting(HelperResult::Output(br#"{"ok":false,"error":"no broker session","hint":"athena broker login"}"#.to_vec()), Duration::ZERO);
+        let (port, _state, stop) = start_portfolio(source).await;
+        let r = get_portfolio(port).await;
+        assert_eq!(r.status(), 502);
+        let body: serde_json::Value = r.json().await.unwrap();
+        assert_eq!((body["error"].as_str(), body["hint"].as_str()), (Some("no broker session"), Some("athena broker login")), "{body}");
+        assert_eq!(get_portfolio(port).await.status(), 502);
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "a failure is never kept");
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn portfolio_route_reports_a_busy_helper_as_503_json() {
+        let (source, calls) = counting(HelperResult::Refused(crate::bounded::Refusal::QueueFull { capacity: 8 }), Duration::ZERO);
+        let (port, _state, stop) = start_portfolio(source).await;
+        let r = get_portfolio(port).await;
+        assert_eq!(r.status(), 503);
+        let body: serde_json::Value = r.json().await.unwrap();
+        assert_eq!((body["error"].as_str(), body["reason"].as_str()), (Some("the portfolio could not be read now"), Some("queue_full")), "{body}");
+        assert_eq!(get_portfolio(port).await.status(), 503);
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "a refusal is never kept");
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn portfolio_route_reports_an_expired_helper_as_503_with_its_reason() {
+        let (source, _calls) = counting(HelperResult::Expired { job: 3 }, Duration::ZERO);
+        let (port, _state, stop) = start_portfolio(source).await;
+        let r = get_portfolio(port).await;
+        assert_eq!(r.status(), 503);
+        let body: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(body["reason"], "deadline", "{body}");
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn portfolio_route_never_runs_the_command_itself_when_the_helper_cannot_start() {
+        // the real helper type, with a command that cannot start: for the other pages that leaves the command to be run directly, for the portfolio it is a 503
+        let helpers = Arc::new(crate::helper::Helpers::new(vec!["no-such-program-xyz".into()], 1));
+        let (port, _state, stop) = start_portfolio(crate::portfolio::PortfolioCache::source_from(helpers)).await;
+        let r = get_portfolio(port).await;
+        assert_eq!(r.status(), 503);
+        let body: serde_json::Value = r.json().await.unwrap();
+        assert_eq!((body["error"].as_str(), body["reason"].as_str()), (Some("the portfolio could not be read now"), Some("helper_failed")), "{body}");
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn portfolio_route_gives_parallel_requests_one_helper_call() {
+        let (source, calls) = counting(HelperResult::Output(GOOD.as_bytes().to_vec()), Duration::from_millis(400));
+        let (port, _state, stop) = start_portfolio(source).await;
+        let mut all = Vec::new();
+        for _ in 0..24 {
+            all.push(tokio::spawn(get_portfolio(port)));
+        }
+        for r in all {
+            assert_eq!(r.await.unwrap().status(), 200);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "two broker logins at once can end each other's session");
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn portfolio_route_gives_parallel_requests_one_failed_call_too() {
+        let (source, calls) = counting(HelperResult::Expired { job: 1 }, Duration::from_millis(400));
+        let (port, _state, stop) = start_portfolio(source).await;
+        let mut all = Vec::new();
+        for _ in 0..12 {
+            all.push(tokio::spawn(get_portfolio(port)));
+        }
+        for r in all {
+            assert_eq!(r.await.unwrap().status(), 503);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the waiting requests share the one answer, a refusal as well");
         stop.cancel();
     }
 }

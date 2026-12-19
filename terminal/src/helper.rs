@@ -126,13 +126,15 @@ pub enum HelperOp {
     Valuation,
     ChartBars,
     FlowBoard,
+    Portfolio,
 }
 
 impl HelperOp {
     /// Whether running it again after it may already have run does no harm. Every operation here only reads (a page, a valuation, adjusted bars, the board); a new operation must say so on purpose.
     pub fn idempotent(self) -> bool {
         match self {
-            HelperOp::Page | HelperOp::Valuation | HelperOp::ChartBars | HelperOp::FlowBoard => true,
+            // the portfolio reads the funds and the holdings and logs in to the broker at most once per call; it places and changes nothing
+            HelperOp::Page | HelperOp::Valuation | HelperOp::ChartBars | HelperOp::FlowBoard | HelperOp::Portfolio => true,
         }
     }
 
@@ -143,6 +145,7 @@ impl HelperOp {
             HelperOp::Valuation => "valuation",
             HelperOp::ChartBars => "chart_bars",
             HelperOp::FlowBoard => "flow_board",
+            HelperOp::Portfolio => "portfolio",
         }
     }
 }
@@ -374,8 +377,9 @@ for line in sys.stdin:
         }
         assert_eq!(HelperResult::Failed("start_failed").next(false), Next::RunCommand, "nothing was sent to a child that never started");
         assert_eq!(HelperResult::Refused(Refusal::Unrecovered).next(true), Next::Stop(Why::Held));
-        for op in [HelperOp::Page, HelperOp::Valuation, HelperOp::ChartBars, HelperOp::FlowBoard] {
+        for op in [HelperOp::Page, HelperOp::Valuation, HelperOp::ChartBars, HelperOp::FlowBoard, HelperOp::Portfolio] {
             assert_eq!(op.idempotent(), true, "{op:?} only reads");
         }
+        assert_eq!(HelperOp::Portfolio.kind(), "portfolio");
     }
 }
