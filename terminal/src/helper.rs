@@ -84,7 +84,6 @@ impl Helpers {
     }
 
     /// What the command `op` prints for `args`, or why it could not be had (the caller decides from `Next` whether to run the command itself). `limit` is the whole time the request has, wait included.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub async fn run(&self, op: HelperOp, args: &[String], limit: Duration) -> HelperResult {
         let ticket = match self.pool.enqueue(op.kind(), json!({"op": op.kind(), "args": args}), Some(limit)) {
             Ok(t) => t,

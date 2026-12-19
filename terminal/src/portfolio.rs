@@ -1,8 +1,10 @@
 //! The portfolio column's data: funds and holdings from the broker, read by the warm Python helper (`portfolio` op) and kept for 30 seconds.
 //!
-//! Two rules follow from the broker login. Requests that find no fresh answer share ONE helper call (two logins at once can end each other's session), and
-//! that holds for a failed call too: everything that was waiting when it was made gets its answer. And the route only reads: when the helper cannot do the work it
-//! says so (503); the command is never run from here instead, whatever `Next` allows for the other pages.
+//! Three rules follow from the broker login. Requests that find no fresh answer share ONE helper call (two logins at once can end each other's session), and
+//! that holds for a failed call too: everything that was waiting when it was made gets its answer. Every answer of a call that reached the helper is kept for 30 seconds,
+//! a failure too (502, and 503 for a deadline, a helper that failed, a reply that could not be read or a call that may have run), so a broker that is down is asked
+//! once in 30 seconds and not once per request; a refusal before the helper (a full queue, held, shutting down) is not kept, because nothing was asked. And the route only
+//! reads: when the helper cannot do the work it says so (503); the command is never run from here instead, whatever `Next` allows for the other pages.
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,7 +17,7 @@ use tokio::time::Instant;
 
 use crate::helper::{HelperOp, HelperResult, Helpers, Next, Why};
 
-/// How long a good answer is kept.
+/// How long the answer to a call that reached the helper is kept, good or not.
 pub const KEEP_FOR: Duration = Duration::from_secs(30);
 /// The whole time one helper call has, wait included.
 pub const LIMIT: Duration = Duration::from_secs(20);
@@ -34,10 +36,21 @@ pub enum Reply {
     Unavailable(&'static str),
 }
 
+impl Reply {
+    /// Whether the answer is kept for `KEEP_FOR`: the helper was asked and this is what came of it. A refusal before the helper was reached (the queue is full, the work is held, the server is shutting down or a cancel
+    /// could not be confirmed) asked nothing of the broker, so the next request asks again.
+    fn is_kept(&self) -> bool {
+        match self {
+            Reply::Data(_) | Reply::Failed { .. } => true,
+            Reply::Unavailable(reason) => matches!(*reason, "deadline" | "helper_failed" | "bad_reply" | "may_have_run"),
+        }
+    }
+}
+
 struct Inner {
-    /// The last good answer and when it was had.
-    good: Option<(Instant, Value)>,
-    /// The answer to the last helper call, good or not, for the requests that were waiting for it.
+    /// The answer to the last call that reached the helper, and when it was had.
+    kept: Option<(Instant, Reply)>,
+    /// The answer to the last helper call whatever it was (a refusal included), for the requests that were waiting for it.
     last: Option<Reply>,
 }
 
@@ -46,13 +59,20 @@ pub struct PortfolioCache {
     inner: Mutex<Inner>,
     /// How many helper calls have finished; read before waiting for the lock, so a request knows whether a call finished while it waited.
     finished: AtomicU64,
-    /// Milliseconds the clock has been moved on (tests only; always 0 outside them).
+    /// Milliseconds the clock has been moved on (tests only).
+    #[cfg(test)]
     skew_ms: AtomicU64,
 }
 
 impl PortfolioCache {
     pub fn new(source: PortfolioSource) -> Arc<Self> {
-        Arc::new(PortfolioCache { source, inner: Mutex::new(Inner { good: None, last: None }), finished: AtomicU64::new(0), skew_ms: AtomicU64::new(0) })
+        Arc::new(PortfolioCache {
+            source,
+            inner: Mutex::new(Inner { kept: None, last: None }),
+            finished: AtomicU64::new(0),
+            #[cfg(test)]
+            skew_ms: AtomicU64::new(0),
+        })
     }
 
     /// The source that asks the helper for the portfolio, inside `LIMIT`.
@@ -68,7 +88,10 @@ impl PortfolioCache {
     }
 
     fn now(&self) -> Instant {
-        Instant::now() + Duration::from_millis(self.skew_ms.load(Ordering::Relaxed))
+        #[cfg(test)]
+        return Instant::now() + Duration::from_millis(self.skew_ms.load(Ordering::Relaxed));
+        #[cfg(not(test))]
+        Instant::now()
     }
 
     /// Move the cache's clock on, so a test need not wait out the 30 seconds.
@@ -77,8 +100,8 @@ impl PortfolioCache {
         self.skew_ms.fetch_add(by.as_millis() as u64, Ordering::Relaxed);
     }
 
-    fn fresh(&self, inner: &Inner) -> Option<Value> {
-        inner.good.as_ref().filter(|(at, _)| self.now().saturating_duration_since(*at) < KEEP_FOR).map(|(_, body)| body.clone())
+    fn fresh(&self, inner: &Inner) -> Option<Reply> {
+        inner.kept.as_ref().filter(|(at, _)| self.now().saturating_duration_since(*at) < KEEP_FOR).map(|(_, reply)| reply.clone())
     }
 
     /// The portfolio: the kept answer, or the one a call that is already running gives, or a call of its own. The call runs as its own task, so a page that goes away does not cancel it for the others.
@@ -90,8 +113,8 @@ impl PortfolioCache {
 
     async fn fill(&self, seen: u64) -> Reply {
         let mut inner = self.inner.lock().await;
-        if let Some(body) = self.fresh(&inner) {
-            return Reply::Data(body);
+        if let Some(reply) = self.fresh(&inner) {
+            return reply;
         }
         // a call finished while this request waited for the lock: its answer is this request's too
         if self.finished.load(Ordering::SeqCst) > seen {
@@ -100,8 +123,8 @@ impl PortfolioCache {
             }
         }
         let reply = reply_from((self.source)().await);
-        if let Reply::Data(body) = &reply {
-            inner.good = Some((self.now(), body.clone()));
+        if reply.is_kept() {
+            inner.kept = Some((self.now(), reply.clone()));
         }
         inner.last = Some(reply.clone());
         self.finished.fetch_add(1, Ordering::SeqCst);

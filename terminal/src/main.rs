@@ -295,8 +295,8 @@ async fn main() {
         tokio::spawn(async move { h.warm().await });
     }
     let flow_board = Arc::new(flow_board::FlowBoard::standard(args.fund_python.as_deref().unwrap_or(&args.python), args.derivs_store.clone()).with_helpers(board_helper).with_journal(work_dir.join("work-held-flow_board.json")));
-    // the portfolio column reads the broker: one helper of its own (one broker login at a time, and a Fundamentals page never waits behind it)
-    let portfolio_helper = Arc::new(helper::Helpers::named("portfolio_helper", vec![args.fund_python.as_deref().unwrap_or(&args.python).to_string(), "-m".into(), "athena.terminal_helper".into()], 1, journal("portfolio_helper")));
+    // the portfolio column reads the broker: one helper of its own (one broker login at a time, and a Fundamentals page never waits behind it); `--no-warm`: it never serves a page or a valuation, so it does not build one at start
+    let portfolio_helper = Arc::new(helper::Helpers::named("portfolio_helper", vec![args.fund_python.as_deref().unwrap_or(&args.python).to_string(), "-m".into(), "athena.terminal_helper".into(), "--no-warm".into()], 1, journal("portfolio_helper")));
     let portfolio_helper_view = portfolio_helper.pool_view();
     let portfolio = portfolio::PortfolioCache::standard(portfolio_helper);
     let chart_explain = Arc::new(chart_explain::ChartExplain::standard(args.fund_python.as_deref().unwrap_or(&args.python)));

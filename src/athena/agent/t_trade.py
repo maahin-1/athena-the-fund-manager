@@ -18,7 +18,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import re
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable
 
 from athena.agent import t_research, t_status
@@ -36,6 +36,10 @@ CONFIRM_AT_CONSOLE = "a person runs python -m athena.brokers preview SYMBOL SIDE
 REAL_ORDERS_AT_CONSOLE = "real orders are confirmed by a person at a console"
 TOKEN_MAX = 200
 ORDER_ID_MAX = 100
+IST = timezone(timedelta(hours=5, minutes=30))
+# What says a broker's answer is a refusal of the login (an expired or invalid token or session), as against any other failure. A login that itself failed is not one: logging in again at once would not mend it.
+_AUTH_ERROR = re.compile(r"token|session|unauthori[sz]ed|authenticat|not logged in|AG800\d", re.IGNORECASE)
+_LOGIN_FAILED = re.compile(r"login failed|login gave no token", re.IGNORECASE)
 _EXCHANGE_SUFFIX = re.compile(r"-[A-Z][A-Z0-9]$")  # the series a broker appends to a tradingsymbol: SBIN-EQ, IDEA-BE
 DEFAULT_EXCHANGE = "NSE"
 DASHBOARD_PORT = t_status.DEFAULT_PORT  # the one port ``athena.brokers.quotes`` reads quotes from
@@ -59,6 +63,36 @@ def _build_live(name: str) -> Any:
     from athena.brokers import live  # the live package is slow to import
 
     return live.build(name)
+
+
+_LIVE: dict[str, tuple[date, Any]] = {}  # broker name -> (India-time day, adapter): the helper process stays warm, so an adapter keeps its token from one refresh to the next
+
+
+def _today() -> date:
+    """The India-time day. A seam the tests replace."""
+    return datetime.now(IST).date()
+
+
+def _live_adapter(name: str, fresh: bool = False) -> Any:
+    """The kept adapter for a broker, built (and so logged in, on its first read) again only when there is none, when its day is over, or when ``fresh`` asks for a new one."""
+    today = _today()
+    kept = _LIVE.get(name)
+    if not fresh and kept is not None and kept[0] == today:
+        return kept[1]
+    _LIVE.pop(name, None)  # a build that fails leaves nothing kept
+    adapter = _build_live(name)
+    _LIVE[name] = (today, adapter)
+    return adapter
+
+
+def _is_auth_error(exc: Exception) -> bool:
+    """Did the broker refuse the token or the session (HTTP 401 or 403, or an answer that says so)? Only then is the login done again."""
+    from athena.brokers.live.base import BrokerApiError  # the live package is slow to import
+
+    if not isinstance(exc, BrokerApiError):
+        return False
+    text = str(exc)
+    return not _LOGIN_FAILED.search(text) and (exc.status in (401, 403) or bool(_AUTH_ERROR.search(text)))
 
 
 def _paper_broker() -> Any:
@@ -176,13 +210,7 @@ def _confirm(args: dict) -> dict:
 
 def _book(args: dict) -> dict:
     _desk_, broker = _desk()
-    funds = broker.funds()
-    return ok(
-        {
-            "funds": {"cash": funds.cash, "reserved": funds.reserved, "available": funds.available},
-            "holdings": [dataclasses.asdict(holding) for holding in broker.holdings()],
-        }
-    )
+    return ok(_book_view(broker))
 
 
 def _funds_view(funds: Funds) -> dict:
@@ -195,12 +223,22 @@ def _book_view(broker: Any) -> dict:
     return {"funds": _funds_view(funds), "holdings": [dataclasses.asdict(holding) for holding in holdings]}
 
 
+def _read_live(name: str) -> dict:
+    """The kept adapter's book. When the broker refuses the token, one new adapter (one new login) reads it again; any other failure is raised as it is."""
+    try:
+        return _book_view(_live_adapter(name))
+    except Exception as exc:  # noqa: BLE001 - anything but a refused token goes on as it is
+        if not _is_auth_error(exc):
+            raise
+    return _book_view(_live_adapter(name, fresh=True))
+
+
 def _real_book(name: str) -> dict:
     """The configured broker's book, or ``{"name", "error"}`` when it cannot be read: a failed login is a state, never an empty book."""
     from athena.brokers.live.base import BrokerApiError  # the live package is slow to import
 
     try:
-        return {"name": name, **_book_view(_build_live(name))}
+        return {"name": name, **_read_live(name)}
     except (BrokerApiError, BrokerError, safety.LimitsError, AthenaError, OSError) as exc:
         return {"name": name, "error": redact(str(exc) or type(exc).__name__)}
 
@@ -236,8 +274,11 @@ def _closes(symbols: set[str]) -> dict:
 
 def _portfolio(args: dict) -> dict:
     limits = _limits()
+    try:  # first: a paper book that cannot be read costs no broker login, and no good broker read is thrown away after it
+        paper = _book_view(_paper_broker())
+    except Exception as exc:  # noqa: BLE001 - said in words here, because ``call`` hides the text of anything unexpected
+        return fail(f"the paper book could not be read: {redact(str(exc) or type(exc).__name__)}", "the broker was not asked; look at .athena/broker/paper.json")
     broker = _real_book(limits.broker) if limits.broker else None  # read in paper mode too: the owner may hold real shares
-    paper = _book_view(_paper_broker())
     held = {h["symbol"] for book in (broker, paper) if book for h in book.get("holdings", [])}
     return ok({"mode": limits.mode, "broker": broker, "paper": paper, "closes": _closes(held)})
 

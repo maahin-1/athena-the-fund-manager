@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import types
-from datetime import datetime
+from datetime import date, datetime
 
 import pytest
 
@@ -18,6 +18,7 @@ from athena.brokers.live.base import BrokerApiError
 from athena.brokers.model import Funds, Holding, Order, OrderError, OrderRequest
 from athena.brokers import safety
 from athena.brokers.safety import LimitsError
+from athena.contracts import AthenaError
 
 tools.load_all()
 
@@ -560,7 +561,7 @@ class RecordingAdapter:
 @pytest.fixture
 def portfolio(monkeypatch, world):
     """The portfolio tool with its four seams replaced: the live adapter, the paper book, the stored closes."""
-    state = types.SimpleNamespace(adapter=RecordingAdapter(), build_error=None, built=[], screen=[], screen_error=None)
+    state = types.SimpleNamespace(adapter=RecordingAdapter(), build_error=None, built=[], screen=[], screen_error=None, paper_error=None, day=date(2026, 12, 19))
 
     def build(name: str):
         state.built.append(name)
@@ -569,6 +570,8 @@ def portfolio(monkeypatch, world):
         return state.adapter
 
     def paper_book():
+        if state.paper_error:
+            raise state.paper_error
         return FakeBroker()  # funds 100000 / 2500, holdings SBIN 5 @ 812.5
 
     def screen_rows():
@@ -576,6 +579,8 @@ def portfolio(monkeypatch, world):
             raise state.screen_error
         return state.screen
 
+    monkeypatch.setattr(t_trade, "_LIVE", {})  # the helper keeps adapters between calls; a test starts with none
+    monkeypatch.setattr(t_trade, "_today", lambda: state.day)
     monkeypatch.setattr(t_trade, "_build_live", build)
     monkeypatch.setattr(t_trade, "_paper_broker", paper_book)
     monkeypatch.setattr(t_trade, "_screen_rows", screen_rows)
@@ -708,6 +713,136 @@ def test_portfolio_is_registered_read_only():
     assert tool.read_only is True and tool.calls_model is False
     assert tool.params == ()
     assert tool.cli_path == ["brokers", "portfolio"]
+
+
+def test_portfolio_missing_setting_is_named_and_no_value_is_shown(portfolio):
+    """Building the adapter raises an AthenaError naming the missing setting; the answer says which one and holds nothing else."""
+    portfolio.world.limits = FakeLimits(LIVE, "angelone")
+    portfolio.build_error = AthenaError("missing in the settings file: ANGEL_PIN")
+    got = tools.call("brokers_portfolio", {})
+    assert got["ok"] is True
+    assert got["data"]["broker"] == {"name": "angelone", "error": "missing in the settings file: ANGEL_PIN"}
+    assert got["data"]["paper"] == PAPER_BOOK
+
+
+class TokenAdapter(RecordingAdapter):
+    """An adapter whose token the broker can refuse: it counts how many logins (adapters) the run has made."""
+
+    def __init__(self, serial: int, refuse: Exception | None = None) -> None:
+        super().__init__()
+        self.serial, self.refuse = serial, refuse
+
+    def funds(self) -> Funds:
+        if self.refuse is not None:
+            raise self.refuse
+        return super().funds()
+
+
+def _issue_adapters(portfolio, refusals: dict[int, Exception] | None = None):
+    """Every build gives a new adapter with the next serial number; ``refusals`` says which serials have a refused token."""
+    refusals = refusals or {}
+
+    def build(name):
+        portfolio.built.append(name)
+        return TokenAdapter(len(portfolio.built), refusals.get(len(portfolio.built)))
+
+    portfolio.build = build
+
+
+@pytest.fixture
+def issued(portfolio, monkeypatch):
+    portfolio.world.limits = FakeLimits(LIVE, "angelone")
+    _issue_adapters(portfolio)
+    monkeypatch.setattr(t_trade, "_build_live", lambda name: portfolio.build(name))
+    return portfolio
+
+
+def test_two_portfolio_calls_make_one_adapter_and_so_one_login(issued):
+    first = tools.call("brokers_portfolio", {})["data"]["broker"]
+    second = tools.call("brokers_portfolio", {})["data"]["broker"]
+    assert first == second and "error" not in first
+    assert issued.built == ["angelone"]
+
+
+def test_a_refused_token_is_a_new_login_and_one_retry(issued):
+    refuse = BrokerApiError("angelone refused: Invalid Token (errorcode AG8002)")
+    _issue_adapters(issued, {1: refuse})
+    got = tools.call("brokers_portfolio", {})["data"]["broker"]
+    assert "error" not in got and got["funds"]["cash"] == 50000.0
+    assert issued.built == ["angelone", "angelone"]  # the first adapter was refused, the second one read
+    tools.call("brokers_portfolio", {})
+    assert len(issued.built) == 2  # and the second one is the one that is kept
+
+
+@pytest.mark.parametrize("refusal", [BrokerApiError("angelone answered HTTP 401: x", 401), BrokerApiError("zerodha answered HTTP 403: x", 403), BrokerApiError("the session has expired")])
+def test_every_kind_of_refused_login_is_retried_once(issued, refusal):
+    _issue_adapters(issued, {1: refusal})
+    assert "error" not in tools.call("brokers_portfolio", {})["data"]["broker"]
+    assert len(issued.built) == 2
+
+
+def test_a_second_refusal_is_a_state_and_costs_no_third_login(issued):
+    refuse = BrokerApiError("angelone refused: Invalid Token (errorcode AG8002)")
+    _issue_adapters(issued, {1: refuse, 2: refuse})
+    got = tools.call("brokers_portfolio", {})["data"]["broker"]
+    assert set(got) == {"name", "error"} and "Invalid Token" in got["error"]
+    assert len(issued.built) == 2
+
+
+@pytest.mark.parametrize("failure", [BrokerApiError("angelone answered HTTP 500: busy", 500), BrokerApiError("the request did not complete: ConnectionError"), OSError("network is unreachable")])
+def test_any_other_failure_keeps_the_adapter_and_does_not_log_in_again(issued, failure):
+    _issue_adapters(issued, {1: failure})
+    got = tools.call("brokers_portfolio", {})["data"]["broker"]
+    assert set(got) == {"name", "error"}
+    assert len(issued.built) == 1
+    issued.build = lambda name: pytest.fail("a failed read must not build another adapter")
+    tools.call("brokers_portfolio", {})  # the kept adapter is read again (and still refuses); no login is made
+
+
+def test_a_failed_login_is_not_retried_in_the_same_call(issued):
+    _issue_adapters(issued, {1: BrokerApiError("angelone login failed: Angel One refused the login: Invalid totp")})
+    got = tools.call("brokers_portfolio", {})["data"]["broker"]
+    assert "login failed" in got["error"] and len(issued.built) == 1
+
+
+def test_the_adapter_is_built_again_when_the_india_day_changes(issued):
+    tools.call("brokers_portfolio", {})
+    tools.call("brokers_portfolio", {})
+    assert len(issued.built) == 1
+    issued.day = date(2026, 12, 20)
+    tools.call("brokers_portfolio", {})
+    tools.call("brokers_portfolio", {})
+    assert len(issued.built) == 2
+
+
+def test_the_day_is_the_india_day():
+    from datetime import timezone
+
+    assert t_trade.IST.utcoffset(None).total_seconds() == 5.5 * 3600
+    assert isinstance(t_trade._today(), date) and datetime.now(timezone.utc).date() in (t_trade._today(), date.fromordinal(t_trade._today().toordinal() - 1))
+
+
+def test_a_failed_build_leaves_no_adapter_kept(portfolio):
+    portfolio.world.limits = FakeLimits(LIVE, "angelone")
+    portfolio.build_error = BrokerError("broker down")
+    tools.call("brokers_portfolio", {})
+    portfolio.build_error = None
+    assert "error" not in tools.call("brokers_portfolio", {})["data"]["broker"]
+    assert portfolio.built == ["angelone", "angelone"]
+
+
+def test_a_paper_failure_is_a_failure_that_costs_no_broker_login(portfolio):
+    portfolio.world.limits = FakeLimits(LIVE, "angelone")
+    portfolio.paper_error = ValueError("paper.json is damaged, token=abc12345")
+    got = tools.call("brokers_portfolio", {})
+    assert got["ok"] is False and "paper book could not be read" in got["error"] and "damaged" in got["error"] and "abc12345" not in got["error"]
+    assert portfolio.built == [] and portfolio.adapter.calls == []  # the broker was never asked
+
+
+def test_book_gives_the_same_view_as_the_portfolio_tool(world):
+    data = tools.call("trade_book", {})["data"]
+    assert set(data) == {"funds", "holdings"} and data["funds"] == {"cash": 100000.0, "reserved": 2500.0, "available": 97500.0}
+    assert data["holdings"] == [{"symbol": "SBIN", "exchange": "NSE", "quantity": 5, "average_price": 812.5}]
 
 
 def test_portfolio_without_a_broker_file_uses_the_defaults(monkeypatch, tmp_path):

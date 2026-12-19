@@ -4,7 +4,7 @@ Starting Python and importing the modules took most of each request (about 1.2 s
 valuation 0.2 s and a chart's daily bars 0.3 s. Each request runs the same command-line entry the server used to start (`athena.fundamentals.page`,
 `athena.valuation.page`, `athena.warehouse.chart_bars`) with the same arguments, so the answer is byte for byte what the command prints.
 
-    python -m athena.terminal_helper
+    python -m athena.terminal_helper [--no-warm]
 
     in:   {"id": 1, "op": "page", "args": ["TCS", "--basis", "consolidated", "--store", ".athena/fundamentals.duckdb", "--price", "3200"]}
     out:  {"ready": true}                                        (once, when the modules are loaded)
@@ -30,8 +30,8 @@ def portfolio(argv: Sequence[str]) -> int:
     from athena.agent import tools
     from athena.agent.envelope import dumps
 
-    tools.load_all()
-    with contextlib.redirect_stdout(sys.stderr):
+    with contextlib.redirect_stdout(sys.stderr):  # loading the tools prints too: nothing may reach stdout but the reply
+        tools.load_all()
         result = tools.call("brokers_portfolio", {})
     print(dumps(result))
     return 0
@@ -88,11 +88,14 @@ def serve(lines: TextIO, write: TextIO, ops: dict[str, Callable[[Sequence[str]],
         write.flush()
 
 
-def main() -> int:
+def main(argv: Sequence[str] | None = None) -> int:
+    """Serve requests on stdin. ``--no-warm`` skips the throwaway page and valuation: the pool that only reads the broker never asks for either."""
+    args = list(sys.argv[1:] if argv is None else argv)
     protocol = sys.stdout
     sys.stdout = sys.stderr  # a stray print from a library must not break the protocol
     ops = operations()
-    warm(ops)
+    if "--no-warm" not in args:
+        warm(ops)
     serve(sys.stdin, protocol, ops)
     return 0
 

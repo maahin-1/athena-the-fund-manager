@@ -2151,16 +2151,49 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
-    async fn portfolio_route_reports_a_failed_envelope_as_502_and_does_not_keep_it() {
+    async fn portfolio_route_reports_a_failed_envelope_as_502_and_keeps_it_for_thirty_seconds() {
         let (source, calls) = counting(HelperResult::Output(br#"{"ok":false,"error":"no broker session","hint":"athena broker login"}"#.to_vec()), Duration::ZERO);
-        let (port, _state, stop) = start_portfolio(source).await;
+        let (port, state, stop) = start_portfolio(source).await;
         let r = get_portfolio(port).await;
         assert_eq!(r.status(), 502);
         let body: serde_json::Value = r.json().await.unwrap();
         assert_eq!((body["error"].as_str(), body["hint"].as_str()), (Some("no broker session"), Some("athena broker login")), "{body}");
         assert_eq!(get_portfolio(port).await.status(), 502);
-        assert_eq!(calls.load(Ordering::SeqCst), 2, "a failure is never kept");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "a broker that answers with a failure is asked once, not once per request");
+        state.portfolio.advance_clock(Duration::from_secs(29));
+        assert_eq!(get_portfolio(port).await.status(), 502);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "29 s on, still the kept 502");
+        state.portfolio.advance_clock(Duration::from_secs(2));
+        assert_eq!(get_portfolio(port).await.status(), 502);
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "31 s on, the helper is asked again");
         stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn portfolio_route_keeps_a_helper_failure_and_a_missed_deadline_for_thirty_seconds_too() {
+        for (reply, reason) in [
+            (HelperResult::Expired { job: 3 }, "deadline"),
+            (HelperResult::Failed("start_failed"), "helper_failed"),
+            (HelperResult::Output(b"not json".to_vec()), "bad_reply"),
+            (HelperResult::Unconfirmed { job: 4 }, "cancel_unconfirmed"),
+        ] {
+            let kept = reason != "cancel_unconfirmed"; // the work was cancelled and not confirmed gone: nothing is known about the broker, so the next request asks again
+            let (source, calls) = counting(reply, Duration::ZERO);
+            let (port, state, stop) = start_portfolio(source).await;
+            for _ in 0..3 {
+                let r = get_portfolio(port).await;
+                assert_eq!(r.status(), 503, "{reason}");
+                let body: serde_json::Value = r.json().await.unwrap();
+                assert_eq!(body["reason"], reason, "{body}");
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), if kept { 1 } else { 3 }, "{reason}");
+            if kept {
+                state.portfolio.advance_clock(Duration::from_secs(31));
+                get_portfolio(port).await;
+                assert_eq!(calls.load(Ordering::SeqCst), 2, "{reason}: asked again after 30 s");
+            }
+            stop.cancel();
+        }
     }
 
     #[tokio::test]
@@ -2172,7 +2205,7 @@ for line in sys.stdin:
         let body: serde_json::Value = r.json().await.unwrap();
         assert_eq!((body["error"].as_str(), body["reason"].as_str()), (Some("the portfolio could not be read now"), Some("queue_full")), "{body}");
         assert_eq!(get_portfolio(port).await.status(), 503);
-        assert_eq!(calls.load(Ordering::SeqCst), 2, "a refusal is never kept");
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "a refusal before the helper is never kept: nothing was asked of the broker");
         stop.cancel();
     }
 
