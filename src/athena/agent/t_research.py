@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import json
 from collections.abc import Callable, Iterator, Sequence
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -114,22 +115,53 @@ def _basis(args: dict) -> str:
     return basis
 
 
+def _price_text(value: float) -> str:
+    """A price the way the terminal writes it (Rust's ``f64::to_string``): the shortest text that reads back, no exponent, no ``.0``."""
+    text = format(Decimal(repr(value)), "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def _warehouse_price(symbol: str) -> list[str]:
+    """``--price <close> --price-note "warehouse close <day>"`` for the symbol, as the terminal passes them; empty when there is no usable close.
+
+    The terminal reads each stock's last close and the day it is from out of the warehouse ``screen`` table and hands both to the fundamentals and
+    valuation pages; without them the pages have no Current Price, Market Cap, P/E or P/B, and the valuation has no company price. A missing or
+    unreadable warehouse, an index, an unknown symbol and a close that is not a positive number all give no flags, which is what the terminal does.
+    """
+    try:
+        with _warehouse() as warehouse:
+            rows = warehouse.screen_rows()
+    except Exception:  # noqa: BLE001 - the price is an addition to the page: whatever stops it from being read, the page is still asked for
+        return []
+    for row in rows:
+        if row.get("symbol") != symbol:
+            continue
+        close = row.get("close")
+        if isinstance(close, bool) or not isinstance(close, (int, float)) or not 0 < close < float("inf"):
+            return []
+        day = row.get("data_as_of")
+        return ["--price", _price_text(float(close)), "--price-note", f"warehouse close {'' if day is None else day}"]
+    return []
+
+
 def _fundamentals(args: dict) -> dict:
     symbol = _symbol(args)
     basis = _basis(args)
-    _need(fundamentals_store.DEFAULT_PATH, FUNDAMENTALS_FILL)
     store = fundamentals_store.DEFAULT_PATH
     _need(store, FUNDAMENTALS_FILL)
-    return _page(fundamentals_page.main, [symbol, "--basis", basis, "--store", str(store)], symbol, "fundamentals", FUNDAMENTALS_FILL)
+    argv = [symbol, "--basis", basis, "--store", str(store), *_warehouse_price(symbol)]
+    return _page(fundamentals_page.main, argv, symbol, "fundamentals", FUNDAMENTALS_FILL)
 
 
 def _valuation(args: dict) -> dict:
     symbol = _symbol(args)
+    basis = _basis(args)
     store, reference = fundamentals_store.DEFAULT_PATH, reference_store.DEFAULT_PATH
     missing = [(path, fill) for path, fill in ((store, FUNDAMENTALS_FILL), (reference, REFERENCE_FILL)) if not Path(path).exists()]
     if missing:  # name every store that is absent, so one fix is not followed by a second surprise
         raise _NoData(" and ".join(str(path) for path, _ in missing), "; ".join(fill for _, fill in missing))
-    return _page(valuation_page.main, [symbol, "--store", str(store), "--reference", str(reference)], symbol, "valuation", FUNDAMENTALS_FILL)
+    argv = [symbol, "--basis", basis, "--store", str(store), "--reference", str(reference), *_warehouse_price(symbol)]
+    return _page(valuation_page.main, argv, symbol, "valuation", FUNDAMENTALS_FILL)
 
 
 def _iso(value: Any) -> Any:
@@ -278,12 +310,13 @@ def _search(args: dict) -> dict:
 
 
 _SYMBOL = Param("symbol", str, "ticker, for example SBIN")
+_BASIS = Param("basis", str, "consolidated or standalone statements", required=False, default=BASES[0], choices=BASES)
 
 register(
     Tool(
         name="fundamentals",
         summary="Key figures, quarters, annual statements, ratios and growth for one company, from the stored filings",
-        params=(_SYMBOL, Param("basis", str, "consolidated or standalone statements", required=False, default=BASES[0], choices=BASES)),
+        params=(_SYMBOL, _BASIS),
         run=_guarded(_fundamentals),
         read_only=True,
     )
@@ -292,7 +325,7 @@ register(
     Tool(
         name="valuation",
         summary="Low, base and high value per share for one company, with the assumptions behind them",
-        params=(_SYMBOL,),
+        params=(_SYMBOL, _BASIS),
         run=_guarded(_valuation),
         read_only=True,
     )

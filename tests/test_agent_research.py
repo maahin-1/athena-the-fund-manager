@@ -20,6 +20,7 @@ from athena.warehouse import warehouse as market
 tools.load_all()
 
 MADE_AT = datetime(2026, 12, 1, 9, 30, tzinfo=timezone.utc)
+PRICE_FLAGS = ["--price", "812.5", "--price-note", "warehouse close 2026-11-30"]  # the default screen row of ``World``
 
 
 def _row(symbol: str = "SBIN") -> dict:
@@ -35,7 +36,7 @@ class World:
     def __init__(self) -> None:
         self.verdicts: dict[str, dict] = {}
         self.universe: list[dict] = [{"symbol": "SBIN", "kind": "stock", "name": "State Bank of India", "isin": "INE062A01020"}]
-        self.screen: list[dict] = [{"symbol": "SBIN", "kind": "stock", "close": 812.5}]
+        self.screen: list[dict] = [{"symbol": "SBIN", "kind": "stock", "close": 812.5, "data_as_of": date(2026, 11, 30)}]
         self.opened: list[tuple[str, bool]] = []
         self.screen_kinds: list = []
         self.calls: list[tuple[str, list[str]]] = []
@@ -139,7 +140,7 @@ def test_fundamentals_returns_page_json(world, monkeypatch, capsys):
     assert got["ok"] is True
     assert got["data"]["key"][0]["label"] == "ROE %"
     store = str(fundamentals_store.DEFAULT_PATH)  # the path that was checked is the path the page is told to read
-    assert world.calls == [("fundamentals", ["SBIN", "--basis", "standalone", "--store", store])]
+    assert world.calls == [("fundamentals", ["SBIN", "--basis", "standalone", "--store", store, *PRICE_FLAGS])]
     shown = capsys.readouterr()
     assert shown.out == "" and shown.err == ""  # nothing the page wrote reached the console
 
@@ -182,8 +183,64 @@ def test_valuation_returns_page_json(world, monkeypatch):
     _fake_valuation(monkeypatch, world)
     got = tools.call("valuation", {"symbol": "SBIN"})
     assert got["ok"] is True and got["data"]["base"] == 780.0
-    expected = ["SBIN", "--store", str(fundamentals_store.DEFAULT_PATH), "--reference", str(reference_store.DEFAULT_PATH)]
+    expected = ["SBIN", "--basis", "consolidated", "--store", str(fundamentals_store.DEFAULT_PATH), "--reference", str(reference_store.DEFAULT_PATH), *PRICE_FLAGS]
     assert world.calls == [("valuation", expected)]
+
+
+def test_valuation_takes_the_basis_as_fundamentals_does(world, monkeypatch):
+    _fake_valuation(monkeypatch, world)
+    assert tools.call("valuation", {"symbol": "SBIN", "basis": "standalone"})["ok"] is True
+    assert world.calls[0][1][:3] == ["SBIN", "--basis", "standalone"]
+    assert tools.call("valuation", {"symbol": "SBIN", "basis": "pro-forma"})["ok"] is False
+    assert len(world.calls) == 1
+
+
+# ---- the price the terminal passes ---------------------------------------------------------------
+
+
+def _terminal_flags(close: float, day: str) -> list[str]:
+    """What ``terminal/src/fundamentals.rs`` ``args`` appends for a warehouse row: ``close.to_string()`` and ``format!("warehouse close {day}")``."""
+    text = repr(close)
+    text = text[:-2] if text.endswith(".0") else text  # Rust writes 100.0 as 100
+    return ["--price", text, "--price-note", f"warehouse close {day}"]
+
+
+@pytest.mark.parametrize("close", [812.5, 100.0, 3200.0, 0.05, 1234567.89, 99.95])
+@pytest.mark.parametrize("tool", ["fundamentals", "valuation"])
+def test_the_page_is_given_the_warehouse_close_the_way_the_terminal_gives_it(world, monkeypatch, tool, close):
+    world.screen = [{"symbol": "OTHER", "close": 1.0, "data_as_of": date(2026, 11, 1)}, {"symbol": "SBIN", "close": close, "data_as_of": date(2026, 11, 27)}]
+    _fake_fundamentals(monkeypatch, world)
+    _fake_valuation(monkeypatch, world)
+    assert tools.call(tool, {"symbol": "SBIN"})["ok"] is True
+    assert world.calls[0][1][-4:] == _terminal_flags(close, "2026-11-27")
+    assert all(read_only for _, read_only in world.opened)  # the warehouse is only read
+
+
+@pytest.mark.parametrize("tool", ["fundamentals", "valuation"])
+@pytest.mark.parametrize("rows", [[], [{"symbol": "TCS", "close": 3200.0, "data_as_of": date(2026, 11, 27)}], [{"symbol": "SBIN", "close": None}], [{"symbol": "SBIN", "close": 0.0}], [{"symbol": "SBIN", "close": float("nan")}]])
+def test_no_price_flags_when_the_warehouse_has_no_usable_close(world, monkeypatch, tool, rows):
+    world.screen = rows
+    _fake_fundamentals(monkeypatch, world)
+    _fake_valuation(monkeypatch, world)
+    assert tools.call(tool, {"symbol": "SBIN"})["ok"] is True
+    assert "--price" not in world.calls[0][1] and "--price-note" not in world.calls[0][1]
+
+
+@pytest.mark.parametrize("tool", ["fundamentals", "valuation"])
+def test_no_price_flags_when_there_is_no_warehouse_or_it_cannot_be_read(world, monkeypatch, tool):
+    _fake_fundamentals(monkeypatch, world)
+    _fake_valuation(monkeypatch, world)
+    market.DEFAULT_PATH.unlink()
+    assert tools.call(tool, {"symbol": "SBIN"})["ok"] is True
+    assert "--price" not in world.calls[-1][1]
+
+    def locked(*args, **kwargs):
+        raise duckdb.IOException("cannot open: held by a writer")
+
+    market.DEFAULT_PATH.write_bytes(b"")
+    monkeypatch.setattr(market, "Warehouse", locked)
+    assert tools.call(tool, {"symbol": "SBIN"})["ok"] is True  # the page is still asked for, without a price
+    assert "--price" not in world.calls[-1][1]
 
 
 def test_valuation_that_cannot_value_the_company_is_still_an_answer(world, monkeypatch):
