@@ -13,6 +13,7 @@ import sys
 import textwrap
 import threading
 import time
+import types
 
 import anyio
 import pytest
@@ -21,6 +22,13 @@ from mcp import Client
 from athena.agent import cli, envelope, mcp as mcp_server, t_status, t_trade, tools
 
 tools.load_all()
+
+# The hints, written out here on purpose: a change to who is asked for approval must change this list too.
+DESTRUCTIVE = {"trade_cancel", "trade_kill", "dashboard_stop"}
+OPEN_WORLD = {
+    "trade_book", "trade_cancel", "trade_confirm", "trade_kill", "trade_orders", "trade_preview",
+    "brokers_status", "backtest", "analyse", "verdict", "dashboard_start",
+}
 
 LIVE = "live_delivery"
 REAL_ORDERS_AT_CONSOLE = "real orders are confirmed by a person at a console"
@@ -77,8 +85,8 @@ def test_list_tools_matches_registry():
     for name, tool in by_name.items():
         source = tools.REGISTRY[name]
         assert tool.annotations.read_only_hint is source.read_only, name
-        assert tool.annotations.destructive_hint is False, name
-        assert tool.annotations.open_world_hint is source.calls_model, name
+        assert tool.annotations.destructive_hint is (name in DESTRUCTIVE), name
+        assert tool.annotations.open_world_hint is (name in OPEN_WORLD), name
     for name in tools.REGISTRY:
         if tools.REGISTRY[name].read_only:
             assert by_name[name].annotations.read_only_hint is True
@@ -92,11 +100,29 @@ def test_descriptions_say_when_a_tool_changes_state_or_spends_model_calls():
         text = by_name[name].description
         assert text.startswith(source.summary), name
         assert (" Changes local state." in text) is (not source.read_only), name
-        assert (" Spends model calls." in text) is source.calls_model, name
+        assert ("model call" in text.lower()) is source.calls_model, name
+        assert text.lower().count("model call") <= 1, name  # said once, not twice
     assert by_name["status"].description == tools.REGISTRY["status"].summary  # nothing to add to a read-only tool
     kill = tools.REGISTRY["trade_kill"].summary
     assert not kill.endswith(".") and by_name["trade_kill"].description == kill + ". Changes local state."  # a full stop first
-    assert by_name["verdict"].description.endswith(" Changes local state. Spends model calls.")
+    verdict = tools.REGISTRY["verdict"].summary
+    assert by_name["verdict"].description == verdict + ". Changes local state."  # its summary already says it spends model calls
+
+
+def test_a_summary_that_says_model_calls_is_not_given_the_note_twice():
+    said = tools.Tool(name="demo_said", summary="Asks the models. Costs MODEL CALLS", params=(), run=lambda a: None, read_only=True, calls_model=True)
+    silent = _fake("demo_silent", lambda a: None, read_only=True, calls_model=True)
+    assert mcp_server.describe(said) == "Asks the models. Costs MODEL CALLS"
+    assert mcp_server.describe(silent) == "A fake. Spends model calls."
+
+
+def test_the_hint_sets_are_pinned():
+    """Which tools a client treats as destructive or open-world is a decision, so it is written out twice."""
+    assert set(mcp_server.DESTRUCTIVE_TOOLS) == DESTRUCTIVE
+    listed = {name for name, tool in tools.REGISTRY.items() if mcp_server.is_open_world(tool)}
+    assert listed == OPEN_WORLD
+    assert {name for name in tools.REGISTRY if name.startswith("trade_")} <= OPEN_WORLD
+    assert all(name in tools.REGISTRY for name in DESTRUCTIVE | OPEN_WORLD)  # a rename cannot silently drop a hint
 
 
 def test_input_schemas_come_from_the_registry():
@@ -294,6 +320,35 @@ def test_calls_run_one_at_a_time(monkeypatch):
     assert state["most"] == 1
 
 
+def test_queued_calls_wait_for_the_lock_in_one_thread_not_one_each(monkeypatch):
+    """With four calls queued, only one worker thread is taken, so the thread pool is left for other work."""
+    real = mcp_server._run_one
+    state = {"now": 0, "most": 0}
+    guard = threading.Lock()
+
+    def counted(name, args):
+        with guard:
+            state["now"] += 1
+            state["most"] = max(state["most"], state["now"])
+        try:
+            return real(name, args)
+        finally:
+            with guard:
+                state["now"] -= 1
+
+    monkeypatch.setattr(mcp_server, "_run_one", counted)
+    monkeypatch.setitem(tools.REGISTRY, "demo_queue", _fake("demo_queue", lambda a: time.sleep(0.05) or envelope.ok(1)))
+
+    async def work(client):
+        async with anyio.create_task_group() as group:
+            for _ in range(4):
+                group.start_soon(client.call_tool, "demo_queue", {})
+
+    _session(work)
+    assert state["most"] == 1
+    assert mcp_server._ONE_THREAD.total_tokens == 1
+
+
 def test_a_slow_tool_does_not_block_the_event_loop(monkeypatch):
     """A listing request is answered while a tool is still running."""
     release = threading.Event()
@@ -378,10 +433,35 @@ def test_athena_mcp_calls_the_servers_main(monkeypatch):
 
 
 def test_athena_mcp_without_the_sdk_is_a_failure_envelope(monkeypatch, capsys):
-    monkeypatch.setitem(sys.modules, "athena.agent.mcp", None)  # an import now raises, as it does with no SDK installed
+    def no_sdk(name):
+        raise ModuleNotFoundError("No module named 'mcp'", name="mcp")  # what the import says with the SDK absent
+
+    monkeypatch.setattr(cli, "importlib", types.SimpleNamespace(import_module=no_sdk))
     assert cli.main(["mcp"]) == 1
     result = json.loads(capsys.readouterr().out)
-    assert result["ok"] is False and "mcp==" in result["hint"]
+    assert result["ok"] is False and result["hint"] == f"pip install {cli.MCP_REQUIREMENT}" == "pip install mcp==2.4.0"
+
+
+@pytest.mark.parametrize("missing", ["mcp.server", "mcp_types", "anyio", "pydantic", "starlette", "httpx2"])
+def test_a_missing_sdk_module_is_reported_as_the_missing_package(monkeypatch, capsys, missing):
+    def no_module(name):
+        raise ModuleNotFoundError(f"No module named {missing!r}", name=missing)
+
+    monkeypatch.setattr(cli, "importlib", types.SimpleNamespace(import_module=no_module))
+    assert cli.main(["mcp"]) == 1
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+
+@pytest.mark.parametrize("name", ["athena.agent.nothing_here", "yaml", None])
+def test_an_import_failure_that_is_not_the_sdk_is_not_hidden(monkeypatch, name):
+    """A bug in Athena's own imports must show its traceback, not tell a person to install the SDK."""
+
+    def broken(module):
+        raise ImportError("cannot import name 'x'", name=name)
+
+    monkeypatch.setattr(cli, "importlib", types.SimpleNamespace(import_module=broken))
+    with pytest.raises(ImportError):
+        cli.main(["mcp"])
 
 
 def test_main_serves_stdio_and_returns_zero(monkeypatch):

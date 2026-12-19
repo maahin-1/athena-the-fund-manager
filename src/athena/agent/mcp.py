@@ -40,10 +40,20 @@ INSTRUCTIONS = (
 CHANGES_STATE = " Changes local state."
 SPENDS_MODEL_CALLS = " Spends model calls."
 
+# The MCP hints that the registry does not carry, in one place so what a client asks a person to approve
+# is decided here and nowhere else. ``destructiveHint``: the tool cancels orders or stops a running process.
+DESTRUCTIVE_TOOLS = frozenset({"trade_cancel", "trade_kill", "dashboard_stop"})
+# ``openWorldHint``: the tool reaches a broker, the network or a model. Every ``trade_*`` tool counts, and so
+# does each tool in this set; any other tool counts when the registry says it ``calls_model``.
+OPEN_WORLD_TOOLS = frozenset({"brokers_status", "backtest", "analyse", "verdict", "dashboard_start"})
+OPEN_WORLD_PREFIXES = ("trade_",)
+
 _JSON_TYPES = {str: "string", int: "integer", float: "number", bool: "boolean"}
 
 # The stdout switch in ``_run_one`` is process-wide, so one tool runs at a time, across every server in the process.
 _ONE_AT_A_TIME = threading.Lock()
+# So that one worker thread waits for that lock, not one per queued call: a burst of calls cannot use up the thread pool.
+_ONE_THREAD = anyio.CapacityLimiter(1)
 
 
 def _json_type(param: tools.Param) -> str:
@@ -74,11 +84,17 @@ def input_schema(tool: tools.Tool) -> dict[str, Any]:
 
 def describe(tool: tools.Tool) -> str:
     """The tool's summary, then what a caller should know before using it."""
-    notes = ("" if tool.read_only else CHANGES_STATE) + (SPENDS_MODEL_CALLS if tool.calls_model else "")
+    says_model_calls = "model call" in tool.summary.lower()  # do not say it twice
+    notes = ("" if tool.read_only else CHANGES_STATE) + (SPENDS_MODEL_CALLS if tool.calls_model and not says_model_calls else "")
     if not notes:
         return tool.summary
     # a summary with no full stop would run into the note
     return (tool.summary if tool.summary.endswith((".", "!", "?")) else tool.summary + ".") + notes
+
+
+def is_open_world(tool: tools.Tool) -> bool:
+    """Does the tool reach a broker, the network or a model."""
+    return tool.calls_model or tool.name in OPEN_WORLD_TOOLS or tool.name.startswith(OPEN_WORLD_PREFIXES)
 
 
 def _mcp_tool(tool: tools.Tool) -> types.Tool:
@@ -88,8 +104,8 @@ def _mcp_tool(tool: tools.Tool) -> types.Tool:
         input_schema=input_schema(tool),
         annotations=types.ToolAnnotations(
             read_only_hint=tool.read_only,
-            destructive_hint=False,
-            open_world_hint=tool.calls_model,
+            destructive_hint=tool.name in DESTRUCTIVE_TOOLS,
+            open_world_hint=is_open_world(tool),
         ),
     )
 
@@ -117,7 +133,7 @@ async def _call_tool(ctx: ServerRequestContext, params: types.CallToolRequestPar
     # A JSON null means "not given"; the tools read a missing key and a null the same way.
     args = {key: value for key, value in (params.arguments or {}).items() if value is not None}
     # ``tools.call`` is synchronous and can take a while (a backtest, a probe): keep the event loop free.
-    result = await anyio.to_thread.run_sync(_run_one, params.name, args)
+    result = await anyio.to_thread.run_sync(_run_one, params.name, args, limiter=_ONE_THREAD)
     return _as_result(result)
 
 

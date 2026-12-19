@@ -55,7 +55,7 @@ _TRUNCATED = " ...[truncated]"
 _secret_cache: tuple[str, ...] | None = None
 
 # Tool modules ``load_all`` imports. Each module registers its tools on import.
-_TOOL_MODULES = ("t_status", "t_research", "t_backtest", "t_jobs", "t_dashboard", "t_trade")
+_TOOL_MODULES = ("t_status", "t_research", "t_backtest", "t_jobs", "t_dashboard", "t_trade", "t_agents")
 
 
 @dataclass(frozen=True)

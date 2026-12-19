@@ -376,3 +376,32 @@ def test_call_redacts_every_kind_in_error_text(clean_registry, configured_key):
         assert res["ok"] is False
         for leaked in (FAKE_KEY, "u:p", "SECRET", "TOK12345", "hunter22"):
             assert leaked not in res["error"], (i, leaked)
+
+
+def test_tools_lists_every_registered_tool_sorted():
+    tools.load_all()
+    result = tools.call("tools", {})
+    assert result["ok"] is True
+    rows = result["data"]
+    assert [row["name"] for row in rows] == sorted(tools.REGISTRY)
+    for row in rows:
+        source = tools.REGISTRY[row["name"]]
+        assert row == {"name": source.name, "summary": source.summary, "read_only": source.read_only, "calls_model": source.calls_model}
+    assert {"tools", "agents_setup", "status", "trade_kill"} <= {row["name"] for row in rows}
+
+
+def test_tools_is_read_only_and_takes_no_arguments():
+    tools.load_all()
+    tool = tools.REGISTRY["tools"]
+    assert tool.read_only is True and tool.calls_model is False and tool.params == ()
+    assert tool.cli_path == ["tools"]
+
+
+def test_the_unknown_tool_hint_points_at_a_command_that_exists(capsys):
+    from athena.agent import cli
+
+    tools.load_all()
+    assert "athena tools" in tools.call("no_such_tool", {})["hint"]
+    assert cli.main(["tools"]) == 0
+    printed = json.loads(capsys.readouterr().out)
+    assert printed["ok"] is True and [row["name"] for row in printed["data"]] == sorted(tools.REGISTRY)

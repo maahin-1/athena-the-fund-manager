@@ -107,12 +107,28 @@ def _emit(text: str) -> None:
         print(text.encode("ascii", "replace").decode("ascii"))
 
 
+MCP_REQUIREMENT = "mcp==2.4.0"  # the version pyproject.toml and ci/python-constraints.txt pin
+# The top-level modules of the MCP SDK and the packages it needs. A failed import of anything else is a
+# bug in Athena, and is not reported as a missing package.
+_SDK_MODULES = frozenset(
+    {
+        "mcp", "mcp_types", "anyio", "httpx2", "httpcore2", "h11", "idna", "jsonschema", "jsonschema_specifications",
+        "referencing", "rpds", "attr", "attrs", "opentelemetry", "pydantic", "pydantic_core", "annotated_types",
+        "typing_inspection", "typing_extensions", "jwt", "cryptography", "cffi", "pycparser", "multipart",
+        "python_multipart", "sse_starlette", "starlette", "uvicorn", "click", "truststore", "certifi",
+        "pywintypes", "pythoncom", "win32api", "win32con", "win32file", "win32pipe", "win32event", "win32security",
+    }
+)
+
+
 def _serve_mcp() -> int:
     """``athena mcp``: not a registry tool, since it serves the registry rather than being in it."""
     try:
         server = importlib.import_module("athena.agent.mcp")  # by name, so a missing SDK is reported here and not at startup
-    except ImportError:
-        print(dumps(fail("the MCP server needs the mcp package, which is not installed", "pip install mcp==2.4.0")))
+    except ImportError as exc:
+        if (exc.name or "").split(".")[0] not in _SDK_MODULES:
+            raise
+        print(dumps(fail("the MCP server needs the mcp package, which is not installed", f"pip install {MCP_REQUIREMENT}")))
         return 1
     return server.main()
 
