@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import re
 from datetime import datetime, timezone
 from typing import Any, Callable
 
@@ -35,6 +36,7 @@ CONFIRM_AT_CONSOLE = "a person runs python -m athena.brokers preview SYMBOL SIDE
 REAL_ORDERS_AT_CONSOLE = "real orders are confirmed by a person at a console"
 TOKEN_MAX = 200
 ORDER_ID_MAX = 100
+_EXCHANGE_SUFFIX = re.compile(r"-[A-Z][A-Z0-9]$")  # the series a broker appends to a tradingsymbol: SBIN-EQ, IDEA-BE
 DEFAULT_EXCHANGE = "NSE"
 DASHBOARD_PORT = t_status.DEFAULT_PORT  # the one port ``athena.brokers.quotes`` reads quotes from
 NO_PRICE_TEXT = "no live price"  # how ``athena.brokers.safety.check`` words the finding when there is no quote
@@ -218,11 +220,17 @@ def _closes(symbols: set[str]) -> dict:
         rows = _screen_rows()
     except Exception:  # noqa: BLE001 - the closes are an addition to the books: whatever stops them from being read, the books are still returned
         return {}
-    found = {}
+    stored = {}
     for row in rows:
         symbol = row.get("symbol")
-        if symbol in symbols and (close := _close_of(row)) is not None:
-            found[symbol] = close
+        if isinstance(symbol, str) and (close := _close_of(row)) is not None:
+            stored[symbol] = close
+    found = {}
+    for symbol in symbols:
+        if symbol in stored:
+            found[symbol] = stored[symbol]
+        elif (bare := _EXCHANGE_SUFFIX.sub("", symbol)) != symbol and bare in stored:  # Angel One names holdings like SBIN-EQ
+            found[symbol] = stored[bare]  # keyed by the holding's own symbol
     return found
 
 

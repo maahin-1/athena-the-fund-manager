@@ -667,6 +667,23 @@ def test_portfolio_closes_cover_both_books(portfolio):
     assert data["closes"] == {"SBIN": {"close": 801.25, "date": "2026-12-18"}, "INFY": {"close": 1612.0, "date": "2026-12-18"}}
 
 
+def test_portfolio_closes_are_found_for_suffixed_broker_symbols(portfolio):
+    """Angel One names holdings SBIN-EQ; the warehouse stores SBIN. The result is keyed by the holding's own symbol."""
+    portfolio.world.limits = FakeLimits(LIVE, "angelone")
+    portfolio.adapter = RecordingAdapter([Holding("SBIN-EQ", "NSE", 2, 700.0), Holding("IDEA-BE", "NSE", 9, 7.0), Holding("RELIANCE", "NSE", 1, 1000.0), Holding("NOSUCH-EQ", "NSE", 1, 5.0)])
+    portfolio.screen = [
+        {"symbol": "SBIN", "close": 801.25, "data_as_of": "2026-12-18"},
+        {"symbol": "IDEA", "close": 8.5, "data_as_of": "2026-12-18"},
+        {"symbol": "RELIANCE", "close": 1500.0, "data_as_of": "2026-12-18"},
+        {"symbol": "RELIANCE-EQ", "close": 1.0, "data_as_of": "2026-12-18"},  # an exact match is never replaced by a stripped one
+    ]
+    closes = tools.call("brokers_portfolio", {})["data"]["closes"]
+    assert closes["SBIN-EQ"] == {"close": 801.25, "date": "2026-12-18"}
+    assert closes["IDEA-BE"] == {"close": 8.5, "date": "2026-12-18"}
+    assert closes["RELIANCE"] == {"close": 1500.0, "date": "2026-12-18"}
+    assert "SBIN" in closes and "NOSUCH-EQ" not in closes and "NOSUCH" not in closes  # SBIN is the paper book's own holding
+
+
 def test_portfolio_has_no_close_for_a_symbol_without_a_usable_one(portfolio):
     portfolio.screen = [{"symbol": "SBIN", "close": None, "data_as_of": "2026-12-18"}]
     assert tools.call("brokers_portfolio", {})["data"]["closes"] == {}
