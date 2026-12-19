@@ -108,3 +108,7 @@ Controller's calls (the owner can overrule):
 - Exact panel styling, inside the existing look.
 - How the fake executables for agent-provider tests are written.
 - Whether the tool list is generated from the `athena` command definitions or kept beside them, as long as there is one source.
+
+## Order change (owner, 2026-12-19)
+
+The portfolio column (PR 4 above) is built first, right after agent-control step 2, before the compliance review and the chat. Its PR includes the origin and launch-token check for `/api/portfolio`, because that route returns private data.
