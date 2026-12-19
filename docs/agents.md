@@ -51,6 +51,12 @@ Every answer is one JSON object: `{ok, data, as_of}` when it worked, `{ok: false
 
 The command names follow the tool names: `trade_preview` is `athena trade preview`, `jobs_list` is `athena jobs list`, `agents_setup` is `athena agents setup`; a tool with no underscore is `athena <name>`.
 
+## The portfolio in the dashboard
+
+`brokers_portfolio` is also served to the dashboard as `GET /api/portfolio`, and the terminal shows it as the portfolio column on the right edge. The route and the column only read: they call `funds()` and `holdings()` and nothing else, so they can never place, cancel or kill an order. The terminal asks the helper for the answer and keeps it for 30 seconds; the column asks again every 30 seconds.
+
+The column has two tabs. Broker is the configured broker's funds and holdings (read in paper mode too, since you may hold real shares); Paper is the paper book. Each holding shows its profit or loss against the live price when a recent quote has arrived, and otherwise against the stored daily close, labelled with its day. When the broker cannot be read, for example a failed login, the Broker tab says `not connected: <reason>` instead of showing an empty book, and the Paper tab still works. The column shrinks to a strip that keeps the profit or loss of the open tab in view.
+
 ## Set up an agent
 
 `athena agents setup <agent>` prints the MCP configuration for one agent and where it goes. It writes nothing: you copy the snippet. Every snippet runs `python -m athena.agent.mcp` with the repository root as the working directory. `python` must be the interpreter where `pip install -e .` was run.

@@ -10,6 +10,7 @@ TypeScript and Vite page served by the Rust server: docked panels (dockview), ch
 | Typed commands and suggestions | `terminal/web/src/command.ts`, `terminal/web/src/suggest.ts` |
 | Live quotes from the server | `terminal/web/src/feed.ts`, `terminal/web/src/live.ts` |
 | Panels | `terminal/web/src/panels/` |
+| Portfolio column (broker and paper tabs, live P&L, strip) | `terminal/web/src/panels/portfolio.ts`, `terminal/web/src/portfolio.ts`; served by `GET /api/portfolio` in `terminal/src/portfolio.rs` |
 | Chart Lab, drawings, indicators | `terminal/web/src/chartlab/`, `terminal/web/src/indicators.ts` |
 | Options chain and payoff | `terminal/web/src/options/` |
 | Company fundamentals | `terminal/web/src/fundamentals/` |
