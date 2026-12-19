@@ -689,6 +689,24 @@ def test_portfolio_closes_are_found_for_suffixed_broker_symbols(portfolio):
     assert "SBIN" in closes and "NOSUCH-EQ" not in closes and "NOSUCH" not in closes  # SBIN is the paper book's own holding
 
 
+def test_portfolio_closes_are_not_found_under_a_shorter_name_for_a_name_that_is_not_a_series(portfolio):
+    """Only the cash-market series suffixes are cut: BAJAJ-AUTO, MCDOWELL-N, FOO-N1 and FOO-NA are names of their own."""
+    portfolio.world.limits = FakeLimits(LIVE, "angelone")
+    portfolio.adapter = RecordingAdapter([Holding(s, "NSE", 1, 10.0) for s in ("BAJAJ-AUTO", "MCDOWELL-N", "FOO-N1", "FOO-NA", "SBIN-EQ", "A-BE", "B-BZ", "C-SM", "D-ST", "E-XX")])
+    portfolio.screen = [{"symbol": s, "close": 5.0, "data_as_of": "2026-12-18"} for s in ("BAJAJ", "MCDOWELL", "FOO", "SBIN", "A", "B", "C", "D", "E")]
+    closes = tools.call("brokers_portfolio", {})["data"]["closes"]
+    assert {"BAJAJ-AUTO", "MCDOWELL-N", "FOO-N1", "FOO-NA", "E-XX"}.isdisjoint(closes)
+    assert {"SBIN-EQ", "A-BE", "B-BZ", "C-SM", "D-ST"} <= set(closes)
+
+
+def test_the_series_list_is_the_one_the_angel_one_adapter_uses():
+    from athena.brokers.live import angelone
+    from athena.brokers.model import SERIES_SUFFIXES, strip_series
+
+    assert angelone.SUFFIXES is SERIES_SUFFIXES == ("-EQ", "-BE", "-BZ", "-SM", "-ST")
+    assert [strip_series(s) for s in ("SBIN-EQ", "BAJAJ-AUTO", "MCDOWELL-N", "FOO-N1", "FOO-NA", "sbin-eq")] == ["SBIN", "BAJAJ-AUTO", "MCDOWELL-N", "FOO-N1", "FOO-NA", "sbin-eq"]
+
+
 def test_portfolio_has_no_close_for_a_symbol_without_a_usable_one(portfolio):
     portfolio.screen = [{"symbol": "SBIN", "close": None, "data_as_of": "2026-12-18"}]
     assert tools.call("brokers_portfolio", {})["data"]["closes"] == {}

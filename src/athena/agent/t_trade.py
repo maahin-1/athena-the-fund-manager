@@ -26,7 +26,7 @@ from athena.agent.envelope import fail, ok
 from athena.agent.tools import Param, Tool, clean_symbol, redact, register
 from athena.brokers import registry, safety
 from athena.brokers.desk import BrokerError, Refused
-from athena.brokers.model import Funds, OrderError, OrderRequest
+from athena.brokers.model import Funds, OrderError, OrderRequest, strip_series
 from athena.contracts import AthenaError
 
 LIVE_MODE = "live_delivery"
@@ -40,7 +40,6 @@ IST = timezone(timedelta(hours=5, minutes=30))
 # What says a broker's answer is a refusal of the login (an expired or invalid token or session), as against any other failure. A login that itself failed is not one: logging in again at once would not mend it.
 _AUTH_ERROR = re.compile(r"token|session|unauthori[sz]ed|authenticat|not logged in|AG800\d", re.IGNORECASE)
 _LOGIN_FAILED = re.compile(r"login failed|login gave no token", re.IGNORECASE)
-_EXCHANGE_SUFFIX = re.compile(r"-[A-Z][A-Z0-9]$")  # the series a broker appends to a tradingsymbol: SBIN-EQ, IDEA-BE
 DEFAULT_EXCHANGE = "NSE"
 DASHBOARD_PORT = t_status.DEFAULT_PORT  # the one port ``athena.brokers.quotes`` reads quotes from
 NO_PRICE_TEXT = "no live price"  # how ``athena.brokers.safety.check`` words the finding when there is no quote
@@ -267,7 +266,7 @@ def _closes(symbols: set[str]) -> dict:
     for symbol in symbols:
         if symbol in stored:
             found[symbol] = stored[symbol]
-        elif (bare := _EXCHANGE_SUFFIX.sub("", symbol)) != symbol and bare in stored:  # Angel One names holdings like SBIN-EQ
+        elif (bare := strip_series(symbol)) != symbol and bare in stored:  # a broker may name a holding SBIN-EQ: the series list is the one the Angel One adapter uses
             found[symbol] = stored[bare]  # keyed by the holding's own symbol
     return found
 

@@ -33,7 +33,7 @@ from typing import Any
 import requests
 
 from athena.brokers.live.base import LEDGER_DIR, BrokerApiError, LiveBroker, Transport, json_text, money
-from athena.brokers.model import Funds, Holding, Order, OrderError, OrderRequest
+from athena.brokers.model import SERIES_SUFFIXES, Funds, Holding, Order, OrderError, OrderRequest, strip_series
 from athena.contracts import AthenaError
 from athena.llm.envfile import DEFAULT_ENV_FILE
 
@@ -47,7 +47,7 @@ MASTER_URL = "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenA
 MASTER_CACHE = Path(".athena") / "broker" / "angelone-scrip-master.json"
 IST = timezone(timedelta(hours=5, minutes=30))
 TAG_LIMIT = 20  # Angel rejects an ordertag longer than this
-SUFFIXES = ("-EQ", "-BE", "-BZ", "-SM", "-ST")
+SUFFIXES = SERIES_SUFFIXES
 _MONTHS = {m: i for i, m in enumerate(("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"), 1)}
 _TIME = re.compile(r"^(\d{1,2})-([A-Za-z]{3})-(\d{4}) (\d{1,2}):(\d{2}):(\d{2})$")
 
@@ -110,10 +110,7 @@ def _whole(value: Any, what: str) -> int:
 
 
 def _bare(symbol: str) -> str:
-    for suffix in SUFFIXES:
-        if symbol.endswith(suffix):
-            return symbol[: -len(suffix)]
-    return symbol
+    return strip_series(symbol)
 
 
 class AngelOneBroker(LiveBroker):
