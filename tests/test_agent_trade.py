@@ -558,6 +558,14 @@ class RecordingAdapter:
         raise AttributeError(name)
 
 
+@pytest.fixture(autouse=True)
+def login_records(monkeypatch, tmp_path):
+    """No test reads or writes the login records under the real ``.athena``."""
+    folder = tmp_path / "broker"
+    monkeypatch.setattr(t_trade, "RECORD_DIR", folder)
+    return folder
+
+
 @pytest.fixture
 def portfolio(monkeypatch, world):
     """The portfolio tool with its four seams replaced: the live adapter, the paper book, the stored closes."""
@@ -580,7 +588,6 @@ def portfolio(monkeypatch, world):
         return state.screen
 
     monkeypatch.setattr(t_trade, "_LIVE", {})  # the helper keeps adapters between calls; a test starts with none
-    monkeypatch.setattr(t_trade, "_WAIT", {})
     monkeypatch.setattr(t_trade, "_today", lambda: state.day)
     monkeypatch.setattr(t_trade, "_now", lambda: state.now)
     monkeypatch.setattr(t_trade, "_settings_mtime", lambda: state.mtime)
@@ -930,6 +937,107 @@ def test_the_settings_stamp_is_the_file_time_and_a_missing_file_is_none(monkeypa
     assert t_trade._settings_mtime() is None
     path.write_text("", encoding="utf-8")
     assert t_trade._settings_mtime() == path.stat().st_mtime_ns
+
+
+# ---- the record of a login, on disk --------------------------------------------------------------
+
+class Killed(BaseException):
+    """The terminal's deadline killing the helper while a login is in flight."""
+
+
+def _new_process() -> None:
+    t_trade._LIVE.clear()
+
+
+def test_the_record_is_written_before_the_login_and_removed_after_it(portfolio, login_records, monkeypatch):
+    portfolio.world.limits = FakeLimits(LIVE, "angelone")
+    seen = []
+
+    def build(name):
+        seen.append(json.loads((login_records / "login-angelone.json").read_text(encoding="utf-8")))
+        return portfolio.adapter
+
+    monkeypatch.setattr(t_trade, "_build_live", build)
+    assert "error" not in _broker(portfolio)
+    assert seen == [{"broker": "angelone", "stamp": 1, "at": "2026-12-19T10:00:00+05:30", "error": ""}]
+    assert not (login_records / "login-angelone.json").exists()
+
+
+def test_a_process_killed_during_a_login_leaves_a_wait(portfolio, monkeypatch):
+    portfolio.world.limits = FakeLimits(LIVE, "angelone")
+
+    def build(name):
+        portfolio.built.append(name)
+        raise Killed
+
+    monkeypatch.setattr(t_trade, "_build_live", build)
+    with pytest.raises(Killed):
+        t_trade._real_book("angelone")
+    _new_process()
+    portfolio.now += timedelta(minutes=14)
+    got = _broker(portfolio)
+    assert set(got) == {"name", "error"} and "has not finished" in got["error"] and "10:15 India time" in got["error"]
+    assert len(portfolio.built) == 1
+    portfolio.now += timedelta(minutes=1)
+    with pytest.raises(Killed):
+        t_trade._real_book("angelone")
+    assert len(portfolio.built) == 2
+
+
+def test_a_new_process_keeps_the_wait_of_a_failed_login_and_no_secret_is_stored(issued, login_records):
+    _issue_adapters(issued, {1: BAD_PIN})
+    _broker(issued)
+    _new_process()
+    assert "Invalid PIN" in _broker(issued)["error"]
+    assert len(issued.built) == 1
+    text = (login_records / "login-angelone.json").read_text(encoding="utf-8")
+    assert "abc12345" not in text and set(json.loads(text)) == {"broker", "stamp", "at", "error"}
+    issued.mtime = 2
+    assert "error" not in _broker(issued)
+
+
+@pytest.mark.parametrize("content", [b"", b"{", b"[]", b"\xff\xfe", b'{"at": 5, "stamp": 1}', b'{"at": "2026-12-19T10:00:00", "stamp": 1}'])
+def test_a_corrupt_record_does_not_crash(issued, login_records, content):
+    login_records.mkdir()
+    (login_records / "login-angelone.json").write_bytes(content)
+    assert "error" not in _broker(issued)
+    assert len(issued.built) == 1
+
+
+@pytest.mark.parametrize("block", ["folder", "record"])
+def test_a_record_that_cannot_be_written_means_no_login(issued, login_records, block):
+    if block == "folder":
+        login_records.write_text("a file where the folder should be", encoding="utf-8")
+    else:
+        (login_records / "login-angelone.json").mkdir(parents=True)
+    got = _broker(issued)
+    assert set(got) == {"name", "error"} and "cannot be written" in got["error"]
+    assert issued.built == []
+
+
+def test_a_refused_token_does_not_override_the_wait_of_another_process(issued, login_records):
+    _broker(issued)
+    login_records.mkdir(exist_ok=True)
+    record = {"broker": "angelone", "stamp": 1, "at": issued.now.isoformat(), "error": "the other process failed"}
+    (login_records / "login-angelone.json").write_text(json.dumps(record), encoding="utf-8")
+    assert "error" not in _broker(issued)  # a logged-in adapter reads on: that is no login
+    t_trade._LIVE["angelone"].adapter.refuse = BrokerApiError("angelone refused: Invalid Token (errorcode AG8002)")
+    assert "the other process failed" in _broker(issued)["error"]
+    assert len(issued.built) == 1
+
+
+@pytest.mark.parametrize("failure", [BrokerApiError("angelone answered HTTP 500: busy", 500), OSError("network is unreachable")])
+def test_holdings_failing_after_funds_on_a_new_adapter_keeps_the_login(portfolio, login_records, failure):
+    portfolio.world.limits = FakeLimits(LIVE, "angelone")
+
+    def broken_holdings():
+        raise failure
+
+    portfolio.adapter.holdings = broken_holdings
+    assert set(_broker(portfolio)) == {"name", "error"}
+    assert "not tried again" not in _broker(portfolio)["error"]
+    assert portfolio.built == ["angelone"] and "angelone" in t_trade._LIVE
+    assert not (login_records / "login-angelone.json").exists()
 
 
 def test_the_adapter_is_built_again_when_the_india_day_changes(issued):

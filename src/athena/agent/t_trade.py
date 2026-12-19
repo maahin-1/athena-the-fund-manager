@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import json
+import os
 import re
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable
@@ -26,9 +28,10 @@ from athena.agent.envelope import fail, ok
 from athena.agent.tools import Param, Tool, clean_symbol, redact, register
 from athena.brokers import registry, safety
 from athena.brokers.desk import BrokerError, Refused
+from athena.brokers.lock import LockTimeout, exclusive
 from athena.brokers.model import Funds, OrderError, OrderRequest, strip_series
 from athena.contracts import AthenaError
-from athena.llm.envfile import DEFAULT_ENV_FILE
+from athena.llm.envfile import DEFAULT_ENV_FILE, PROJECT_ROOT
 
 LIVE_MODE = "live_delivery"
 PAPER_MODE = "paper"
@@ -42,6 +45,7 @@ IST = timezone(timedelta(hours=5, minutes=30))
 _AUTH_ERROR = re.compile(r"token|session|unauthori[sz]ed|authenticat|not logged in|AG800\d", re.IGNORECASE)
 _LOGIN_FAILED = re.compile(r"login failed|login gave no token", re.IGNORECASE)
 LOGIN_WAIT = timedelta(minutes=15)  # after a failed login: repeated wrong-PIN logins can lock the broker account
+RECORD_DIR = PROJECT_ROOT / ".athena" / "broker"  # the record of a login, shared by the helper, the command and the MCP server
 DEFAULT_EXCHANGE = "NSE"
 DASHBOARD_PORT = t_status.DEFAULT_PORT  # the one port ``athena.brokers.quotes`` reads quotes from
 NO_PRICE_TEXT = "no live price"  # how ``athena.brokers.safety.check`` words the finding when there is no quote
@@ -73,20 +77,14 @@ class _Kept:
     day: date  # the India-time day it was built
     adapter: Any
     stamp: int | None  # the settings file's modification time just before it was built
-    has_read: bool = False  # it has read successfully, so it did log in
+    logged_in: bool = False  # its first call that needed the token answered
 
 
-@dataclasses.dataclass(frozen=True)
-class _Wait:
-    """A failed login: nothing is built for this broker until ``until``, or until the settings file changes."""
-
-    until: datetime
-    stamp: int | None
-    error: str  # already redacted
+class _LoginHeld(AthenaError):
+    """No login is made now; the text says why."""
 
 
 _LIVE: dict[str, _Kept] = {}  # by broker name: the helper process stays warm, so an adapter keeps its token from one refresh to the next
-_WAIT: dict[str, _Wait] = {}  # by broker name
 
 
 def _today() -> date:
@@ -107,16 +105,54 @@ def _settings_mtime() -> int | None:
         return None
 
 
-def _live_adapter(name: str, fresh: bool = False) -> _Kept:
-    """The kept adapter for a broker, built (and so logged in, on its first read) again only when there is none, when its day is over, or when ``fresh`` asks for a new one."""
-    today = _today()
-    kept = _LIVE.get(name)
-    if not fresh and kept is not None and kept.day == today:
-        return kept
-    _LIVE.pop(name, None)  # a build that fails leaves nothing kept
-    stamp = _settings_mtime()  # before the build, so a change made while logging in is seen
-    _LIVE[name] = kept = _Kept(today, _build_live(name), stamp)
-    return kept
+def _record_path(name: str) -> Any:
+    return RECORD_DIR / f"login-{name}.json"
+
+
+def _read_record(name: str) -> tuple[datetime, Any, str] | None:
+    """(time, settings stamp, redacted error) of a login that did not succeed; None when there is no record or it cannot be read."""
+    try:
+        data = json.loads(_record_path(name).read_text(encoding="utf-8"))
+        at = datetime.fromisoformat(data["at"])
+        if at.tzinfo is None:
+            return None
+        return at.astimezone(IST), data["stamp"], str(data.get("error") or "")
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _write_record(name: str, stamp: int | None, error: str = "") -> None:
+    """Replace the record in one step, so another process never reads half of it. It holds no setting and no unredacted text."""
+    path = _record_path(name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    partial.write_text(json.dumps({"broker": name, "stamp": stamp, "at": _now().isoformat(), "error": error}), encoding="utf-8")
+    os.replace(partial, path)
+
+
+def _clear_record(name: str) -> None:
+    try:
+        _record_path(name).unlink(missing_ok=True)
+    except OSError:  # it stays and, for a new adapter, is waited out: the safe side
+        pass
+
+
+def _claim_login(name: str, stamp: int | None) -> None:
+    """Record the login about to be made, before it is made: a process killed during it leaves the record behind.
+
+    Raises ``_LoginHeld`` when a login made with the same settings in the last ``LOGIN_WAIT`` did not succeed (or has not
+    finished), and when the record cannot be written.
+    """
+    try:
+        with exclusive(_record_path(name).with_suffix(".lock")):  # two processes must not both find no record
+            record = _read_record(name)
+            if record is not None:
+                at, recorded_stamp, error = record
+                if recorded_stamp == stamp and abs(_now() - at) < LOGIN_WAIT:
+                    raise _LoginHeld(f"{error or 'a login was started and has not finished'}; not tried again before {at + LOGIN_WAIT:%H:%M} India time, or sooner if the settings file is changed")
+            _write_record(name, stamp)
+    except (OSError, LockTimeout) as exc:
+        raise _LoginHeld(f"no login is made: its record cannot be written ({type(exc).__name__}) in .athena/broker") from None
 
 
 def _error_text(exc: Exception) -> str:
@@ -264,47 +300,54 @@ def _funds_view(funds: Funds) -> dict:
 
 def _book_view(broker: Any) -> dict:
     """Funds and holdings of a broker, read with ``funds()`` and ``holdings()`` only."""
-    funds, holdings = broker.funds(), broker.holdings()
+    return _view(broker.funds(), broker.holdings())
+
+
+def _view(funds: Funds, holdings: list) -> dict:
     return {"funds": _funds_view(funds), "holdings": [dataclasses.asdict(holding) for holding in holdings]}
 
 
 def _start_wait(name: str, stamp: int | None, exc: Exception) -> None:
-    """Drop the adapter, which holds the settings it was built with, and make no other one for ``LOGIN_WAIT``."""
+    """Drop the adapter, which holds the settings it was built with, and record the failure so no process tries again for ``LOGIN_WAIT``."""
     from athena.brokers.live.base import BrokerApiError  # the live package is slow to import
 
     _LIVE.pop(name, None)
     known = (BrokerApiError, BrokerError, safety.LimitsError, AthenaError, OSError)
     # the text of anything unexpected is not shown anywhere, so it is not kept either
     text = _error_text(exc) if isinstance(exc, known) else type(exc).__name__
-    _WAIT[name] = _Wait(_now() + LOGIN_WAIT, stamp, text)
-
-
-def _waiting(name: str) -> str | None:
-    """The error to answer with while a failed login is waited out, or None when a login may be tried."""
-    wait = _WAIT.get(name)
-    if wait is None:
-        return None
-    if _now() >= wait.until or _settings_mtime() != wait.stamp:
-        del _WAIT[name]
-        return None
-    return f"{wait.error}; not tried again before {wait.until:%H:%M} India time, or sooner if the settings file is changed"
+    try:
+        _write_record(name, stamp, text)
+    except OSError:  # the record written before the attempt stands; without one, the next login cannot write its own and is not made
+        pass
 
 
 def _read_kept(name: str, fresh: bool = False) -> dict:
-    """One read through the kept (or, with ``fresh``, a new) adapter. A failed login starts the wait."""
-    stamp, kept = _settings_mtime(), None
+    """One read through the kept adapter, or through a new one when there is none, its day is over, or ``fresh`` asks for it. A failed login starts the wait."""
+    stamp, today = _settings_mtime(), _today()  # the stamp is taken before the login, so a change made while it runs is seen
+    kept = None if fresh else _LIVE.get(name)
+    if kept is not None and kept.day != today:
+        kept = None
+    new = kept is None
+    if new:
+        _LIVE.pop(name, None)
+        _claim_login(name, stamp)
     try:
-        kept = _live_adapter(name, fresh)
-        view = _book_view(kept.adapter)
+        if kept is None:
+            kept = _LIVE[name] = _Kept(today, _build_live(name), stamp)
+        funds = kept.adapter.funds()
+        if not kept.logged_in:  # the token was asked for and accepted: the login is done, whatever happens next
+            kept.logged_in = True
+            _clear_record(name)
+        view = _view(funds, kept.adapter.holdings())
     except Exception as exc:  # noqa: BLE001 - only looked at here, always raised again
         refused = _is_auth_error(exc)
         if refused and not fresh:
-            raise  # one new login is allowed
-        # a new adapter that could not read never showed that it can log in
-        if refused or kept is None or not kept.has_read or _is_login_failure(exc):
+            if new:
+                _clear_record(name)  # this call's own record: one new login is allowed
+            raise
+        if refused or kept is None or not kept.logged_in or _is_login_failure(exc):
             _start_wait(name, kept.stamp if kept else stamp, exc)
         raise
-    kept.has_read = True
     return view
 
 
@@ -322,8 +365,6 @@ def _real_book(name: str) -> dict:
     """The configured broker's book, or ``{"name", "error"}`` when it cannot be read: a failed login is a state, never an empty book."""
     from athena.brokers.live.base import BrokerApiError  # the live package is slow to import
 
-    if (waiting := _waiting(name)) is not None:
-        return {"name": name, "error": waiting}
     try:
         return {"name": name, **_read_live(name)}
     except (BrokerApiError, BrokerError, safety.LimitsError, AthenaError, OSError) as exc:
