@@ -179,5 +179,36 @@ export const PRESETS: Record<PresetName, () => LayoutModel> = {
 
 export const PRESET_NAMES: PresetName[] = ['A', 'B', 'C', 'D', 'M'];
 
+/** Where the page remembers that the portfolio column has been offered to a saved layout that had none. */
+export const PORTFOLIO_OFFERED_KEY = 'athena.terminal.portfolioOffered';
+/** The width of the column added to a saved layout that had none (as in the presets). */
+export const PORTFOLIO_OFFER_WIDTH = 260;
+
+type Store = Pick<Storage, 'getItem' | 'setItem'>;
+
+/** Write down that the portfolio column has been offered (or has been in a layout), so it is never offered again. Storage that cannot be written is ignored. */
+export function markPortfolioOffered(storage: Store): void {
+  try {
+    storage.setItem(PORTFOLIO_OFFERED_KEY, '1');
+  } catch {
+    /* unwritable: nothing to do */
+  }
+}
+
+/** Should the portfolio column be added, once, to this saved layout? A layout saved before the column existed has none, so the owner's own layout would never show it. It is added only when the layout has no
+ * portfolio panel and the column has not been offered before; the flag is written then, and also when the layout already holds one, so a column that is closed later is not put back. Storage that cannot be
+ * read never stops the offer for this session. */
+export function offerPortfolio(model: LayoutModel, storage: Store): boolean {
+  let offered = false;
+  try {
+    offered = storage.getItem(PORTFOLIO_OFFERED_KEY) === '1';
+  } catch {
+    /* unreadable: treated as not yet offered */
+  }
+  if (offered) return false;
+  markPortfolioOffered(storage);
+  return !Object.values(model.panels).some((p) => p.type === 'portfolio');
+}
+
 /** A window narrower than this gets the one-column arrangement M. */
 export const NARROW_PX = 760;

@@ -1,9 +1,9 @@
 import type { Quote } from '../feed';
 import { age, pct, price, signed } from '../format';
-import { failureText, readPortfolio, rows, totals, watched, type Book, type Portfolio, type Row, type Totals } from '../portfolio';
+import { failureText, fetchedOnThisClock, readPortfolio, rows, totals, watched, type Book, type Portfolio, type Row, type Totals } from '../portfolio';
 import { el, Panel, type AppContext } from './base';
 
-/** How often the server is asked. Never faster, even after a failure: the server does not back off, and every miss may log in to the broker. */
+/** How often the server is asked while the page is on screen. Never faster, even after a failure: the server does not back off, and every miss may log in to the broker. A hidden tab asks nothing. */
 export const POLL_MS = 30_000;
 /** How often the ages on the screen are redrawn between fetches. */
 const REPAINT_MS = 5_000;
@@ -22,7 +22,8 @@ const dir = (n: number | null): string => (n === null ? 'flat' : n > 0 ? 'up' : 
 /** Funds and holdings from the broker (read only) and from the paper book, with live profit and loss. Polls the server every 30 seconds; the prices come from the feed. */
 export class PortfolioPanel extends Panel {
   private data: Portfolio | null = null;
-  private okAt = 0; // when the last good answer arrived (this page's clock)
+  private okAt = 0; // when the server read the broker for the last good answer (this page's clock, from the answer's `fetched_at` and the feed's server skew)
+  private endedAt = 0; // when the last fetch ended, good or not (this page's clock): the next one is no sooner than POLL_MS after it
   private problem = ''; // why the last fetch failed; empty when it did not
   private timer: ReturnType<typeof setTimeout> | null = null;
   private repaint: ReturnType<typeof setInterval> | null = null;
@@ -40,8 +41,21 @@ export class PortfolioPanel extends Panel {
     super(id, ctx);
     this.element.classList.add('portfolio');
     this.setTitle('Portfolio');
+    document.addEventListener('visibilitychange', this.onVisibility);
     this.start();
   }
+
+  /** A hidden tab stops the timer; showing it again fetches once, and no sooner than POLL_MS after the last fetch ended. */
+  private readonly onVisibility = (): void => {
+    if (this.disposed) return;
+    if (document.hidden) {
+      if (this.timer) clearTimeout(this.timer);
+      this.timer = null;
+      return;
+    }
+    this.paint();
+    this.schedule();
+  };
 
   protected wantsLinkedSymbol(): boolean {
     return false;
@@ -82,22 +96,35 @@ export class PortfolioPanel extends Panel {
     }
     this.tabs.setAttribute('role', 'tablist');
     this.body.append(this.head, this.strip, this.tabs, this.status, this.content);
-    this.repaint = setInterval(() => this.paint(), REPAINT_MS);
+    this.repaint = setInterval(() => {
+      if (!document.hidden) this.paint();
+    }, REPAINT_MS);
     this.paint();
-    void this.poll();
+    this.schedule(); // at once when the page is on screen; a hidden page waits until it is shown
   }
 
   // ---- fetching ------------------------------------------------------------------------------------------------------------------------
 
+  /** The next fetch, POLL_MS after the last one ended (at once if none has). Nothing is scheduled while the tab is hidden, while one is running or while one is already waiting. */
+  private schedule(): void {
+    if (this.disposed || document.hidden || this.inFlight || this.timer) return;
+    const wait = Math.max(0, this.endedAt + POLL_MS - Date.now());
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      void this.poll();
+    }, wait);
+  }
+
   /** One fetch, then the next one POLL_MS after it ends: a slow or failed answer never makes the next ask come sooner. */
   private async poll(): Promise<void> {
-    if (this.inFlight || this.disposed) return;
+    if (this.inFlight || this.disposed || document.hidden) return;
     this.inFlight = true;
     try {
       await this.load();
     } finally {
       this.inFlight = false;
-      if (!this.disposed) this.timer = setTimeout(() => void this.poll(), POLL_MS);
+      this.endedAt = Date.now();
+      this.schedule();
     }
   }
 
@@ -122,7 +149,7 @@ export class PortfolioPanel extends Panel {
     if (this.disposed) return;
     if (fresh) {
       this.data = fresh;
-      this.okAt = Date.now();
+      this.okAt = fetchedOnThisClock(fresh.fetchedAt, this.ctx.feed.serverSkewMs, Date.now());
       this.problem = '';
       this.ctx.feed.need(this.id, watched(fresh)); // replaces the last list, so a symbol no longer held is let go
     } else this.problem = problem; // the last good data stays
@@ -268,6 +295,7 @@ export class PortfolioPanel extends Panel {
   }
 
   dispose(): void {
+    document.removeEventListener('visibilitychange', this.onVisibility);
     if (this.timer) clearTimeout(this.timer);
     if (this.repaint) clearInterval(this.repaint);
     if (this.tickTimer) clearTimeout(this.tickTimer);

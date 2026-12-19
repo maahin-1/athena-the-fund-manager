@@ -85,7 +85,10 @@ beforeEach(() => {
   vi.stubGlobal('fetch', fetchMock);
 });
 
+const opened: PortfolioPanel[] = [];
+
 afterEach(() => {
+  for (const p of opened.splice(0)) p.dispose(); // a panel listens to the document's visibility: one left over would answer the next test's events
   vi.useRealTimers();
   vi.unstubAllGlobals();
   document.body.replaceChildren();
@@ -94,6 +97,7 @@ afterEach(() => {
 const text = (p: PortfolioPanel): string => p.element.textContent ?? '';
 const open = async (r: Rig, id = 'portfolio-1'): Promise<PortfolioPanel> => {
   const p = new PortfolioPanel(id, r.ctx);
+  opened.push(p);
   document.body.append(p.element);
   await settle();
   return p;
@@ -193,6 +197,16 @@ describe('the portfolio panel', () => {
     expect(fetchMock).toHaveBeenCalledTimes(3); // none after dispose
   });
 
+  it("counts the age of a failed refresh from when the server read the broker, with the feed's skew", async () => {
+    fetchMock.mockImplementation(async () => respond(200, answer({ fetched_at: '2026-12-19T09:59:30.000Z' }))); // read 30 s before it arrives
+    const r = rig();
+    r.feed.serverSkewMs = 10_000; // the server's clock is 10 s ahead: the read was 40 s ago on this page
+    const p = await open(r);
+    fetchMock.mockImplementation(async () => respond(502, { error: 'down', hint: '' }));
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    expect(p.element.querySelector('.pf-status')?.textContent).toBe('last updated 1m ago: down'); // 40 s + 30 s = 70 s, not the 30 s since it was received
+  });
+
   it('waits 30 seconds after a slow answer, not from when it was asked', async () => {
     let release: (r: Response) => void = () => {};
     fetchMock.mockImplementationOnce(() => new Promise<Response>((resolve) => (release = resolve)));
@@ -203,6 +217,87 @@ describe('the portfolio panel', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(1);
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  describe('while the tab is hidden', () => {
+    let hidden = false;
+    beforeEach(() => {
+      hidden = false;
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
+    });
+    afterEach(() => {
+      delete (document as unknown as Record<string, unknown>).hidden;
+    });
+    const hide = (): void => {
+      hidden = true;
+      document.dispatchEvent(new Event('visibilitychange'));
+    };
+    const show = async (): Promise<void> => {
+      hidden = false;
+      document.dispatchEvent(new Event('visibilitychange'));
+      await vi.advanceTimersByTimeAsync(0);
+    };
+
+    it('asks nothing while hidden, and once when shown if 30 seconds have passed', async () => {
+      const p = await open(rig());
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      hide();
+      await vi.advanceTimersByTimeAsync(POLL_MS * 4);
+      expect(fetchMock).toHaveBeenCalledTimes(1); // the timer was stopped
+      await show();
+      expect(fetchMock).toHaveBeenCalledTimes(2); // one fetch at once: the last one ended more than 30 s ago
+      await vi.advanceTimersByTimeAsync(POLL_MS - 1);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fetchMock).toHaveBeenCalledTimes(3); // and the 30 s cadence goes on
+      p.dispose();
+    });
+
+    it('waits out the rest of the 30 seconds when shown again sooner', async () => {
+      const p = await open(rig());
+      await vi.advanceTimersByTimeAsync(10_000);
+      hide();
+      await show();
+      expect(fetchMock).toHaveBeenCalledTimes(1); // the last fetch ended 10 s ago: not yet
+      await vi.advanceTimersByTimeAsync(POLL_MS - 10_000 - 1);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      p.dispose();
+    });
+
+    it('does not fetch at all when it opens in a hidden tab, until it is shown', async () => {
+      hidden = true;
+      const p = await open(rig());
+      await vi.advanceTimersByTimeAsync(POLL_MS * 2);
+      expect(fetchMock).toHaveBeenCalledTimes(0);
+      await show();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      p.dispose();
+    });
+
+    it('does not start a second timer when shown twice, and a fetch under way finishes without scheduling while hidden', async () => {
+      let release: (r: Response) => void = () => {};
+      fetchMock.mockImplementationOnce(() => new Promise<Response>((resolve) => (release = resolve)));
+      const p = await open(rig());
+      hide();
+      release(respond(200, answer()));
+      await vi.advanceTimersByTimeAsync(POLL_MS * 3);
+      expect(fetchMock).toHaveBeenCalledTimes(1); // answered while hidden: no next timer
+      await show();
+      await show();
+      expect(fetchMock).toHaveBeenCalledTimes(2); // one fetch, not two
+      p.dispose();
+    });
+
+    it('stops listening when it is disposed', async () => {
+      const p = await open(rig());
+      p.dispose();
+      hide();
+      await show();
+      await vi.advanceTimersByTimeAsync(POLL_MS * 2);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
   });
 
   it('collapsed state is saved and restored from PanelState', async () => {

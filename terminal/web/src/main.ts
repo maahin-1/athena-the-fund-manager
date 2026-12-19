@@ -5,7 +5,7 @@ import { parse, type Command } from './command';
 import { attachSuggest, commandContext, commandFor, searchInstruments } from './suggest';
 import { Feed } from './feed';
 import {
-  deserialize, LayoutError, NARROW_PX, PRESET_NAMES, PRESETS, serialize, DEFAULT_WATCHLIST,
+  deserialize, LayoutError, markPortfolioOffered, NARROW_PX, offerPortfolio, PORTFOLIO_OFFER_WIDTH, PRESET_NAMES, PRESETS, serialize, DEFAULT_WATCHLIST,
   type LayoutModel, type PanelState, type PanelType, type PresetName,
 } from './layout';
 import { LinkBus } from './links';
@@ -353,13 +353,27 @@ class App implements AppContext {
     const keep = localStorage.getItem(STORE_KEY);
     if (keep) {
       try {
-        this.load(deserialize(keep));
+        const saved = deserialize(keep);
+        this.load(saved);
+        if (offerPortfolio(saved, localStorage)) this.addPortfolioColumn();
         return;
       } catch (e) {
         this.say(`the saved layout could not be used (${e instanceof LayoutError ? e.message : 'unknown error'}); showing layout A`, true);
       }
     }
     this.loadPreset('A');
+  }
+
+  /** The portfolio column at the right edge of a saved layout that had none (offered once; see `offerPortfolio`). The panel that had the focus keeps it. */
+  private addPortfolioColumn(): void {
+    let n = 1;
+    while (this.states[`portfolio-${n}`]) n++;
+    const id = `portfolio-${n}`;
+    const before = this.dock.activePanel?.id;
+    this.states[id] = { type: 'portfolio', group: 'none' };
+    this.dock.addPanel({ id, component: 'portfolio', title: TITLES.portfolio, position: { direction: 'right' }, initialWidth: PORTFOLIO_OFFER_WIDTH });
+    if (before) this.dock.getPanel(before)?.api.setActive();
+    this.changed();
   }
 
   private loadPreset(name: PresetName): void {
@@ -370,6 +384,7 @@ class App implements AppContext {
 
   private async persist(): Promise<void> {
     if (this.narrow) return;
+    if (Object.values(this.states).some((s) => s.type === 'portfolio')) markPortfolioOffered(localStorage); // a layout that has had the column never has it added again behind the owner's back
     const text = serialize(this.model());
     try {
       localStorage.setItem(STORE_KEY, text);

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { AGE_LIVE_MS } from '../src/feed';
-import { deserialize, PANEL_TYPES, PRESET_NAMES, PRESETS, serialize } from '../src/layout';
-import { baseSymbol, failureText, readPortfolio, rows, totals, watched, type Close, type Holding, type Row } from '../src/portfolio';
+import { deserialize, markPortfolioOffered, offerPortfolio, PANEL_TYPES, PORTFOLIO_OFFERED_KEY, PRESET_NAMES, PRESETS, serialize, type LayoutModel } from '../src/layout';
+import { baseSymbol, failureText, fetchedOnThisClock, readPortfolio, rows, totals, watched, type Close, type Holding, type Row } from '../src/portfolio';
 
 const NOW = Date.UTC(2026, 11, 19, 10, 0, 0);
 const hold = (symbol: string, quantity: number, average_price: number): Holding => ({ symbol, exchange: 'NSE', quantity, average_price });
@@ -68,9 +68,21 @@ describe('rows', () => {
     expect(bz.last).toBeNull();
     expect(none.last).toBeNull();
     expect(baseSymbol('SBIN-EQ')).toBe('SBIN');
-    expect(baseSymbol('X-BL')).toBe('X');
-    expect(baseSymbol('BAJAJ-AUTO')).toBe('BAJAJ-AUTO'); // a dash inside a name is not a series
     expect(baseSymbol('M&M')).toBe('M&M');
+  });
+
+  it('strips only the cash-market series suffixes, upper case, and leaves every other name alone', () => {
+    for (const series of ['EQ', 'BE', 'BZ', 'SM', 'ST']) expect(baseSymbol(`SBIN-${series}`)).toBe('SBIN');
+    for (const name of ['BAJAJ-AUTO', 'MCDOWELL-N', 'FOO-N1', 'FOO-NA', 'X-BL', 'FOO-E', 'FOO-EQX', 'FOO-eq', 'EQ', '-EQ-X']) expect(baseSymbol(name)).toBe(name);
+    // none of those is looked up under a made-up shorter name
+    const q = quotes({ BAJAJ: { l: 1, t: NOW }, MCDOWELL: { l: 2, t: NOW }, FOO: { l: 3, t: NOW } });
+    const list = rows([hold('BAJAJ-AUTO', 1, 10), hold('MCDOWELL-N', 1, 10), hold('FOO-N1', 1, 10), hold('FOO-NA', 1, 10), hold('SBIN-EQ', 1, 10)], { SBIN: { close: 800, date: '2026-12-18' } }, q, NOW);
+    expect(list.map((r) => r.last)).toEqual([null, null, null, null, 800]);
+  });
+
+  it('finds a lower-case broker symbol under its upper-case plain name', () => {
+    const [r] = rows([hold('sbin-eq', 1, 700)], {}, quotes({ SBIN: { l: 810, t: NOW } }), NOW);
+    expect(r).toMatchObject({ symbol: 'sbin-eq', last: 810, lastSource: 'live' });
   });
 
   it('ignores a quote or close that is not a usable price', () => {
@@ -173,5 +185,66 @@ describe('the layout', () => {
     // and one saved with a portfolio panel keeps its tab and strip
     const withIt = deserialize(JSON.stringify({ ...JSON.parse(old), panels: { 'portfolio-1': { type: 'portfolio', group: 'none', tab: 'paper', shrunk: true } } }));
     expect(withIt.panels['portfolio-1']).toMatchObject({ tab: 'paper', shrunk: true });
+  });
+});
+
+describe('the age of an answer', () => {
+  it("counts from the time the server read the broker, on this page's clock", () => {
+    const at = '2026-12-19T09:59:30.000Z';
+    expect(fetchedOnThisClock(at, null, NOW)).toBe(NOW - 30_000);
+    expect(fetchedOnThisClock(at, 5_000, NOW)).toBe(NOW - 35_000); // the server's clock is 5 s ahead of the page's: its 09:59:30 is 09:59:25 here
+    expect(fetchedOnThisClock(at, -5_000, NOW)).toBe(NOW - 25_000);
+  });
+
+  it('is never in the future, and is now when the server sent no readable time', () => {
+    expect(fetchedOnThisClock('2026-12-19T10:00:10.000Z', null, NOW)).toBe(NOW);
+    expect(fetchedOnThisClock('', null, NOW)).toBe(NOW);
+    expect(fetchedOnThisClock('not a time', 1000, NOW)).toBe(NOW);
+  });
+});
+
+describe('offering the portfolio column to a saved layout', () => {
+  const memory = (initial: Record<string, string> = {}) => {
+    const data = { ...initial };
+    return { data, getItem: (k: string) => data[k] ?? null, setItem: (k: string, v: string) => void (data[k] = v) };
+  };
+  const without = (): LayoutModel => deserialize(JSON.stringify({ version: 1, dock: null, arrangement: null, panels: { 'chart-1': { type: 'chart', group: 'blue', symbol: 'SBIN' } }, watchlist: ['SBIN'], theme: 'dark' }));
+  const withColumn = (): LayoutModel => PRESETS.A();
+
+  it('offers it once to a saved layout that has none, and writes the flag', () => {
+    const store = memory();
+    expect(offerPortfolio(without(), store)).toBe(true);
+    expect(store.data[PORTFOLIO_OFFERED_KEY]).toBe('1');
+    expect(offerPortfolio(without(), store)).toBe(false); // a user who closed it does not get it back
+  });
+
+  it('does not offer it when the flag is set, even to a layout with no column', () => {
+    expect(offerPortfolio(without(), memory({ [PORTFOLIO_OFFERED_KEY]: '1' }))).toBe(false);
+  });
+
+  it('does not offer it to a layout that has one, and writes the flag so closing it later is final', () => {
+    const store = memory();
+    expect(offerPortfolio(withColumn(), store)).toBe(false);
+    expect(store.data[PORTFOLIO_OFFERED_KEY]).toBe('1');
+    expect(offerPortfolio(without(), store)).toBe(false);
+  });
+
+  it('marks the column as offered when a layout with one is shown', () => {
+    const store = memory();
+    markPortfolioOffered(store);
+    expect(store.data[PORTFOLIO_OFFERED_KEY]).toBe('1');
+  });
+
+  it('still offers it once when storage cannot be read or written', () => {
+    const blocked = {
+      getItem: (): string | null => {
+        throw new Error('blocked');
+      },
+      setItem: (): void => {
+        throw new Error('blocked');
+      },
+    };
+    expect(offerPortfolio(without(), blocked)).toBe(true);
+    expect(() => markPortfolioOffered(blocked)).not.toThrow();
   });
 });

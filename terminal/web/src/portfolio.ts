@@ -70,9 +70,9 @@ export interface Totals {
 const finite = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n);
 const positive = (n: unknown): n is number => finite(n) && n > 0;
 
-/** A series suffix the exchange or broker adds to a trading symbol: a dash and a letter followed by a letter or a digit (SBIN-EQ, IDEA-BE, X-BZ, Y-BL, Z-N1). Angel One's
- * tradingsymbols look like SBIN-EQ; the feed and the stored closes are named SBIN. */
-const SERIES_SUFFIX = /-[A-Z][A-Z0-9]$/i;
+/** The series suffixes of the cash market that a broker adds to a trading symbol: SBIN-EQ, IDEA-BE, YES-BZ, X-SM, Y-ST. Angel One's tradingsymbols look like SBIN-EQ; the feed and the stored
+ * closes are named SBIN. The same list as `SERIES_SUFFIXES` in src/athena/brokers/model.py, and upper case only: BAJAJ-AUTO, MCDOWELL-N, FOO-N1 and FOO-NA are names, not series. */
+const SERIES_SUFFIX = /-(EQ|BE|BZ|SM|ST)$/;
 
 /** The symbol without its series suffix, or the symbol itself when it has none. */
 export const baseSymbol = (symbol: string): string => symbol.replace(SERIES_SUFFIX, '');
@@ -81,7 +81,8 @@ export const baseSymbol = (symbol: string): string => symbol.replace(SERIES_SUFF
  * A symbol is looked up as given first, then without its series suffix (SBIN-EQ then SBIN). */
 export function rows(holdings: readonly Holding[], closes: Readonly<Record<string, Close>>, quotes: ReadonlyMap<string, QuoteLike>, now: number): Row[] {
   return holdings.map((h) => {
-    const names = [...new Set([h.symbol, h.symbol.toUpperCase(), baseSymbol(h.symbol), baseSymbol(h.symbol).toUpperCase()])];
+    const upper = h.symbol.toUpperCase();
+    const names = [...new Set([h.symbol, upper, baseSymbol(h.symbol), baseSymbol(upper)])];
     const quote = names.map((n) => quotes.get(n)).find((q) => q !== undefined);
     const quoted = quote && positive(quote.l) ? quote : undefined;
     const quoteAge = quoted && finite(quoted.t) && quoted.t > 0 ? Math.max(0, now - quoted.t) : null; // a quote with no exchange time has an unknown age: it is not called live
@@ -190,6 +191,13 @@ export function readPortfolio(body: unknown): Portfolio | null {
     }
   }
   return { mode: body.mode, broker, paper, closes, fetchedAt: typeof body.fetched_at === 'string' ? body.fetched_at : '' };
+}
+
+/** When the server read the broker, on this page's clock: its `fetched_at` less how far the server's clock is ahead of this page's (the feed's `serverSkewMs`, null before it is known). Never later than `now`,
+ * and `now` itself when the server sent no readable time. A kept answer carries the time it was read, so its age counts from then and not from when this page received it. */
+export function fetchedOnThisClock(fetchedAt: string, skewMs: number | null, now: number): number {
+  const server = Date.parse(fetchedAt);
+  return Number.isFinite(server) ? Math.min(now, server - (skewMs ?? 0)) : now;
 }
 
 /** What a failed fetch says, from the status and the body. Plain text, never HTML. */
