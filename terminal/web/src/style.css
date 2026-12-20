@@ -45,6 +45,9 @@ html, body { position: fixed; inset: 0; width: 100%; height: 100%; overflow: hid
 .app-foot { order: 1; flex: none; padding: 1px 8px; font-size: 10px; color: var(--fg-dim); background: var(--bg-bar); border-top: 1px solid var(--border); }
 .app-foot a { color: inherit; }
 
+/* over everything: after a restart of the server the page's token is stale and its private calls are refused */
+.reload-bar { position: fixed; top: 0; left: 0; right: 0; z-index: 10000; display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 8px; padding: 6px 8px; background: var(--bg-bar); color: var(--label); border-bottom: 1px solid var(--label); }
+
 .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 4px 8px; background: var(--bg-bar); border-bottom: 1px solid var(--border); min-height: 34px; flex: none; min-width: 0; }
 .vtab { background: none; color: var(--fg-dim); border: 1px solid transparent; border-bottom: 2px solid transparent; padding: 3px 10px; font: inherit; font-weight: 600; cursor: pointer; }
 .vtab:hover { color: var(--fg); }

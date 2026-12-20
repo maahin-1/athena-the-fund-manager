@@ -1,6 +1,7 @@
 import { createDockview, themeDark, themeLight, type DockviewApi, type DockviewGroupPanel, type IContentRenderer, type IHeaderActionsRenderer } from 'dockview-core';
 import './dockview.css';
 import './style.css';
+import { installApiToken, RELOAD_TEXT } from './apitoken';
 import { chartCredit } from './chartcredit';
 import { parse, type Command } from './command';
 import { attachSuggest, commandContext, commandFor, searchInstruments } from './suggest';
@@ -784,6 +785,16 @@ class App implements AppContext {
     if (id) this.dock.getPanel(id)?.api.setActive();
   }
 }
+
+// before the app exists, so that every call it makes (and every fetcher it takes a hold of) carries the token
+installApiToken(window, () => {
+  const bar = el('div', 'reload-bar', RELOAD_TEXT);
+  bar.setAttribute('role', 'alert');
+  const reload = el('button', 'btn', 'Reload');
+  reload.onclick = () => window.location.reload();
+  bar.append(reload);
+  document.body.append(bar);
+});
 
 new App().start().catch((e) => {
   document.body.textContent = `Athena Terminal could not start: ${e instanceof Error ? e.message : 'unknown error'}`;
