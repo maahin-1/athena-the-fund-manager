@@ -47,7 +47,7 @@ Every answer is one JSON object: `{ok, data, as_of}` when it worked (with a `dis
 | `valuation` | Low, base and high value per share for one company, with the assumptions behind them | read-only |
 | `verdict` | The stored verdict for one company; --fresh makes a new one with the models and spends model calls | changes state, spends model calls |
 
-"Changes state" means the tool writes to local files, starts or stops a process, or places or cancels a paper order. In live mode `trade_cancel` and `trade_kill` act on real orders at the broker. "Spends model calls" means it calls a language model and counts against the daily request caps; run those only when a person asks for a fresh analysis or verdict. `backtest` also reaches the network for prices. Its `strategy` is the strategy as JSON text, or the path of a JSON file inside the Athena folder; a path anywhere else is refused.
+"Changes state" means the tool writes to local files, starts or stops a process, or places or cancels a paper order. In live mode `trade_cancel` and `trade_kill` act on real orders at the broker. "Spends model calls" means it calls a language model and counts against the monthly request caps; run those only when a person asks for a fresh analysis or verdict. `backtest` also reaches the network for prices. Its `strategy` is the strategy as JSON text, or the path of a JSON file inside the Athena folder; a path anywhere else is refused.
 
 `trade_preview` checks the limit price against a live price, and the only live price Athena has is the dashboard's own stream on port 8700. With the dashboard not running it answers `ok: false`, "no live price: the dashboard on port 8700 is not running", with the hint `athena dashboard start`; with it running but no price for the symbol it says so, and for a symbol that is not in the universe it points at `athena search SYMBOL`. `dashboard_start` starts the dashboard without its background data jobs (they use the network and some call a model); add `jobs` (`athena dashboard start --jobs`) to start them too.
 
@@ -70,7 +70,7 @@ It is off until you turn it on. Only `claude-code` can be used; `codex` and `gem
    {"enabled": {"claude-code": true}, "agent": "claude-code"}
    ```
 
-3. Run `athena models check` (the MCP tool `models_check`). It runs the agent's `--version`, then sends one small prompt on your subscription to see that the agent has no tools and attaches no file. A pass is recorded in `.athena/agent_checks.json` for that program and version. Athena does not use the agent without a matching record, so check again after the agent updates. The check is not counted against the daily request caps.
+3. Run `athena models check` (the MCP tool `models_check`). It runs the agent's `--version`, then sends one small prompt on your subscription to see that the agent has no tools and attaches no file. A pass is recorded in `.athena/agent_checks.json` for that program and version. Athena does not use the agent without a matching record, so check again after the agent updates. The check is not counted against the monthly request caps.
 4. `athena models status` shows the agent as `checked`.
 
 A checked agent answers first for the analysts and the judge (`analyse`, `verdict --fresh`, and the other work that asks as a specialist). The background readers of filings and documents keep using the API providers whenever any provider key is set, and use the agent only when there is no key.
