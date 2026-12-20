@@ -20,6 +20,7 @@ mod fundamentals;
 mod hub;
 mod helper;
 mod portfolio;
+mod launch_token;
 mod layouts;
 mod live_bars;
 mod search;
@@ -227,6 +228,14 @@ async fn main() {
         }
     };
     let port = listener.local_addr().map(|a| a.port()).unwrap_or(args.port);
+    // made before anything is served; it lives only in memory and in the page this run hands out
+    let token = match launch_token::LaunchToken::generate() {
+        Ok(t) => Arc::new(t),
+        Err(_) => {
+            println!("error: no random source for the launch token");
+            std::process::exit(1);
+        }
+    };
     let hub = Hub::new();
     let (status, _keep) = watch::channel(if args.fake_feed { FeedStatus::On } else { FeedStatus::Connecting });
     let shutdown = CancellationToken::new();
@@ -316,7 +325,7 @@ async fn main() {
     work.register(flow_board.admission_view());
     work.register(adjusted_admission.view());
     let work_for_shutdown = work.clone();
-    let state = AppState { hub, status, port, web_dir: args.web_dir, bars, layouts, verdicts, analyse, work, fundamentals, flow_board, chart_explain, sentiment, ipo, forensic, indices: index_store, lists, search, fund_fetch, pyind, derivs, deriv_quotes, live_derivs: !args.fake_feed, portfolio };
+    let state = AppState { hub, status, port, web_dir: args.web_dir, bars, layouts, verdicts, analyse, work, fundamentals, flow_board, chart_explain, sentiment, ipo, forensic, indices: index_store, lists, search, fund_fetch, pyind, derivs, deriv_quotes, live_derivs: !args.fake_feed, portfolio, token };
     println!("athena-terminal on http://127.0.0.1:{port}{}", if args.fake_feed { " (fake feed)" } else { "" });
     let stop = shutdown.clone();
     let result = axum::serve(listener, router(state))
