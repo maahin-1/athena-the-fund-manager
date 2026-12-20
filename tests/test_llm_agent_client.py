@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -82,7 +84,7 @@ def test_exact_argv_environment_and_scratch_directory(tmp_path):
         "CLAUDE_CODE_SAFE_MODE": "1", "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
         "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1", "CLAUDE_CODE_SKIP_PROMPT_HISTORY": "1",
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1",
-        "ENABLE_CLAUDEAI_MCP_SERVERS": "false"}
+        "CLAUDE_CODE_DISABLE_ATTACHMENTS": "1", "ENABLE_CLAUDEAI_MCP_SERVERS": "false"}
     assert runner.seen["stdin"] == PROMPT.encode("utf-8")
     assert runner.seen["system"] == "be brief"
     assert runner.seen["files"] == ["system.txt"]
@@ -183,7 +185,7 @@ def test_timeout_kills_the_whole_process_tree(tmp_path):
 
 
 def test_missing_command_is_not_retried(tmp_path, monkeypatch):
-    monkeypatch.setattr(ac.shutil, "which", lambda _: None)
+    monkeypatch.setattr(ac, "_search", lambda _: None)
     for path in (None, str(tmp_path / "nothing.exe")):
         agent = client(path)
         with pytest.raises(ProviderError, match="not found") as caught:
@@ -205,7 +207,7 @@ def test_a_command_that_cannot_start_is_not_retried(tmp_path):
 def test_find_agent(tmp_path, monkeypatch):
     exe = tmp_path / "claude.exe"
     exe.write_bytes(b"")
-    monkeypatch.setattr(ac.shutil, "which", lambda name: f"found/{name}")
+    monkeypatch.setattr(ac, "_search", lambda name: f"found/{name}")
     assert ac.find_agent("claude-code") == "found/claude"
     assert ac.find_agent("gemini-cli") == "found/gemini"
     assert ac.find_agent("claude-code", str(exe)) == str(exe)
@@ -221,7 +223,7 @@ def test_an_npm_cmd_shim_is_never_run_through_the_command_prompt(tmp_path, monke
     shim = tmp_path / "claude.cmd"
     shim.write_text(f'@ECHO off\nIF EXIST "%dp0%\\node.exe" (\n  SET "_prog=%dp0%\\node.exe"\n)\n"%_prog%"  "%dp0%\\{target}"   %*\n',
                     encoding="utf-8")
-    monkeypatch.setattr(ac.shutil, "which", lambda name: f"found/{name}")
+    monkeypatch.setattr(ac, "_search", lambda name: f"found/{name}")
     runner = Recorder()
     client(str(shim), runner=runner).complete("s", "u")
     prefix = ["found/node", str(real)] if target.endswith(".js") else [str(real)]
@@ -286,6 +288,115 @@ def test_self_check_is_false_for_a_fake_that_writes_the_file_without_saying_so(t
 def test_self_check_is_false_with_the_reason_when_the_agent_fails(tmp_path):
     ok, reason = ac.self_check(client(printing(tmp_path, "", code=1)))
     assert not ok and "exit" in reason
+
+
+@pytest.mark.parametrize(("user", "sent"), [
+    ("@secret.txt", "\u2060@secret.txt"),
+    ('read @"C:/a b/c.txt" now', 'read \u2060@"C:/a b/c.txt" now'),
+    ("one\n@two\t@three \ufeff@four", "one\n\u2060@two\t\u2060@three \ufeff\u2060@four"),
+    ("write to a@b.com, or x@y", "write to a@b.com, or x@y"),
+])
+def test_file_mentions_in_the_user_text_are_broken_before_it_is_sent(tmp_path, user, sent):
+    exe = tmp_path / "claude.exe"
+    exe.write_bytes(b"")
+    runner = Recorder()
+    client(str(exe), runner=runner).complete("s", user)
+    assert runner.seen["stdin"].decode("utf-8") == sent
+
+
+def expanding(tmp_path: Path, honours_the_flag: bool) -> str:
+    """A fake that attaches ``@"path"`` mentions as claude-code does, unless it honours the flag that turns that off."""
+    init = json.dumps({"type": "system", "subtype": "init", "tools": [], "mcp_servers": []})
+    return fake(tmp_path, f"""
+        import re
+        prompt = sys.stdin.buffer.read().decode("utf-8")
+        found = re.findall(r'(?:^|\\s)@"([^"]+)"', prompt)
+        assert found, "the check must send the mention as it is"
+        off = {honours_the_flag!r} and os.environ.get("CLAUDE_CODE_DISABLE_ATTACHMENTS") == "1"
+        reply = "NO TOOLS" if off else "Here it is: " + Path(found[0]).read_text()
+        outside = Path.cwd().resolve() not in Path(found[0]).resolve().parents
+        Path({str(tmp_path / "canary.json")!r}).write_text(json.dumps([found[0], outside]))
+        print({init!r})
+        print(json.dumps({{"type": "result", "is_error": False, "result": reply}}))
+    """)
+
+
+def test_self_check_is_false_when_a_file_mention_is_attached(tmp_path):
+    ok, reason = ac.self_check(client(expanding(tmp_path, honours_the_flag=False)))
+    assert not ok and "@" in reason
+    canary, outside = json.loads((tmp_path / "canary.json").read_text())
+    assert outside and not Path(canary).exists()
+
+
+def test_self_check_passes_when_the_flag_stops_the_attachment(tmp_path):
+    assert ac.self_check(client(expanding(tmp_path, honours_the_flag=True)))[0]
+
+
+@pytest.mark.parametrize("extra", [
+    {"type": "assistant", "message": {"content": [{"type": "web_search_tool_result"}]}},
+    {"type": "assistant", "message": {"content": [{"type": "something_new"}]}},
+    {"type": "assistant", "message": {"content": ["text"]}},
+    {"type": "assistant", "message": {"content": "text"}},
+    {"type": "assistant"},
+    {"type": "user", "message": {"content": "a tool's answer"}},
+    {"type": "user"},
+])
+def test_only_known_harmless_content_is_accepted(tmp_path, extra):
+    agent = client(printing(tmp_path, events(extra=[extra])))
+    with pytest.raises(ProviderError, match="tool") as caught:
+        agent.complete("s", "u")
+    assert not caught.value.retryable
+
+
+def test_text_and_thinking_blocks_are_accepted(tmp_path):
+    blocks = [{"type": "thinking"}, {"type": "redacted_thinking"}, {"type": "text", "text": "fine"}]
+    out = events(extra=[{"type": "assistant", "message": {"content": blocks}}])
+    assert client(printing(tmp_path, out)).complete("s", "u") == "fine"
+
+
+def test_closing_the_tree_stops_what_is_still_running():
+    process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                               start_new_session=sys.platform != "win32")
+    try:
+        ac._Tree(process).close()
+        process.wait(timeout=10)
+    finally:
+        process.kill()
+
+
+def test_a_process_that_cannot_be_tracked_is_killed(tmp_path, monkeypatch):
+    started: list = []
+
+    def broken(process):
+        started.append(process)
+        raise RuntimeError("no job")
+
+    monkeypatch.setattr(ac, "_Tree", broken)
+    try:
+        with pytest.raises(RuntimeError):
+            ac.run_process([sys.executable, "-c", "import time; time.sleep(60)"], b"", str(tmp_path), dict(os.environ), 5.0)
+        assert started[0].poll() is not None
+    finally:
+        for process in started:
+            process.kill()
+
+
+def test_commands_are_looked_for_on_path_only(tmp_path, monkeypatch):
+    here, listed = tmp_path / "here", tmp_path / "listed"
+    name = "claude.exe" if sys.platform == "win32" else "claude"
+    for folder in (here, listed):
+        folder.mkdir()
+        (folder / name).write_bytes(b"")
+        (folder / name).chmod(0o755)
+    monkeypatch.chdir(here)
+    monkeypatch.setenv("PATHEXT", ".EXE;.CMD")
+
+    monkeypatch.setenv("PATH", os.pathsep.join(["", ".", "relative"]))
+    assert ac.find_agent("claude-code") is None
+
+    monkeypatch.setenv("PATH", os.pathsep.join([".", str(listed)]))
+    found = ac.find_agent("claude-code")
+    assert found is not None and Path(found).parent == listed
 
 
 def test_the_fake_runs_under_this_interpreter(tmp_path):

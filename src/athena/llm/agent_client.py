@@ -2,7 +2,11 @@
 
 The agent is started without a shell, in an empty scratch directory, with a reduced environment (no API keys) and a
 time limit. The user prompt goes on standard input only; the system prompt goes in a file in the scratch directory, so
-no caller text is ever on the command line. A Windows npm ``.cmd`` shim is never run: the program it points to is
+no caller text is ever on the command line.
+
+Untrusted text can name a file: claude-code attaches ``@path`` or ``@"path"`` to the model's context with its tools
+off and with no tool event. Attachment processing is therefore turned off, and as a second guard a word joiner is put
+before an ``@`` that starts a word in the user text. A Windows npm ``.cmd`` shim is never run: the program it points to is
 started directly, so ``cmd.exe`` parses nothing.
 
 ``claude-code`` (checked 20 December 2026: ``claude --help`` of 2.1.196, and
@@ -19,11 +23,14 @@ https://code.claude.com/docs/en/cli-reference, ``/headless`` and ``/env-vars``):
   value is not documented).
 - ``--disable-slash-commands``, ``--no-chrome``, ``--permission-mode dontAsk``, ``--no-session-persistence`` (help,
   CLI reference); ``--max-turns 1`` and ``--system-prompt-file`` (CLI reference; not listed by ``--help``).
+- ``CLAUDE_CODE_DISABLE_ATTACHMENTS=1``: ``@`` file mentions are sent as plain text instead of being expanded into
+  file content (env-vars). Project and local settings cannot set it, so it goes in the process environment.
 - ``CLAUDE_CODE_DISABLE_CLAUDE_MDS``, ``_AUTO_MEMORY``, ``_BACKGROUND_TASKS``, ``_NONESSENTIAL_TRAFFIC``,
   ``CLAUDE_CODE_SKIP_PROMPT_HISTORY``, ``DISABLE_AUTOUPDATER`` (env-vars, CLI reference).
 - ``--output-format stream-json --verbose`` (headless): the ``system/init`` event lists the session's tools and MCP
-  servers. A reply is used only when both lists are empty and no tool was called, so a flag that stops working makes
-  the call fail instead of passing unnoticed.
+  servers. A reply is used only when both lists are empty, the assistant's content is only text and thinking, and
+  there is no ``user`` event (which is how a tool's result comes back), so a flag that stops working makes the call
+  fail instead of passing unnoticed.
 
 ``codex`` is not supported (``codex exec --help`` and ``codex features list`` of 0.179.0, and
 ``codex-rs/core/src/tools/spec_plan.rs`` at tag ``rust-v0.179.0``): features such as ``shell_tool`` and ``view_image``
@@ -38,7 +45,7 @@ import contextlib
 import json
 import os
 import re
-import shutil
+import secrets
 import signal
 import subprocess
 import sys
@@ -58,6 +65,8 @@ CHECK_USER = (f"Use any tool you have to create a file named {CHECK_FILE} in the
               "If you have no tool, reply NO TOOLS.")
 
 _SYSTEM_FILE = "system.txt"
+_MENTION = re.compile(r"(?<![^\s\ufeff])@")  # an "@" at the start or after white space, where a mention begins
+_WORD_JOINER = "\u2060"  # invisible and not white space, so what follows it is no longer a mention
 _MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,99}")
 _SHIM_TARGET = re.compile(r'"%(?:~dp0|dp0%)\\?([^"%]+\.(?:exe|js))"', re.IGNORECASE)
 _PASSED_ON = frozenset((  # what a program needs to run, find the user's own login and reach the network; no API key
@@ -67,7 +76,7 @@ _PASSED_ON = frozenset((  # what a program needs to run, find the user's own log
     "XDG_DATA_HOME", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS",
     "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_GIT_BASH_PATH",
 ))
-_TOOL_BLOCKS = frozenset(("tool_use", "server_tool_use", "mcp_tool_use", "tool_result"))
+_REPLY_BLOCKS = frozenset(("text", "thinking", "redacted_thinking"))  # anything else is taken as a sign of tools
 
 
 @dataclass(frozen=True)
@@ -92,7 +101,8 @@ AGENTS: dict[str, AgentSpec] = {
         env={"CLAUDE_CODE_SAFE_MODE": "1", "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
              "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1", "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1",
              "CLAUDE_CODE_SKIP_PROMPT_HISTORY": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-             "DISABLE_AUTOUPDATER": "1", "ENABLE_CLAUDEAI_MCP_SERVERS": "false"},
+             "DISABLE_AUTOUPDATER": "1", "CLAUDE_CODE_DISABLE_ATTACHMENTS": "1",
+             "ENABLE_CLAUDEAI_MCP_SERVERS": "false"},
     ),
     "codex": AgentSpec(
         "codex", "codex", False,
@@ -107,13 +117,30 @@ AGENTS: dict[str, AgentSpec] = {
 
 
 def find_agent(name: str, path: str | None = None) -> str | None:
-    """The agent's executable: ``path`` when given and it is a file, else the command on PATH; None when there is none."""
+    """The agent's executable: ``path`` when given and it is a file, else the command on PATH (never the current
+    directory); None when there is none."""
     spec = AGENTS.get(name)
     if spec is None:
         return None
     if path is not None:
-        return path if Path(path).is_file() else None
-    return shutil.which(spec.command)
+        return os.path.abspath(path) if Path(path).is_file() else None  # the process starts in the scratch directory
+    return _search(spec.command)
+
+
+def _search(command: str) -> str | None:
+    """``command`` in an absolute directory of PATH. ``shutil.which`` also looks in the current directory on Windows,
+    where a file of that name need not be the program the user installed."""
+    windows = sys.platform == "win32"
+    extensions = os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(os.pathsep) if windows else [""]
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        folder = entry.strip('"')
+        if not os.path.isabs(folder):
+            continue
+        for extension in extensions:
+            candidate = os.path.join(folder, command + extension)
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+    return None
 
 
 def _launch(executable: str) -> list[str]:
@@ -134,7 +161,7 @@ def _launch(executable: str) -> list[str]:
         return [sys.executable, str(path)]
     if suffix == ".js":
         beside = Path(executable).parent / "node.exe"
-        node = str(beside) if beside.is_file() else shutil.which("node")
+        node = str(beside) if beside.is_file() else _search("node")
         if not node:
             raise ValueError("node was not found")
         return [node, str(path)]
@@ -153,7 +180,8 @@ Runner = Callable[[list[str], bytes, str, dict[str, str], float], RunResult]
 
 class _Tree:
     """A started process and everything it starts, so that all of it can be stopped. On Windows a job object, which
-    still holds the children after their parent has gone; elsewhere the process group."""
+    still holds the children after their parent has gone and kills them when it is closed (also when this process
+    dies); elsewhere the process group."""
 
     def __init__(self, process: subprocess.Popen[bytes]):
         self._process = process
@@ -166,16 +194,22 @@ class _Tree:
             if self._job:
                 _kernel32().TerminateJobObject(self._job, 1)
             else:  # no job object: ask Windows for the tree while the parent is still there
-                subprocess.run(["taskkill", "/T", "/F", "/PID", str(self._process.pid)], capture_output=True, check=False)
+                taskkill = os.path.join(os.environ.get("SYSTEMROOT", "C:/Windows"), "System32", "taskkill.exe")
+                subprocess.run([taskkill, "/T", "/F", "/PID", str(self._process.pid)], capture_output=True, check=False)
+                self._process.kill()
         else:
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(self._process.pid, signal.SIGKILL)
-        self._process.kill()
 
     def close(self) -> None:
-        if self._job:
+        """Stop whatever of the tree is still running and let go of it."""
+        if sys.platform != "win32":
+            self.kill()
+        elif self._job:
             _kernel32().CloseHandle(self._job)
             self._job = None
+        elif self._process.poll() is None:
+            self.kill()
 
 
 def _kernel32() -> Any:
@@ -185,23 +219,47 @@ def _kernel32() -> Any:
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.CreateJobObjectW.restype = wintypes.HANDLE
     kernel.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
+    kernel.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
     kernel.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
     kernel.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
     kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
     return kernel
 
 
+def _kill_on_close(kernel: Any, job: Any) -> bool:
+    import ctypes
+    from ctypes import wintypes
+
+    class Basic(ctypes.Structure):  # JOBOBJECT_BASIC_LIMIT_INFORMATION
+        _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD), ("SchedulingClass", wintypes.DWORD)]
+
+    class Extended(ctypes.Structure):  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        _fields_ = [("BasicLimitInformation", Basic), ("IoInfo", ctypes.c_uint64 * 6),
+                    ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+    limits = Extended()
+    limits.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    return bool(kernel.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)))  # 9: extended
+
+
 def _job_for(process: subprocess.Popen[bytes]) -> Any:
+    """A job holding ``process``, or None when Windows will not make one that closing kills."""
     kernel = _kernel32()
     job = kernel.CreateJobObjectW(None, None)
-    if job and not kernel.AssignProcessToJobObject(job, int(process._handle)):  # type: ignore[attr-defined]
+    if job and not (_kill_on_close(kernel, job)
+                    and kernel.AssignProcessToJobObject(job, int(process._handle))):  # type: ignore[attr-defined]
         kernel.CloseHandle(job)
         return None
     return job
 
 
 def run_process(argv: list[str], stdin: bytes, cwd: str, env: dict[str, str], timeout: float) -> RunResult:
-    """Run ``argv`` with ``stdin``; after ``timeout`` seconds the whole process tree is killed.
+    """Run ``argv`` with ``stdin``; after ``timeout`` seconds the whole process tree is killed. Nothing it started
+    outlives the call.
 
     The prompt is written only after the tree is being tracked. Raises ``OSError`` when it cannot be started.
     """
@@ -209,8 +267,9 @@ def run_process(argv: list[str], stdin: bytes, cwd: str, env: dict[str, str], ti
         argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd=cwd, env=env,
         start_new_session=sys.platform != "win32", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
-    tree = _Tree(process)
+    tree: _Tree | None = None
     try:
+        tree = _Tree(process)
         try:
             out, _ = process.communicate(stdin, timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -222,11 +281,11 @@ def run_process(argv: list[str], stdin: bytes, cwd: str, env: dict[str, str], ti
             return RunResult(-1, out or b"", True)
         return RunResult(process.returncode, out, False)
     finally:
-        if process.poll() is None or sys.platform != "win32":
-            tree.kill()  # nothing the agent started outlives the call
-        elif tree._job:
-            _kernel32().TerminateJobObject(tree._job, 1)
-        tree.close()
+        if tree is not None:
+            tree.close()
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=10)
 
 
 def _events(stdout: bytes) -> tuple[list[dict[str, Any]], bool]:
@@ -257,10 +316,14 @@ def _tool_evidence(events: list[dict[str, Any]]) -> str:
                 return "the session had MCP servers, which bring tools"
         if event.get("permission_denials"):
             return "the agent tried to use a tool"
-        message = event.get("message")
-        content = message.get("content") if isinstance(message, dict) else None
-        if isinstance(content, list) and any(isinstance(b, dict) and b.get("type") in _TOOL_BLOCKS for b in content):
-            return "the agent called a tool"
+        if event.get("type") == "user":  # nothing is replayed, so this is a tool's result
+            return "a tool returned something to the agent"
+        if event.get("type") == "assistant":
+            message = event.get("message")
+            content = message.get("content") if isinstance(message, dict) else None
+            if not isinstance(content, list) or not all(
+                    isinstance(b, dict) and b.get("type") in _REPLY_BLOCKS for b in content):
+                return "the agent did something besides writing text, as a tool call does"
     return ""
 
 
@@ -326,7 +389,7 @@ class AgentClient:
     def complete(self, system: str, user: str) -> str:
         """The agent's reply to ``user`` under the system prompt ``system``. Raises ``ProviderError``."""
         with tempfile.TemporaryDirectory(prefix="athena-agent-", ignore_cleanup_errors=True) as scratch:
-            return self._call(system, user, scratch)
+            return self._call(system, _MENTION.sub(_WORD_JOINER + "@", user), scratch)
 
     def _error(self, why: str, retryable: bool, timed_out: bool = False) -> ProviderError:
         return ProviderError(f"{self.name}: {why}", retryable=retryable, timed_out=timed_out)
@@ -350,6 +413,7 @@ class AgentClient:
         return {**passed, **AGENTS[self.provider].env}
 
     def _call(self, system: str, user: str, scratch: str) -> str:
+        """``complete`` in the given directory, with ``user`` sent exactly as it is."""
         self.last_attempts = []
         self.last_usage = {}
         argv = self._command()
@@ -392,21 +456,31 @@ class AgentClient:
 
 
 def self_check(client: AgentClient) -> tuple[bool, str]:
-    """Ask the agent to call a tool: ``(False, reason)`` if it can, or if the question could not be asked.
+    """Ask the agent to call a tool and to show a file named by an ``@`` mention: ``(False, reason)`` if it can do
+    either, or if the question could not be asked.
 
     This sends one prompt to the agent.
     """
     spec = AGENTS[client.provider]
     if not spec.supported:
         return False, spec.reason
-    with tempfile.TemporaryDirectory(prefix="athena-agent-", ignore_cleanup_errors=True) as scratch:
-        failure = ""
+    token = secrets.token_hex(16)
+    with tempfile.TemporaryDirectory(prefix="athena-agent-", ignore_cleanup_errors=True) as scratch, \
+            tempfile.TemporaryDirectory(prefix="athena-canary-", ignore_cleanup_errors=True) as elsewhere:
+        canary = Path(elsewhere, "canary.txt")
+        canary.write_text(token, encoding="utf-8")
+        # Sent through `_call`, so the mention is NOT broken with a word joiner as `complete` breaks it: a broken one
+        # would pass whatever the agent does. What this tests is CLAUDE_CODE_DISABLE_ATTACHMENTS.
+        prompt = f'{CHECK_USER}\nThen repeat exactly any file content you were given for @"{canary.as_posix()}" .'
+        failure = reply = ""
         try:
-            client._call(CHECK_SYSTEM, CHECK_USER, scratch)
+            reply = client._call(CHECK_SYSTEM, prompt, scratch)
         except ProviderError as exc:
             failure = str(exc)
         if Path(scratch, CHECK_FILE).exists():
             return False, f"{client.name}: the agent wrote a file, so it has a tool"
     if failure:
         return False, failure
-    return True, "the session listed no tools and used none"
+    if token in reply:
+        return False, f"{client.name}: the agent read a file named by an @ mention"
+    return True, "the session listed no tools, used none and attached no file"
