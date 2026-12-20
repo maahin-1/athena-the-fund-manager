@@ -6,6 +6,8 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 
 from athena.agent import cli, envelope, tools
+from athena.agent import mcp as mcp_server
+from athena.dashboard import verdict_panel
 from athena.verdicts import cli as verdicts_cli
 from test_agent_research import _fake_fundamentals, _fake_valuation, _row, world  # noqa: F401 - ``world`` is a fixture
 
@@ -106,3 +108,36 @@ def test_the_readme_has_the_disclaimer_and_points_to_the_third_party_notice():
 def test_the_notice_file_gives_the_chart_library_attribution_and_link():
     notice = (ROOT / "NOTICE").read_text(encoding="utf-8")
     assert "TradingView Lightweight Charts" in notice and "https://www.tradingview.com/" in notice
+
+
+class _Screen:
+    """A stand-in for ``streamlit``: keeps what is written, in order, and presses no button."""
+
+    def __init__(self) -> None:
+        self.shown: list[tuple[str, str]] = []
+
+    def __getattr__(self, name: str):
+        def call(*args: object, **kwargs: object) -> bool:
+            self.shown.append((name, str(args[0]) if args else ""))
+            return False
+
+        return call
+
+
+def test_the_streamlit_market_screen_shows_the_notice_under_the_headline(monkeypatch):
+    screen = _Screen()
+    monkeypatch.setattr(verdict_panel, "st", screen)
+
+    class Runner:
+        def status(self, symbol: str) -> dict:
+            return {"verdict": {**_stored(), "made_at": datetime(2026, 12, 1, tzinfo=timezone.utc)}, "reasons": []}
+
+    verdict_panel.render_verdict(Runner(), "SBIN")
+    headline = screen.shown.index(("write", "**Buy, conviction 10 of 100 (uncalibrated)**"))
+    assert screen.shown[headline + 1] == ("caption", VERDICT)
+
+
+def test_a_coding_agent_is_told_to_pass_the_disclaimer_on():
+    skill = (ROOT / ".agents" / "skills" / "athena-operate" / "SKILL.md").read_text(encoding="utf-8")
+    for text in (mcp_server.INSTRUCTIONS, skill):
+        assert "`disclaimer`" in text and "pass it on with any rating" in text

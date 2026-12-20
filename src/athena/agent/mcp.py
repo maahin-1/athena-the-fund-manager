@@ -35,7 +35,8 @@ SERVER_NAME = "athena"
 INSTRUCTIONS = (
     "Athena fund manager. Every tool answers with one JSON object: {ok, data, as_of} when it worked, "
     "{ok: false, error, hint} when it did not. No tool sends a real order: in live mode a person "
-    "confirms at a console."
+    "confirms at a console. A `disclaimer` field comes with a rating: pass it on with any rating "
+    "you repeat."
 )
 CHANGES_STATE = " Changes local state."
 # Cancel and kill act on the broker's own orders when the mode is live, which is more than a local change.

@@ -2,10 +2,12 @@
 import { describe, expect, it } from 'vitest';
 import type { Bar } from '../src/bars';
 import backtestSource from '../src/backtestview.ts?raw';
+import { chartCredit } from '../src/chartcredit';
 import labSource from '../src/chartlab/render.ts?raw';
 import fundSource from '../src/fundamentals/chartbox.ts?raw';
 import { renderLive, type LiveView } from '../src/live';
 import type { AnalysisData } from '../src/panels/analysis';
+import mainSource from '../src/main.ts?raw';
 import { el } from '../src/panels/base';
 import chartSource from '../src/panels/chart.ts?raw';
 import { DetailsPanel } from '../src/panels/details';
@@ -68,5 +70,19 @@ describe('chart library licence', () => {
   ])('%s keeps the TradingView attribution logo on', (_file, code) => {
     expect(code).toContain('createChart');
     expect(code).not.toMatch(/attributionLogo:\s*false/);
+  });
+});
+
+describe('chart library attribution on the page', () => {
+  it('names the library, its copyright and a link to TradingView', () => {
+    const line = chartCredit();
+    expect(line.textContent).toBe('Charts: TradingView Lightweight Charts™, Copyright (c) 2026 TradingView, Inc. https://www.tradingview.com/');
+    const link = line.querySelector('a')!;
+    expect(link.href).toBe('https://www.tradingview.com/');
+    expect(link.rel).toContain('noopener');
+  });
+
+  it('is put on the terminal page itself', () => {
+    expect(mainSource).toMatch(/root\.append\([^\n]*chartCredit\(\)/);
   });
 });

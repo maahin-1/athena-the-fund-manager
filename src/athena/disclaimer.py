@@ -1,4 +1,7 @@
-"""The "not investment advice" wording shown beside ratings. This is the one Python copy; the web one is ``terminal/web/src/disclaimer.ts``.
+"""The "not investment advice" wording shown beside ratings; the web copy is ``terminal/web/src/disclaimer.ts``.
+
+An older, shorter line, ``DISCLAIMER`` in ``orchestrator/report.py`` (and its copy in ``backtest/cli.py``), still ends the command-line report, the backtest
+text and the Streamlit captions.
 
 It is added to what a person or a coding agent reads. It is not stored with a verdict and not sent to a model.
 """

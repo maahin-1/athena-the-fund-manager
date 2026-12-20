@@ -41,6 +41,10 @@ html, body { position: fixed; inset: 0; width: 100%; height: 100%; overflow: hid
 [hidden] { display: none !important; }
 #app { position: absolute; inset: 0; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
 
+/* last in the column even when a view is added to the page after it */
+.app-foot { order: 1; flex: none; padding: 1px 8px; font-size: 10px; color: var(--fg-dim); background: var(--bg-bar); border-top: 1px solid var(--border); }
+.app-foot a { color: inherit; }
+
 .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 4px 8px; background: var(--bg-bar); border-bottom: 1px solid var(--border); min-height: 34px; flex: none; min-width: 0; }
 .vtab { background: none; color: var(--fg-dim); border: 1px solid transparent; border-bottom: 2px solid transparent; padding: 3px 10px; font: inherit; font-weight: 600; cursor: pointer; }
 .vtab:hover { color: var(--fg); }

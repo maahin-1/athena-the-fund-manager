@@ -1,6 +1,7 @@
 import { createDockview, themeDark, themeLight, type DockviewApi, type DockviewGroupPanel, type IContentRenderer, type IHeaderActionsRenderer } from 'dockview-core';
 import './dockview.css';
 import './style.css';
+import { chartCredit } from './chartcredit';
 import { parse, type Command } from './command';
 import { attachSuggest, commandContext, commandFor, searchInstruments } from './suggest';
 import { Feed } from './feed';
@@ -110,7 +111,7 @@ class App implements AppContext {
     this.fund = new FundamentalsView(this);
     this.lab = new ChartLabView(this);
     this.screen = new ScreenView(this);
-    root.append(this.buildBar(), host, this.lab.element, this.fund.element, this.research.element, this.screen.element);
+    root.append(this.buildBar(), host, this.lab.element, this.fund.element, this.research.element, this.screen.element, chartCredit());
     this.dock = createDockview(host, {
       theme: themeDark,
       createRightHeaderActionComponent: (group) => this.headerActions(group),
