@@ -1,4 +1,5 @@
-//! The local server: the page, the push WebSocket and a small API. Local only: requests from other hosts or origins are refused.
+//! The local server: the page, the push WebSocket and a small API. Local only: requests from other hosts or origins are refused, and every `/api/*` route but three public reads needs
+//! the launch token the served page carries.
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -6,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::body::Bytes;
 use axum::extract::{Path, Query, Request, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -21,7 +22,7 @@ use crate::verdict_job::{symbol_ok as verdict_symbol_ok, StartError, VerdictJobs
 use crate::bars::{yahoo_params, Bars, DEFAULT_LIMIT};
 use crate::fundamentals::{FundError, FundamentalsJobs};
 use crate::hub::Hub;
-use crate::launch_token::{LaunchToken, TOKEN_META};
+use crate::launch_token::{LaunchToken, TOKEN_HEADER, TOKEN_META};
 use crate::layouts::{LayoutError, LayoutStore};
 
 pub const FRAME_INTERVAL: Duration = Duration::from_millis(16);
@@ -87,8 +88,28 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|v| v.to_str().ok())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    Public,
+    Private,
+}
+
+/// Whether a request needs the launch token. Deny by default: every `/api/` route does, whatever its method, except GET and HEAD of `/api/status` (the `athena status` probe and the broker
+/// quotes), `/api/derivs/*` (`scripts/derivs-market-check.py`) and `/api/fund/:symbol/export` (a download link, which cannot carry a header). Outside `/api/` there is no token to ask for.
+pub fn access(method: &Method, path: &str) -> Access {
+    if !path.starts_with("/api/") {
+        return Access::Public;
+    }
+    let export = path.strip_prefix("/api/fund/").and_then(|rest| rest.strip_suffix("/export")).is_some_and(|symbol| !symbol.is_empty() && !symbol.contains('/'));
+    if (method == Method::GET || method == Method::HEAD) && (path == "/api/status" || path.starts_with("/api/derivs/") || export) {
+        Access::Public
+    } else {
+        Access::Private
+    }
+}
+
 /// Every path needs a good Host: the page holds the launch token, and a host name rebound to 127.0.0.1 must not read it. `/ws` also needs a good Origin (browsers always send one for a
-/// WebSocket); `/api/*` accepts a good Origin or none (a same-origin GET carries none).
+/// WebSocket); `/api/*` accepts a good Origin or none (a same-origin GET carries none). A private route then needs the launch token.
 async fn guard(State(state): State<AppState>, request: Request, next: Next) -> Response {
     let path = request.uri().path().to_string();
     let headers = request.headers();
@@ -105,6 +126,9 @@ async fn guard(State(state): State<AppState>, request: Request, next: Next) -> R
         if !origin_fine {
             return StatusCode::FORBIDDEN.into_response();
         }
+    }
+    if access(request.method(), &path) == Access::Private && !state.token.matches(header(headers, TOKEN_HEADER)) {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "launch token missing or wrong", "code": "token", "hint": "reload the page"}))).into_response();
     }
     let mut response = next.run(request).await;
     response.headers_mut().insert("content-security-policy", axum::http::HeaderValue::from_static("frame-ancestors 'none'"));
@@ -1062,7 +1086,6 @@ pub fn router(state: AppState) -> Router {
 mod tests {
     use super::*;
     use crate::fake::run_fake;
-    use crate::launch_token::TOKEN_HEADER;
     use futures_util::{SinkExt, StreamExt};
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -1104,6 +1127,15 @@ mod tests {
 
     fn with_token(r: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         r.header(TOKEN_HEADER, TEST_TOKEN)
+    }
+
+    fn token_headers() -> HeaderMap {
+        HeaderMap::from_iter([(axum::http::HeaderName::from_static(TOKEN_HEADER), axum::http::HeaderValue::from_static(TEST_TOKEN))])
+    }
+
+    /// The page's own client: every request carries the token.
+    fn client() -> reqwest::Client {
+        reqwest::Client::builder().default_headers(token_headers()).build().unwrap()
     }
 
     async fn start() -> (u16, AppState, CancellationToken) {
@@ -1208,7 +1240,7 @@ mod tests {
     #[tokio::test]
     async fn layouts_save_list_load_and_delete_over_http() {
         let (port, _state, stop) = start().await;
-        let client = reqwest::Client::new();
+        let client = client();
         let origin = format!("http://127.0.0.1:{port}");
         let base = format!("http://127.0.0.1:{port}/api/layouts");
         let put = client.put(format!("{base}/Mine-1")).header("Origin", &origin).body(r#"{"version":1}"#).send().await.unwrap();
@@ -1244,7 +1276,7 @@ mod tests {
     async fn the_work_route_lists_each_pool_with_its_recent_jobs_and_their_queue_wait_and_running_time() {
         let (port, _state, stop) = start().await;
         let origin = format!("http://127.0.0.1:{port}");
-        let r = reqwest::Client::new().post(format!("http://127.0.0.1:{port}/api/analyse")).header("Origin", &origin).json(&serde_json::json!({"query": "TCS"})).send().await.unwrap();
+        let r = client().post(format!("http://127.0.0.1:{port}/api/analyse")).header("Origin", &origin).json(&serde_json::json!({"query": "TCS"})).send().await.unwrap();
         assert_eq!(r.status(), 502, "the stand-in worker cannot start");
         let work = get_json(port, "/api/work").await;
         let pool = work["pools"].as_array().unwrap().iter().find(|p| p["pool"] == "analyse").cloned().expect("the analyse pool is listed");
@@ -1259,7 +1291,7 @@ mod tests {
     #[tokio::test]
     async fn resolving_a_job_that_holds_no_worker_is_refused_and_a_bad_request_or_origin_is_too() {
         let (port, _state, stop) = start().await;
-        let client = reqwest::Client::new();
+        let client = client();
         let origin = format!("http://127.0.0.1:{port}");
         let url = format!("http://127.0.0.1:{port}/api/work/resolve");
         let post = |body: serde_json::Value, origin: String| { let (c, u) = (client.clone(), url.clone()); async move { c.post(u).header("Origin", origin).json(&body).send().await.unwrap().status() } };
@@ -1272,7 +1304,7 @@ mod tests {
 
     async fn get_json(port: u16, path_and_query: &str) -> serde_json::Value {
         let origin = format!("http://127.0.0.1:{port}");
-        let r = reqwest::Client::new().get(format!("http://127.0.0.1:{port}{path_and_query}")).header("Origin", origin).send().await.unwrap();
+        let r = client().get(format!("http://127.0.0.1:{port}{path_and_query}")).header("Origin", origin).send().await.unwrap();
         assert_eq!(r.status(), 200, "{path_and_query}");
         r.json().await.unwrap()
     }
@@ -1353,7 +1385,7 @@ mod tests {
         assert_eq!(entry["data_as_of"], "2026-11-13");
         assert!(s["mixed_generations"].is_boolean() && s["window_seconds"].is_u64() && s["recent_generations"].is_array());
         // a request from another site is refused like every other API request
-        let refused = reqwest::Client::new().get(format!("http://127.0.0.1:{port}/api/data-source")).header("Origin", "http://evil.test").send().await.unwrap();
+        let refused = client().get(format!("http://127.0.0.1:{port}/api/data-source")).header("Origin", "http://evil.test").send().await.unwrap();
         assert_eq!(refused.status(), 403);
         stop.cancel();
         std::fs::remove_dir_all(&dir).ok();
@@ -1456,7 +1488,7 @@ mod tests {
     #[tokio::test]
     async fn watchlists_are_one_document_saved_and_loaded_over_http() {
         let (port, _state, stop) = start().await;
-        let client = reqwest::Client::new();
+        let client = client();
         let origin = format!("http://127.0.0.1:{port}");
         let url = format!("http://127.0.0.1:{port}/api/watchlists");
         assert_eq!(client.get(&url).header("Origin", &origin).send().await.unwrap().status(), 204);
@@ -1473,7 +1505,7 @@ mod tests {
     #[tokio::test]
     async fn saved_screens_are_one_document_saved_and_loaded_over_http_apart_from_the_watchlists() {
         let (port, _state, stop) = start().await;
-        let client = reqwest::Client::new();
+        let client = client();
         let origin = format!("http://127.0.0.1:{port}");
         let url = format!("http://127.0.0.1:{port}/api/screens");
         assert_eq!(client.get(&url).header("Origin", &origin).send().await.unwrap().status(), 204);
@@ -1491,7 +1523,7 @@ mod tests {
     #[tokio::test]
     async fn saved_formulas_are_one_document_apart_from_the_screens_and_the_watchlists() {
         let (port, _state, stop) = start().await;
-        let client = reqwest::Client::new();
+        let client = client();
         let origin = format!("http://127.0.0.1:{port}");
         let url = format!("http://127.0.0.1:{port}/api/formulas");
         assert_eq!(client.get(&url).header("Origin", &origin).send().await.unwrap().status(), 204);
@@ -1507,7 +1539,7 @@ mod tests {
     #[tokio::test]
     async fn saved_strategies_are_one_document_apart_from_the_formulas() {
         let (port, _state, stop) = start().await;
-        let client = reqwest::Client::new();
+        let client = client();
         let origin = format!("http://127.0.0.1:{port}");
         let url = format!("http://127.0.0.1:{port}/api/strategies");
         assert_eq!(client.get(&url).header("Origin", &origin).send().await.unwrap().status(), 204);
@@ -1522,7 +1554,7 @@ mod tests {
     #[tokio::test]
     async fn the_indicator_routes_refuse_a_foreign_page_a_file_not_switched_on_and_a_bad_name() {
         let (port, _state, stop) = start().await;
-        let client = reqwest::Client::new();
+        let client = client();
         let origin = format!("http://127.0.0.1:{port}");
         let base = format!("http://127.0.0.1:{port}/api/pyind");
         let sha = "a".repeat(64);
@@ -1562,7 +1594,7 @@ mod tests {
     #[tokio::test]
     async fn drawings_are_one_document_per_symbol_saved_and_loaded_over_http() {
         let (port, _state, stop) = start().await;
-        let client = reqwest::Client::new();
+        let client = client();
         let origin = format!("http://127.0.0.1:{port}");
         let url = |s: &str| format!("http://127.0.0.1:{port}/api/drawings/{s}");
         assert_eq!(client.get(url("SBIN")).header("Origin", &origin).send().await.unwrap().status(), 204);
@@ -1584,7 +1616,7 @@ mod tests {
     #[tokio::test]
     async fn the_notebook_is_one_document_saved_and_loaded_over_http() {
         let (port, _state, stop) = start().await;
-        let client = reqwest::Client::new();
+        let client = client();
         let origin = format!("http://127.0.0.1:{port}");
         let url = format!("http://127.0.0.1:{port}/api/notebook");
         assert_eq!(client.get(&url).header("Origin", &origin).send().await.unwrap().status(), 204); // none written yet is not an error
@@ -1602,7 +1634,7 @@ mod tests {
     #[tokio::test]
     async fn a_company_fetch_is_started_by_post_and_reports_its_state() {
         let (port, _state, stop) = start().await;
-        let client = reqwest::Client::new();
+        let client = client();
         let origin = format!("http://127.0.0.1:{port}");
         let base = format!("http://127.0.0.1:{port}/api/fund-fetch");
         let idle: serde_json::Value = client.get(&base).send().await.unwrap().json().await.unwrap();
@@ -1626,7 +1658,7 @@ mod tests {
     #[tokio::test]
     async fn search_refuses_an_over_long_query_and_says_so_when_there_is_no_warehouse() {
         let (port, _state, stop) = start().await;
-        let client = reqwest::Client::new();
+        let client = client();
         let base = format!("http://127.0.0.1:{port}/api/search");
         assert_eq!(client.get(format!("{base}?q={}", "a".repeat(80))).send().await.unwrap().status(), 400);
         assert_eq!(client.get(format!("{base}?q=tata")).send().await.unwrap().status(), 503); // the test has no warehouse
@@ -1636,7 +1668,7 @@ mod tests {
     #[tokio::test]
     async fn indices_are_unavailable_until_a_snapshot_exists_and_then_served() {
         let (port, state, stop) = start().await;
-        let client = reqwest::Client::new();
+        let client = client();
         let url = format!("http://127.0.0.1:{port}/api/indices");
         assert_eq!(client.get(&url).send().await.unwrap().status(), 503);
         state.indices.set(crate::indices::Snapshot { as_of: "16-Oct-2026 15:30".into(), rows: vec![] });
@@ -1648,7 +1680,7 @@ mod tests {
     #[tokio::test]
     async fn analysis_and_verdict_routes_validate_and_report() {
         let (port, _state, stop) = start().await;
-        let client = reqwest::Client::new();
+        let client = client();
         let origin = format!("http://127.0.0.1:{port}");
         let base = format!("http://127.0.0.1:{port}/api");
         assert_eq!(client.get(format!("{base}/analysis?symbol=a;b")).send().await.unwrap().status(), 400);
@@ -1664,7 +1696,7 @@ mod tests {
     #[tokio::test]
     async fn raw_bars_are_asked_for_with_adj_zero_and_say_so() {
         let (port, _state, stop) = start().await;
-        let client = reqwest::Client::new();
+        let client = client();
         let base = format!("http://127.0.0.1:{port}/api/bars?symbol=SBIN&tf=1D");
         let raw: serde_json::Value = client.get(format!("{base}&adj=0")).send().await.unwrap().json().await.unwrap();
         assert_eq!(raw["source"], "warehouse, raw"); // no warehouse in this test, so no bars, but the raw path was taken
@@ -1676,7 +1708,7 @@ mod tests {
     #[tokio::test]
     async fn the_calendar_route_refuses_bad_dates_and_reports_a_missing_warehouse() {
         let (port, _state, stop) = start().await;
-        let client = reqwest::Client::new();
+        let client = client();
         let base = format!("http://127.0.0.1:{port}/api/calendar");
         assert_eq!(client.get(format!("{base}?from=2026-13-01&to=2026-12-01")).send().await.unwrap().status(), 400);
         assert_eq!(client.get(format!("{base}?from=2026-10-20&to=2026-10-19")).send().await.unwrap().status(), 400);
@@ -1689,7 +1721,7 @@ mod tests {
     #[tokio::test]
     async fn the_derivatives_routes_wait_for_the_list_then_answer_and_refuse_bad_input() {
         let (port, state, stop) = start().await;
-        let client = reqwest::Client::new();
+        let client = client();
         let base = format!("http://127.0.0.1:{port}/api/derivs");
         assert_eq!(client.get(format!("{base}/underlyings")).send().await.unwrap().status(), 503); // still loading
         let rows = serde_json::json!([
@@ -1728,7 +1760,7 @@ mod tests {
     async fn the_derivative_quotes_route_says_when_there_is_no_stream_and_otherwise_marks_contracts_wanted_and_answers_what_the_stream_said() {
         // no broker stream (the fake feed): live false, nothing marked wanted
         let (port, state, stop) = start().await;
-        let client = reqwest::Client::new();
+        let client = client();
         let base = format!("http://127.0.0.1:{port}/api/derivs/quotes");
         let body: serde_json::Value = client.get(format!("{base}?tokens=NFO:777")).send().await.unwrap().json().await.unwrap();
         assert_eq!(body["live"], false);
@@ -1758,7 +1790,7 @@ mod tests {
     #[tokio::test]
     async fn the_derivative_quotes_route_carries_the_receipt_book_and_trade_times_and_the_servers_clock_and_does_not_make_a_repeat_newer() {
         let (port, state, stop) = start_with(true).await;
-        let client = reqwest::Client::new();
+        let client = client();
         let base = format!("http://127.0.0.1:{port}/api/derivs/quotes");
         let body: serde_json::Value = client.get(format!("{base}?tokens=NFO:778")).send().await.unwrap().json().await.unwrap();
         assert!(body["now"].as_i64().unwrap() > 1_700_000_000_000, "the server's own clock, so the page can measure ages in it: {body}");
@@ -1777,7 +1809,7 @@ mod tests {
         use crate::angel::decode::{decode, test_packet_on, with_sequence, with_trade_time};
         use crate::deriv_quotes::DerivQuote;
         let (port, state, stop) = start_with(true).await;
-        let client = reqwest::Client::new();
+        let client = client();
         let base = format!("http://127.0.0.1:{port}/api/derivs/quotes");
         let _ = client.get(format!("{base}?tokens=NFO:779")).send().await.unwrap(); // marks the contract wanted
         let packet = |ms: i64, trade_raw: i64, seq: i64, last: i64| {
@@ -1847,6 +1879,7 @@ mod tests {
             .uri("/api/pyind/run")
             .header("host", format!("127.0.0.1:{port}"))
             .header("origin", format!("http://127.0.0.1:{port}"))
+            .header(TOKEN_HEADER, TEST_TOKEN)
             .header("content-type", "application/json")
             .body(body)
             .unwrap();
@@ -1916,7 +1949,7 @@ mod tests {
     #[tokio::test]
     async fn a_three_megabyte_indicator_request_reaches_the_handler_over_a_real_connection() {
         let (port, _state, stop) = start().await;
-        let reply = reqwest::Client::new().post(format!("http://127.0.0.1:{port}/api/pyind/run")).header("Origin", format!("http://127.0.0.1:{port}")).header("content-type", "application/json").body(run_body(3 * 1024 * 1024)).send().await.expect("a body the server reads to the end is answered");
+        let reply = client().post(format!("http://127.0.0.1:{port}/api/pyind/run")).header("Origin", format!("http://127.0.0.1:{port}")).header("content-type", "application/json").body(run_body(3 * 1024 * 1024)).send().await.expect("a body the server reads to the end is answered");
         let status = reply.status();
         let body = reply.bytes().await.unwrap();
         reached_the_handler(status, &body, "3 MB over a socket");
@@ -1926,7 +1959,7 @@ mod tests {
     #[tokio::test]
     async fn fundamentals_routes_validate_and_report() {
         let (port, _state, stop) = start().await;
-        let client = reqwest::Client::new();
+        let client = client();
         let base = format!("http://127.0.0.1:{port}/api");
         assert_eq!(client.get(format!("{base}/fund/a;b")).send().await.unwrap().status(), 400);
         assert_eq!(client.get(format!("{base}/fund/TCS?basis=both")).send().await.unwrap().status(), 400);
@@ -1987,7 +2020,7 @@ mod tests {
     #[tokio::test]
     async fn the_status_api_checks_origin_and_host() {
         let (port, _state, stop) = start().await;
-        let client = reqwest::Client::new();
+        let client = client();
         let url = format!("http://127.0.0.1:{port}/api/status");
         let ok = client.get(&url).send().await.unwrap();
         assert_eq!(ok.status(), 200);
@@ -2002,7 +2035,7 @@ mod tests {
     #[tokio::test]
     async fn an_override_without_an_operator_or_a_reason_is_refused_before_anything_else_is_looked_at() {
         let (port, _state, stop) = start().await;
-        let client = reqwest::Client::new();
+        let client = client();
         let origin = format!("http://127.0.0.1:{port}");
         let url = format!("http://127.0.0.1:{port}/api/work/resolve");
         let post = |body: serde_json::Value| { let (c, u, o) = (client.clone(), url.clone(), origin.clone()); async move { c.post(u).header("Origin", o).json(&body).send().await.unwrap().status() } };
@@ -2033,7 +2066,7 @@ mod tests {
     async fn the_work_status_says_what_kind_of_work_each_job_was_and_totals_each_kind() {
         let (port, _state, stop) = start().await;
         let origin = format!("http://127.0.0.1:{port}");
-        let client = reqwest::Client::new();
+        let client = client();
         let _ = client.post(format!("http://127.0.0.1:{port}/api/analyse")).header("Origin", &origin).json(&serde_json::json!({"query": "SECRET-QUERY-77"})).send().await.unwrap();
         let _ = client.post(format!("http://127.0.0.1:{port}/api/backtest")).header("Origin", &origin).json(&serde_json::json!({"symbol": "SBIN"})).send().await.unwrap();
         let work = get_json(port, "/api/work").await;
@@ -2070,7 +2103,7 @@ for line in sys.stdin:
         analyse.warm().await;
         let (port, _state, stop) = start_full(PathBuf::from("no/such.duckdb"), false, Arc::new(|_s| Box::pin(async { None })), analyse).await;
         let origin = format!("http://127.0.0.1:{port}");
-        let impatient = reqwest::Client::builder().timeout(Duration::from_millis(500)).build().unwrap();
+        let impatient = reqwest::Client::builder().default_headers(token_headers()).timeout(Duration::from_millis(500)).build().unwrap();
         let gone = impatient.post(format!("http://127.0.0.1:{port}/api/analyse")).header("Origin", &origin).json(&serde_json::json!({"query": "TCS"})).send().await;
         assert_eq!(gone.is_err(), true, "the client gave up before the 1.5 s answer");
         tokio::time::sleep(Duration::from_millis(2_500)).await; // the analysis is read-only: it finishes, and its result is discarded
@@ -2079,7 +2112,7 @@ for line in sys.stdin:
         assert_eq!((job["state"].as_str(), job["abandoned"].as_bool(), job["child"].as_u64()), (Some("done"), Some(true), Some(1)), "the job ran to the end and is marked abandoned: {pool}");
         assert_eq!(pool["totals"]["cancelled"], 0, "{pool}");
         // the same child serves the next request: it was not restarted
-        let r = reqwest::Client::new().post(format!("http://127.0.0.1:{port}/api/analyse")).header("Origin", &origin).json(&serde_json::json!({"query": "INFY"})).send().await.unwrap();
+        let r = client().post(format!("http://127.0.0.1:{port}/api/analyse")).header("Origin", &origin).json(&serde_json::json!({"query": "INFY"})).send().await.unwrap();
         assert_eq!(r.status(), 200);
         assert_eq!(analyse_pool(port).await["recent"][0]["child"], 1, "no new child was started");
         stop.cancel();
@@ -2091,9 +2124,9 @@ for line in sys.stdin:
         analyse.warm().await;
         let (port, _state, stop) = start_full(PathBuf::from("no/such.duckdb"), false, Arc::new(|_s| Box::pin(async { None })), analyse).await;
         let origin = format!("http://127.0.0.1:{port}");
-        let first = tokio::spawn({ let (o, p) = (origin.clone(), port); async move { reqwest::Client::new().post(format!("http://127.0.0.1:{p}/api/analyse")).header("Origin", o).json(&serde_json::json!({"query": "AAA"})).send().await.unwrap().status() } });
+        let first = tokio::spawn({ let (o, p) = (origin.clone(), port); async move { client().post(format!("http://127.0.0.1:{p}/api/analyse")).header("Origin", o).json(&serde_json::json!({"query": "AAA"})).send().await.unwrap().status() } });
         tokio::time::sleep(Duration::from_millis(300)).await; // it is running; the next one waits
-        let impatient = reqwest::Client::builder().timeout(Duration::from_millis(500)).build().unwrap();
+        let impatient = reqwest::Client::builder().default_headers(token_headers()).timeout(Duration::from_millis(500)).build().unwrap();
         let gone = impatient.post(format!("http://127.0.0.1:{port}/api/analyse")).header("Origin", &origin).json(&serde_json::json!({"query": "BBB"})).send().await;
         assert_eq!(gone.is_err(), true);
         assert_eq!(first.await.unwrap(), 200, "the running analysis finished normally");
@@ -2106,7 +2139,7 @@ for line in sys.stdin:
     #[tokio::test]
     async fn acknowledging_recovery_when_nothing_is_blocked_is_refused_and_a_bad_action_is_still_a_bad_request() {
         let (port, _state, stop) = start().await;
-        let client = reqwest::Client::new();
+        let client = client();
         let origin = format!("http://127.0.0.1:{port}");
         let url = format!("http://127.0.0.1:{port}/api/work/resolve");
         let post = |body: serde_json::Value| { let (c, u, o) = (client.clone(), url.clone(), origin.clone()); async move { c.post(u).header("Origin", o).json(&body).send().await.unwrap().status() } };
@@ -2116,6 +2149,163 @@ for line in sys.stdin:
         let body: serde_json::Value = reply.json().await.unwrap();
         assert_eq!(body["reason"], "not_blocked", "it is refused as nothing being blocked (a retry of a held worker would say it holds none): {body}");
         assert_eq!(post(serde_json::json!({"pool": "analyse", "job": 0, "action": "forget", "operator": "asha", "reason": "looked"})).await, 400);
+        stop.cancel();
+    }
+
+    // ---- which routes need the launch token ----
+    /// Every `/api/` route of the router, with a concrete path for it and whether reading it is public. A new route must be added here on purpose.
+    const ROUTES: &[(&str, &str, bool)] = &[
+        ("/api/status", "/api/status", true),
+        ("/api/derivs/underlyings", "/api/derivs/underlyings", true),
+        ("/api/derivs/expiries", "/api/derivs/expiries", true),
+        ("/api/derivs/chain", "/api/derivs/chain", true),
+        ("/api/derivs/futures", "/api/derivs/futures", true),
+        ("/api/derivs/quotes", "/api/derivs/quotes", true),
+        ("/api/fund/:symbol/export", "/api/fund/SBIN/export", true),
+        ("/api/jobs", "/api/jobs", false),
+        ("/api/bars", "/api/bars", false),
+        ("/api/data-source", "/api/data-source", false),
+        ("/api/analysis", "/api/analysis", false),
+        ("/api/known", "/api/known", false),
+        ("/api/screen", "/api/screen", false),
+        ("/api/calendar", "/api/calendar", false),
+        ("/api/indices", "/api/indices", false),
+        ("/api/search", "/api/search", false),
+        ("/api/watchlists", "/api/watchlists", false),
+        ("/api/screens", "/api/screens", false),
+        ("/api/formulas", "/api/formulas", false),
+        ("/api/strategies", "/api/strategies", false),
+        ("/api/pyind", "/api/pyind", false),
+        ("/api/pyind/enable", "/api/pyind/enable", false),
+        ("/api/pyind/disable", "/api/pyind/disable", false),
+        ("/api/pyind/run", "/api/pyind/run", false),
+        ("/api/drawings/:symbol", "/api/drawings/SBIN", false),
+        ("/api/analyse", "/api/analyse", false),
+        ("/api/backtest", "/api/backtest", false),
+        ("/api/work", "/api/work", false),
+        ("/api/work/resolve", "/api/work/resolve", false),
+        ("/api/fund-status", "/api/fund-status", false),
+        ("/api/fund-fetch", "/api/fund-fetch", false),
+        ("/api/fund-fetch/:symbol", "/api/fund-fetch/SBIN", false),
+        ("/api/fund/:symbol", "/api/fund/SBIN", false),
+        ("/api/valuation/:symbol", "/api/valuation/SBIN", false),
+        ("/api/flow/board", "/api/flow/board", false),
+        ("/api/portfolio", "/api/portfolio", false),
+        ("/api/chart/explain", "/api/chart/explain", false),
+        ("/api/sentiment/:symbol", "/api/sentiment/SBIN", false),
+        ("/api/ipo", "/api/ipo", false),
+        ("/api/forensic", "/api/forensic", false),
+        ("/api/notebook", "/api/notebook", false),
+        ("/api/verdict-job", "/api/verdict-job", false),
+        ("/api/verdict/:symbol", "/api/verdict/SBIN", false),
+        ("/api/layouts", "/api/layouts", false),
+        ("/api/layouts/:name", "/api/layouts/Mine", false),
+    ];
+
+    #[test]
+    fn access_table_has_three_public_reads_and_everything_else_private() {
+        for path in ["/api/status", "/api/derivs/chain", "/api/fund/SBIN/export"] {
+            assert_eq!(access(&Method::GET, path), Access::Public, "GET {path}");
+            assert_eq!(access(&Method::HEAD, path), Access::Public, "HEAD {path}");
+            for method in [Method::POST, Method::PUT, Method::DELETE, Method::PATCH, Method::OPTIONS] {
+                assert_eq!(access(&method, path), Access::Private, "{method} {path}");
+            }
+        }
+        for path in ["/api/statusx", "/api/status/", "/api/derivs", "/api/derivsx/chain", "/api/fund/SBIN", "/api/fund/export", "/api/fund//export", "/api/fund/SBIN/export/x", "/api/fund/A/B/export",
+            "/api/portfolio", "/api/jobs", "/api/layouts", "/api/models/status", "/api/models/keys/openai"] {
+            assert_eq!(access(&Method::GET, path), Access::Private, "GET {path}");
+        }
+        assert_eq!(access(&Method::POST, "/api/backtest"), Access::Private);
+        assert_eq!(access(&Method::PUT, "/api/watchlists"), Access::Private);
+        for path in ["/", "/index.html", "/assets/x.js", "/ws"] {
+            assert_eq!(access(&Method::GET, path), Access::Public, "outside /api/: {path}");
+        }
+    }
+
+    #[test]
+    fn every_route_in_the_router_is_classified() {
+        let code = include_str!("server.rs").split("mod tests {").next().unwrap();
+        let found: Vec<&str> = code.split(".route(\"").skip(1).map(|r| r.split('"').next().unwrap()).collect();
+        assert_eq!(code.matches(".route(").count(), found.len(), "a route whose path is not a literal on its line cannot be checked");
+        assert_eq!(code.matches(".nest(").count() + code.matches(".nest_service(").count() + code.matches(".merge(").count(), 0, "routes added some other way cannot be checked");
+        let api: std::collections::BTreeSet<&str> = found.iter().copied().filter(|p| p.starts_with("/api")).collect();
+        let listed: std::collections::BTreeSet<&str> = ROUTES.iter().map(|r| r.0).collect();
+        assert_eq!(api, listed, "classify each new route in ROUTES");
+        for (pattern, concrete, public) in ROUTES {
+            assert_eq!(access(&Method::GET, concrete) == Access::Public, *public, "{pattern}");
+        }
+    }
+
+    #[tokio::test]
+    async fn every_private_route_refuses_every_method_without_the_token() {
+        let (source, calls) = counting(HelperResult::Output(GOOD.as_bytes().to_vec()), Duration::ZERO);
+        let (port, state, stop) = start_portfolio(source).await;
+        let plain = reqwest::Client::new();
+        for (_, path, public) in ROUTES.iter().chain([("", "/api/nope", false), ("", "/api/models/keys/openai", false)].iter()) {
+            for method in [Method::GET, Method::POST, Method::PUT, Method::DELETE] {
+                if *public && method == Method::GET {
+                    continue;
+                }
+                let r = plain.request(method.clone(), format!("http://127.0.0.1:{port}{path}")).header("content-type", "application/json").body("{}").send().await.unwrap();
+                assert_eq!(r.status(), 403, "{method} {path}");
+                let body = r.text().await.unwrap();
+                assert!(!body.contains(state.token.as_str()), "{method} {path}");
+                let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(v, serde_json::json!({"error": "launch token missing or wrong", "code": "token", "hint": "reload the page"}), "{method} {path}");
+            }
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "a refused request never reaches the broker");
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn private_routes_refuse_a_request_without_the_token_and_serve_one_with_it() {
+        let (source, _calls) = counting(HelperResult::Output(GOOD.as_bytes().to_vec()), Duration::ZERO);
+        let (port, _state, stop) = start_portfolio(source).await;
+        let plain = reqwest::Client::new();
+        for (method, path) in [(Method::GET, "/api/portfolio"), (Method::GET, "/api/jobs"), (Method::PUT, "/api/watchlists"), (Method::GET, "/api/layouts")] {
+            let ask = || plain.request(method.clone(), format!("http://127.0.0.1:{port}{path}")).header("Origin", format!("http://127.0.0.1:{port}")).body(r#"{"version":1,"lists":[]}"#);
+            let none = ask().send().await.unwrap();
+            assert_eq!(none.status(), 403, "{path}");
+            assert_eq!(none.json::<serde_json::Value>().await.unwrap()["code"], "token", "{path}");
+            let wrong = "f".repeat(64);
+            assert_eq!(ask().header(TOKEN_HEADER, wrong).send().await.unwrap().status(), 403, "{path}");
+            assert_ne!(with_token(ask()).send().await.unwrap().status(), 403, "{path}");
+        }
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn portfolio_route_is_refused_without_the_token() {
+        let (source, calls) = counting(HelperResult::Output(GOOD.as_bytes().to_vec()), Duration::ZERO);
+        let (port, _state, stop) = start_portfolio(source).await;
+        let r = reqwest::get(format!("http://127.0.0.1:{port}/api/portfolio")).await.unwrap();
+        assert_eq!(r.status(), 403);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn public_reads_need_no_token() {
+        let (port, _state, stop) = start().await;
+        let plain = reqwest::Client::new();
+        assert_eq!(plain.get(format!("http://127.0.0.1:{port}/api/status")).send().await.unwrap().status(), 200);
+        assert_eq!(plain.head(format!("http://127.0.0.1:{port}/api/status")).send().await.unwrap().status(), 200);
+        for path in ["/api/derivs/underlyings", "/api/fund/SBIN/export"] {
+            assert_ne!(plain.get(format!("http://127.0.0.1:{port}{path}")).send().await.unwrap().status(), 403, "{path}");
+        }
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_foreign_origin_is_refused_even_with_the_token() {
+        let (port, _state, stop) = start().await;
+        let url = format!("http://127.0.0.1:{port}/api/backtest");
+        let post = || with_token(reqwest::Client::new().post(&url)).json(&serde_json::json!({"symbol": "SBIN"}));
+        let r = post().header("Origin", "http://evil.test").send().await.unwrap();
+        assert_eq!(r.status(), 403);
+        assert_eq!(r.text().await.unwrap(), "", "the Origin refusal, not the token's");
+        assert_eq!(post().header("Sec-Fetch-Site", "cross-site").send().await.unwrap().status(), 403);
         stop.cancel();
     }
 
@@ -2163,7 +2353,7 @@ for line in sys.stdin:
     async fn the_page_is_refused_to_a_foreign_host_and_never_carries_the_token() {
         let (port, state, stop) = start().await;
         for path in ["/", "/index.html"] {
-            let r = reqwest::Client::new().get(format!("http://127.0.0.1:{port}{path}")).header("Host", format!("evil.test:{port}")).send().await.unwrap();
+            let r = client().get(format!("http://127.0.0.1:{port}{path}")).header("Host", format!("evil.test:{port}")).send().await.unwrap();
             assert_eq!(r.status(), 403, "{path}");
             assert!(!r.text().await.unwrap().contains(state.token.as_str()), "{path}");
         }
@@ -2221,14 +2411,14 @@ for line in sys.stdin:
     }
 
     async fn get_portfolio(port: u16) -> reqwest::Response {
-        reqwest::Client::new().get(format!("http://127.0.0.1:{port}/api/portfolio")).header("Origin", format!("http://127.0.0.1:{port}")).send().await.unwrap()
+        client().get(format!("http://127.0.0.1:{port}/api/portfolio")).header("Origin", format!("http://127.0.0.1:{port}")).send().await.unwrap()
     }
 
     #[tokio::test]
     async fn portfolio_route_is_refused_for_a_foreign_origin() {
         let (source, calls) = counting(HelperResult::Output(GOOD.as_bytes().to_vec()), Duration::ZERO);
         let (port, _state, stop) = start_portfolio(source).await;
-        let r = reqwest::Client::new().get(format!("http://127.0.0.1:{port}/api/portfolio")).header("Origin", "http://evil.example").send().await.unwrap();
+        let r = client().get(format!("http://127.0.0.1:{port}/api/portfolio")).header("Origin", "http://evil.example").send().await.unwrap();
         assert_eq!(r.status(), 403);
         assert_eq!(calls.load(Ordering::SeqCst), 0, "a refused request never reaches the broker");
         stop.cancel();
