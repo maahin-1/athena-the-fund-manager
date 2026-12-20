@@ -1,0 +1,257 @@
+"""The chat's tool loop.
+
+Each model call is one step, at most ``MAX_STEPS`` for a message, a confirm included. A tool runs only when a step
+names it in the fixed form and the policy offers it; anything that changes state or spends model calls ends the turn
+with a card and runs after a click. A paper order token is taken out of the preview before the model, the history or
+the page can see it, and is kept only with the card that sends it.
+"""
+from __future__ import annotations
+
+import json
+import secrets
+from collections.abc import Callable
+from dataclasses import asdict, dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Literal
+
+from athena.agent import schema, t_trade, tools
+from athena.agent.envelope import dumps, fail
+from athena.chat import history, policy, protocol
+from athena.chat.history import CHAT_DIR, ChatSettings, Entry, Pending
+from athena.contracts import AthenaError
+from athena.llm.budget import BudgetExceeded, BudgetUnavailable, Meter
+from athena.llm.router import ChatClient, build_router
+
+Emit = Callable[[dict], None]
+
+CEILING = "The monthly model ceiling is reached; see athena models status."
+NO_MODEL = "No model is set up for the chat. Add a provider key or a coding agent in Settings."
+NO_FREE_MODELS = " With broker tools on, free models are left out unless you allow them in Settings."
+NO_ANSWER = "No model answered. Check the models in Settings, or run athena models status."
+STEP_LIMIT = f"I stopped at the step limit ({protocol.MAX_STEPS} steps) before finishing. Send a message to carry on."
+NO_CARD = "That card is no longer waiting: it has run, was dismissed or has expired. Ask again."
+EMPTY = "The model gave an empty answer."
+TOKEN_KEPT = "token kept for the confirm card"
+_LINE_CHARS = 500
+_NAME_CHARS = 60
+_TITLES = {
+    "analyse": "Run a fresh analysis?",
+    "verdict": "Make a new verdict?",
+    "backtest": "Run a backtest?",
+    "trade_cancel": "Cancel this order?",
+    "trade_kill": "Switch trading off and cancel open orders?",
+}
+_PAPER_TITLE = "Place this paper order?"
+
+
+@dataclass(frozen=True)
+class Card:
+    id: str
+    kind: str
+    tool: str
+    title: str
+    lines: list[str]
+
+
+@dataclass(frozen=True)
+class TurnResult:
+    reply: str | None
+    card: Card | None
+    disclaimer: bool
+    steps: int  # model calls made in this turn
+    stopped: str | None  # why it ended early: "steps", "ceiling", "no_model", "error" or "expired"
+
+
+class _NoModel(AthenaError):
+    """No router could be built for the chat."""
+
+
+class _LazyChat:
+    """The chat's model, built when it is first asked: a dismissed card needs none."""
+
+    name = "chat"
+
+    def __init__(self, settings: ChatSettings):
+        self._settings = settings
+        self._client: ChatClient | None = None
+
+    def complete(self, system: str, user: str) -> str:
+        if self._client is None:
+            try:
+                router = build_router(meter=Meter(), cache=None, private=self._settings.broker_tools,
+                                      allow_free_private=self._settings.allow_free_private)
+                self._client = router.client_for("chat")
+            except AthenaError as exc:
+                raise _NoModel(str(exc)) from None
+        return self._client.complete(system, user)
+
+
+def chat_llm(settings: ChatSettings) -> ChatClient:
+    """The metered, uncached ``chat`` role; with broker tools on, routed as private."""
+    return _LazyChat(settings)
+
+
+class _Turn:
+    def __init__(self, llm: ChatClient, call: Callable[[str, dict], dict], settings: ChatSettings, root: Path, emit: Emit,
+                 now: Callable[[], datetime]):
+        self.llm, self.call, self.settings, self.root, self.emit, self.now = llm, call, settings, root, emit, now
+        entries = history.today(root, now())[0]
+        if settings.broker_tools:
+            self.entries = entries
+        else:  # not routed as private: nothing a broker tool returned, or a reply made from it, is sent again
+            self.entries = [entry for entry in entries if entry.role == "user" or not entry.private]
+        self.private = settings.broker_tools and any(entry.private for entry in entries)
+        # a rating anywhere in what the model is shown can be repeated, so the reply carries the notice
+        self.disclaimer = any(entry.disclaimer for entry in self.entries)
+        self.steps = 0
+        self.notes: list[str] = []  # said under whatever reply ends the turn
+
+    def add(self, role: str, text: str, **fields: object) -> None:
+        entry = history.cleaned(Entry(at=self.now().isoformat(), role=role, text=text,  # type: ignore[arg-type]
+                                      private=self.private and role != "user", **fields))
+        history.append(entry, self.root)
+        self.entries.append(entry)
+
+    def step(self, n: int, tool: str | None, said: str) -> None:
+        self.emit({"event": "step", "n": n, "tool": None if tool is None else tools.redact(tool)[:_NAME_CHARS], "say": tools.redact(said)})
+
+    def done(self, reply: str, stopped: str | None = None) -> TurnResult:
+        text = "\n\n".join([tools.redact(reply).strip() or EMPTY, *self.notes])
+        self.add("assistant", text, disclaimer=self.disclaimer)
+        return TurnResult(text, None, self.disclaimer, self.steps, stopped)
+
+    def ask(self, kind: Literal["tool", "paper_order"], tool: str, args: dict, title: str, lines: list[str], steps_left: int,
+            secret: str | None = None) -> TurnResult:
+        """End the turn with a card."""
+        card = Card(secrets.token_hex(8), kind, tool, title, [tools.redact(line)[:_LINE_CHARS] for line in lines])
+        history.save_pending(Pending(card.id, kind, tool, args, steps_left, self.now().isoformat(), secret), self.root)
+        self.add("card", card.title, tool=tool, args=args, card=asdict(card), disclaimer=self.disclaimer)
+        return TurnResult(None, card, self.disclaimer, self.steps, None)
+
+    def refusal(self, name: str, args: dict) -> dict | None:
+        """Why the chat will not run this call; None when it may."""
+        if not policy.is_offered(name, self.settings.broker_tools):
+            return fail(f"{name[:_NAME_CHARS]} is not available in the chat", "use one of the listed tools")
+        return schema.unknown_arguments(name, args)
+
+    def record(self, name: str, args: dict, result: dict, secret: str | None = None) -> None:
+        """Keep a tool's answer for the model and the page, without ``secret`` wherever it turns up."""
+        rated = bool(result.get("disclaimer"))
+        if rated:  # first, so that a long result that is cut for the model keeps it
+            result = {"disclaimer": result["disclaimer"], **result}
+            self.disclaimer = True
+        rule = policy.RULES.get(name)
+        if self.settings.broker_tools and rule is not None and (rule.broker or name == "trade_confirm"):
+            self.private = True
+        text = dumps(result)
+        if secret:
+            text = text.replace(secret, TOKEN_KEPT)
+        self.add("tool", text, tool=name[:_NAME_CHARS], args=args or None, ok=result.get("ok") is True, disclaimer=rated)
+
+    def preview(self, args: dict, result: dict, steps_left: int) -> TurnResult | None:
+        """``trade_preview``: the token leaves the answer here. In paper mode an order that passed becomes a card."""
+        data = result.get("data")
+        if not isinstance(data, dict):
+            self.record("trade_preview", args, result)
+            return None
+        data = dict(data)
+        token = data.pop("token", None)
+        token = token if isinstance(token, str) and token else None
+        lines = [str(line) for line in data.get("lines") or []]
+        if token:
+            lines = [TOKEN_KEPT if token in line else line for line in lines]
+        data["lines"] = lines
+        self.record("trade_preview", args, {**result, "data": data}, secret=token)
+        if data.get("mode") == t_trade.LIVE_MODE and t_trade.CONFIRM_AT_CONSOLE not in self.notes:
+            self.notes.append(t_trade.CONFIRM_AT_CONSOLE)
+        if not (token and data.get("mode") == t_trade.PAPER_MODE and data.get("ok_to_send") is True):
+            return None
+        shown = [line for line in lines if line != TOKEN_KEPT]
+        return self.ask("paper_order", "trade_confirm", args, _PAPER_TITLE, [*shown, *_argument_lines({"reason": args.get("reason")})],
+                        steps_left, secret=token)
+
+    def run(self, budget: int, used: int = 0, done: str = "") -> TurnResult:
+        """Ask the model for steps until it replies, a card is needed or ``budget`` model calls are made.
+
+        ``used`` is the number of steps the message took before a click, for the page's count; ``done`` says what a click
+        has just run, and leads a reply that reports a failure to carry on.
+        """
+        offered = policy.offered(self.settings.broker_tools)
+        system = protocol.build_system(offered)
+        while self.steps < budget:
+            try:
+                answer = self.llm.complete(system, protocol.build_user(self.entries))
+            except (BudgetExceeded, BudgetUnavailable):
+                return self.done(done + CEILING, "ceiling")
+            except _NoModel:
+                return self.done(done + NO_MODEL + (NO_FREE_MODELS if self.settings.broker_tools else ""), "no_model")
+            except AthenaError:
+                return self.done(done + NO_ANSWER, "error")
+            self.steps += 1
+            step = protocol.parse_step(answer)
+            if isinstance(step, protocol.Reply):
+                self.step(used + self.steps, None, "")
+                return self.done(step.text)
+            name, args = step.tool, {key: value for key, value in step.args.items() if value is not None}
+            self.step(used + self.steps, name, step.say)
+            refused = self.refusal(name, args)
+            if refused is not None:
+                self.record(name, args, refused)
+            elif policy.needs_confirm(name, args):
+                lines = [schema.describe(tools.REGISTRY[name]), *_argument_lines(args)]
+                return self.ask("tool", name, args, _TITLES.get(name, f"Run {name}?"), lines, budget - self.steps)
+            elif name == "trade_preview":
+                card = self.preview(args, self.call(name, args), budget - self.steps)
+                if card is not None:
+                    return card
+            else:
+                self.record(name, args, self.call(name, args))
+        return self.done(done + STEP_LIMIT, "steps")
+
+
+def _argument_lines(args: dict) -> list[str]:
+    """One line per argument, as JSON, so that a value with a line break cannot look like another argument."""
+    return [f"{key}: {json.dumps(value, default=str)}" for key, value in args.items()]
+
+
+def run_message(text: str, *, llm: ChatClient, call: Callable[[str, dict], dict] = tools.call, settings: ChatSettings,
+                root: Path = CHAT_DIR, emit: Emit, now: Callable[[], datetime]) -> TurnResult:
+    """One message from the user."""
+    turn = _Turn(llm, call, settings, root, emit, now)
+    turn.add("user", tools.redact(text.strip())[:protocol.MESSAGE_CHARS])
+    return turn.run(protocol.MAX_STEPS)
+
+
+def run_confirmed(action_id: str, decision: Literal["run", "dismiss"], *, llm: ChatClient,
+                  call: Callable[[str, dict], dict] = tools.call, settings: ChatSettings, root: Path = CHAT_DIR, emit: Emit,
+                  now: Callable[[], datetime]) -> TurnResult:
+    """The user's click on a card. Only ``"run"`` runs anything; a dismissal calls no model."""
+    turn = _Turn(llm, call, settings, root, emit, now)
+    card = history.take_pending(action_id, root, now())
+    if card is None:
+        return turn.done(NO_CARD, "expired")
+    paper = card.kind == "paper_order"
+    name = "trade_confirm" if paper else card.tool
+    if decision != "run":
+        turn.add("note", f"Dismissed: {_PAPER_TITLE if paper else _TITLES.get(name, name)}")
+        return TurnResult(None, None, turn.disclaimer, 0, None)
+    tools.load_all()
+    if paper:  # ``trade_confirm`` is never offered to the model; this card is the one way to it
+        allowed = settings.broker_tools and bool(card.secret)
+        refused = None if allowed else fail("broker tools are switched off, so no order was placed", "switch them on and preview again")
+    else:
+        refused = turn.refusal(name, card.args)
+    if refused is not None:
+        turn.record(name, card.args, refused)
+        return turn.done(str(refused["error"]), "error")
+    left = max(0, min(card.steps_left, protocol.MAX_STEPS))
+    used = protocol.MAX_STEPS - left
+    turn.step(used, name, f"running {name}")
+    result = call(name, {"token": card.secret} if paper else card.args)
+    turn.record(name, card.args, result, secret=card.secret)
+    outcome = "done" if result.get("ok") is True else f"it failed: {str(result.get('error', ''))[:_LINE_CHARS]}"
+    done = f"{name} ran ({outcome}). "
+    if card.secret:
+        done = done.replace(card.secret, TOKEN_KEPT)
+    return turn.run(left, used, done)

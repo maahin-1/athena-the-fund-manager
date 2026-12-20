@@ -12,7 +12,7 @@ import re
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -31,6 +31,9 @@ KINDS = ("tool", "paper_order")
 _DAY_FILE = re.compile(r"\d{4}-\d{2}-\d{2}\.(jsonl|[0-9a-f]+\.corrupt)")
 _ACTION_ID = re.compile(r"[0-9a-f]{16}")
 _NEVER_WRITTEN = frozenset(("token", "secret"))  # names whose values stay out of the day files
+# A model key pasted before it is set up is not among the configured values ``redact`` hides, so the providers' own
+# shapes are hidden too.
+_KEY_SHAPE = re.compile(r"(?<![A-Za-z0-9_-])(?:sk-|nvapi-)[A-Za-z0-9_-]{20,}")
 
 
 @dataclass(frozen=True)
@@ -43,6 +46,7 @@ class Entry:
     ok: bool | None = None
     card: dict | None = None
     disclaimer: bool = False
+    private: bool = False  # it holds, or may repeat, what a broker tool returned: not sent once broker tools are off
 
 
 @dataclass(frozen=True)
@@ -134,6 +138,7 @@ def _entry(line: str) -> Entry:
         isinstance(entry.at, str) and isinstance(entry.text, str) and entry.role in ROLES
         and isinstance(entry.tool, str | None) and isinstance(entry.args, dict | None)
         and isinstance(entry.ok, bool | None) and isinstance(entry.card, dict | None) and isinstance(entry.disclaimer, bool)
+        and isinstance(entry.private, bool)
     ):
         raise ValueError("not an entry")
     return entry
@@ -152,7 +157,7 @@ def _day(path: Path) -> list[Entry]:
 def _clean(value: Any) -> Any:
     """``value`` with every text redacted and no token or secret."""
     if isinstance(value, str):
-        return redact(value)
+        return _KEY_SHAPE.sub("<redacted>", redact(value))
     if isinstance(value, dict):
         return {redact(str(k)): _clean(v) for k, v in value.items() if str(k).lower() not in _NEVER_WRITTEN}
     if isinstance(value, list | tuple):
@@ -160,10 +165,15 @@ def _clean(value: Any) -> Any:
     return value
 
 
+def cleaned(entry: Entry) -> Entry:
+    """``entry`` as it may be kept and shown: every text redacted, no token or secret."""
+    return replace(entry, **{name: _clean(getattr(entry, name)) for name in ("text", "tool", "args", "card")})
+
+
 def append(entry: Entry, root: Path = CHAT_DIR) -> None:
     """Add ``entry`` to the file of its India day. A file that cannot be used is renamed aside and a new one started."""
     path = _day_path(root, _when(entry.at))
-    line = json.dumps({**asdict(entry), **{name: _clean(getattr(entry, name)) for name in ("text", "tool", "args", "card")}}, default=str)
+    line = json.dumps(asdict(cleaned(entry)), default=str)
     with _locked(root):
         try:
             _day(path)
