@@ -22,6 +22,7 @@ KEY_NAMES = ("NVIDIA_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY")  # each `
 PROVIDER_NAMES = ("nvidia", "openrouter", "openai")  # the keys of `router.PROVIDERS`; not imported: the router uses this module
 
 _log = logging.getLogger(__name__)
+_warned_undecodable: set[str] = set()  # environment files already warned about: each is read once per key
 
 
 @dataclass(frozen=True)
@@ -125,21 +126,22 @@ def _load_keys(path: Path) -> dict[str, str]:
     return data
 
 
-def _is_one_word(value: str) -> bool:
-    return " " not in value and value.isprintable()  # `isprintable` is false for every other space and control character
+def _is_key_text(value: str) -> bool:
+    """One word of ASCII: a key goes into an HTTP header."""
+    return value.isascii() and value.isprintable() and " " not in value  # `isprintable` is false for every other space and control character
 
 
 def read_stored_keys(path: Path = KEYS_PATH) -> dict[str, str]:
-    """The stored keys by name, stripped, without the blank ones or those holding white space or a control character
-    (a hand-edited file; an HTTP library may quote such a value in an error). A file that cannot be used is logged and
-    holds none."""
+    """The stored keys by name, stripped, without the blank ones or those holding white space, a control character or a
+    character that is not ASCII (a hand-edited file; an HTTP library may quote such a value in an error). A file that
+    cannot be used is logged and holds none."""
     try:
         keys = _load_keys(Path(path))
     except ValueError as error:
         _log.warning("%s; no stored key is used. Fix or delete the file.", error)
         return {}
     stripped = {name: value.strip() for name, value in keys.items()}
-    return {name: value for name, value in stripped.items() if value and _is_one_word(value)}
+    return {name: value for name, value in stripped.items() if value and _is_key_text(value)}
 
 
 def read_stored_key(name: str, path: Path = KEYS_PATH) -> str:
@@ -151,22 +153,26 @@ def read_stored_key(name: str, path: Path = KEYS_PATH) -> str:
 def environment_key(
     name: str, env_file: Path | str = DEFAULT_ENV_FILE, environ: Mapping[str, str] | None = None
 ) -> str:
-    """``read_setting``, with an environment file that cannot be decoded counting as not set."""
+    """``read_setting``, with an environment file that cannot be decoded counting as not set and warned about once."""
     try:
         return read_setting(name, env_file, environ)
-    except UnicodeDecodeError:  # not logged: the error holds the bytes of the file
+    except UnicodeDecodeError:  # the error holds the bytes of the file, so it is neither logged nor kept
+        if str(env_file) not in _warned_undecodable:
+            _warned_undecodable.add(str(env_file))
+            _log.warning("%s cannot be decoded; its settings are read as not set", Path(env_file).name)
         return ""
 
 
 def set_key(name: str, value: str, path: Path = KEYS_PATH) -> None:
-    """Store a key. Raises ``ValueError``, never with the value, for a value that is empty or holds white space or a
-    control character, and rather than replace a file that cannot be read, which would lose its keys."""
+    """Store a key. Raises ``ValueError``, never with the value, for a value that is empty or holds white space, a
+    control character or a character that is not ASCII, and rather than replace a file that cannot be read, which would
+    lose its keys."""
     _check_name(name)
     value = value.strip()
     if not value:
         raise ValueError(f"the value for {name} is empty")
-    if not _is_one_word(value):
-        raise ValueError(f"the value for {name} holds white space or a control character")
+    if not _is_key_text(value):
+        raise ValueError(f"the value for {name} holds white space or a control character, or is not ASCII")
     path = Path(path)
     _write_object(path, {**_load_keys(path), name: value})
 

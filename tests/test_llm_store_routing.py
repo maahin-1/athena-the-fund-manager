@@ -11,8 +11,12 @@ from athena.contracts import AthenaError
 from athena.llm import router as routing
 from athena.llm import store
 from athena.llm.agent_client import AGENTS, AgentClient, RunResult
+from athena.llm.cache import ReplyCache
+from athena.llm.cache import key as cache_key
+from athena.llm.probe import probe_models
 from athena.llm.router import PROVIDERS, TIERS, build_router
 from athena.llm.store import ModelSettings
+from llm_fakes import FakeResponse
 
 ALL_KEYS = {"NVIDIA_API_KEY": "k1", "OPENROUTER_API_KEY": "k2", "OPENAI_API_KEY": "k3"}
 SECRET = "sk-test-do-not-show-1234567890"
@@ -119,7 +123,7 @@ def test_order_moves_providers_within_each_tier_and_keeps_their_models_in_order(
         "openrouter:nvidia/nemotron-3-super-120b-a12b:free",
         "openrouter:nvidia/nemotron-3-ultra-550b-a55b:free",
     ]
-    assert providers(router)["judge"] == ["openai", "nvidia", "openrouter", "openrouter"]
+    assert providers(router)["judge"] == ["openai", "nvidia", "openrouter"]
 
 
 def test_a_chosen_agent_is_first_in_every_tier(build, settings_path, installed):
@@ -212,3 +216,126 @@ def test_the_default_paths_never_reach_the_owners_files_in_a_test(tmp_path, monk
     assert router.client_for("judge").names == ["nvidia:nvidia/nemotron-3-ultra-550b-a55b"]
     with pytest.raises(AssertionError, match="owner's"):
         store.set_key("OPENAI_API_KEY", SECRET)
+
+
+JUDGE_EXTRA = "openrouter:google/gemma-4-26b-a4b-it:free"
+
+
+def judge_names(router):
+    return router.client_for("judge").names
+
+
+def test_the_extra_judge_model_is_there_only_with_another_family_asked_for(build, settings_path):
+    off = judge_names(build())
+    store.save_settings(ModelSettings({}, (), None, True), settings_path)
+    on = judge_names(build())
+
+    assert JUDGE_EXTRA not in off and off == configured()["judge"]
+    assert on == off[:2] + [JUDGE_EXTRA] + off[2:]
+
+
+@pytest.fixture
+def answering(monkeypatch):
+    """The providers answer "new" without any request."""
+    monkeypatch.setattr(routing.OpenAICompatibleClient, "complete", lambda self, system, user: "new")
+
+
+def agent_replies(argv, stdin, cwd, env, timeout):
+    events = (
+        {"type": "system", "subtype": "init", "tools": [], "mcp_servers": []},
+        {"type": "result", "is_error": False, "result": "new"},
+    )
+    return RunResult(0, "\n".join(map(json.dumps, events)).encode(), False)
+
+
+def kept(tmp_path, tier="mid"):
+    """A cache holding a reply under the key used before there were model settings."""
+    cache = ReplyCache(tmp_path / "cache.sqlite")
+    cache.put(cache_key(tier, "s", "u"), "openrouter:x", "old")
+    return cache
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [None, ModelSettings({}, (), None, False), ModelSettings({"openai": True}, (), None, False),
+     ModelSettings({}, ("openrouter", "nvidia"), None, False), ModelSettings({}, (), None, True)],
+    ids=["no-file", "empty", "all-on", "the-usual-order", "judge-only"],
+)
+def test_settings_that_leave_the_models_of_a_tier_alone_leave_its_cache_keys_alone(
+    build, settings_path, tmp_path, answering, settings
+):
+    if settings is not None:
+        store.save_settings(settings, settings_path)
+
+    assert build(cache=kept(tmp_path)).client_for("specialist").complete("s", "u") == "old"
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [ModelSettings({"openrouter": False}, (), None, False), ModelSettings({}, ("openai",), None, False),
+     ModelSettings({"claude-code": True}, (), "claude-code", False)],
+    ids=["provider-off", "reordered", "agent"],
+)
+def test_settings_that_change_the_models_of_a_tier_change_its_cache_keys(
+    build, settings_path, tmp_path, installed, answering, settings
+):
+    store.save_settings(settings, settings_path)
+    client = build(cache=kept(tmp_path), agent_runner=agent_replies).client_for("specialist")
+
+    assert client.complete("s", "u") == "new"
+    assert client.complete("s", "u") == "new" and client.last_source.startswith("cache (")
+
+
+def test_the_judge_with_the_extra_model_does_not_take_a_reply_kept_without_it(build, settings_path, tmp_path, answering):
+    store.save_settings(ModelSettings({}, (), None, True), settings_path)
+    router = build(cache=kept(tmp_path, "judge"))
+
+    client, choice = router.judge_client("nvidia:nvidia/nemotron")
+
+    assert choice == "other" and client.complete("s", "u") == "new"
+    assert router.client_for("judge").complete("s", "u") == "new"
+
+
+@pytest.mark.parametrize("options,expected", [({}, 120.0), ({"timeout": 7.0}, 7.0)], ids=["its-own", "the-callers"])
+def test_the_agent_gets_the_callers_timeout(build, settings_path, installed, options, expected):
+    choose(settings_path, enabled={"claude-code": True}, agent="claude-code")
+
+    agent = build(**options).client_for("specialist").clients[0]
+
+    assert agent.timeout == expected
+
+
+def test_the_probe_uses_a_stored_key_and_the_environment_first(tmp_path, keys_path):
+    store.set_key("OPENAI_API_KEY", SECRET, keys_path)
+    sent = []
+
+    def post(url, **kwargs):
+        sent.append(kwargs["headers"]["Authorization"])
+        return FakeResponse(content="OK")
+
+    missing = tmp_path / "no-settings-file"
+    results = probe_models(env_file=missing, environ={}, post=post, keys_path=keys_path)
+    assert results and {r.provider for r in results} == {"openai"} and set(sent) == {f"Bearer {SECRET}"}
+
+    sent.clear()
+    probe_models(env_file=missing, environ={"OPENAI_API_KEY": "from-environment"}, post=post, keys_path=keys_path)
+    assert set(sent) == {"Bearer from-environment"}
+
+
+def test_the_probe_reads_no_stored_key_without_a_keys_path(tmp_path, keys_path):
+    store.set_key("OPENAI_API_KEY", SECRET, keys_path)
+
+    assert probe_models(env_file=tmp_path / "no-settings-file", environ={}, keys_path=None) == []
+
+
+def test_an_undecodable_settings_file_of_the_environment_is_warned_about_once_by_name(tmp_path, keys_path, caplog):
+    undecodable = tmp_path / "another-undecodable-settings"
+    undecodable.write_bytes(b"\xff\xfe" + SECRET.encode())
+    store.set_key("OPENAI_API_KEY", SECRET, keys_path)
+
+    for _ in range(2):
+        build_router(env_file=undecodable, environ={}, settings_path=None, keys_path=keys_path, health_path=None)
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1 and undecodable.name in warnings[0]
+    assert str(tmp_path) not in warnings[0] and SECRET not in caplog.text and "codec" not in caplog.text

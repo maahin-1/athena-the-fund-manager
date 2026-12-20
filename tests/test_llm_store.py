@@ -214,6 +214,17 @@ def test_a_stored_key_with_inner_white_space_or_a_control_character_is_unset(key
     assert SECRET not in caplog.text
 
 
+@pytest.mark.parametrize("bad", ["\u00e9", "\u2019", "\uff21"])
+def test_a_key_that_is_not_ascii_is_refused_without_its_value_and_reads_as_unset(keys_path, bad):
+    with pytest.raises(ValueError, match="OPENAI_API_KEY") as refused:
+        store.set_key("OPENAI_API_KEY", f"{SECRET}{bad}tail", keys_path)
+    assert SECRET not in str(refused.value) and not keys_path.exists()
+
+    keys_path.parent.mkdir()
+    keys_path.write_text(json.dumps({"OPENAI_API_KEY": f"{SECRET}{bad}tail"}), encoding="utf-8")
+    assert store.read_stored_key("OPENAI_API_KEY", keys_path) == ""
+
+
 def test_key_status_reads_the_key_file_once(keys_path, tmp_path, monkeypatch):
     store.set_key("OPENAI_API_KEY", SECRET, keys_path)
     read, seen = store._read_object, []

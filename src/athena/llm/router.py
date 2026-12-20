@@ -75,8 +75,10 @@ TIERS: dict[str, tuple[tuple[str, str], ...]] = {
 }
 # The judge reads one evidence sheet and a debate and writes a decision. It now starts on OpenRouter (18 Dec 2026), with NVIDIA NIM next and the paid OpenAI model (23 Oct 2026: gpt-5.4 is below the pro models)
 # last, so it is only paid for if the others refuse. Its calls are counted and capped by `athena.llm.budget`.
-# 20 December 2026: the free Gemma (already in the cheap tier; a Google model) is here so that a judge of another family than NVIDIA analysts costs nothing (`judge_other_family`).
-TIERS["judge"] = (("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"), ("nvidia", "nvidia/nemotron-3-ultra-550b-a55b"), ("openrouter", "google/gemma-4-26b-a4b-it:free"), ("openai", "gpt-5.4"))
+TIERS["judge"] = (("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"), ("nvidia", "nvidia/nemotron-3-ultra-550b-a55b"), ("openai", "gpt-5.4"))
+# The tiers when the owner asks for a judge of another family (`judge_other_family`), and only then. 20 December 2026: the free Gemma (already in the cheap tier; a Google model) is put
+# before the paid model, so that a judge of another family than NVIDIA analysts costs nothing.
+OTHER_FAMILY_TIERS = {**TIERS, "judge": (*TIERS["judge"][:2], ("openrouter", "google/gemma-4-26b-a4b-it:free"), *TIERS["judge"][2:])}
 ROLE_TIERS = {"resolver": "cheap", "specialist": "mid", "judge": "judge", "reader": "cheap", "reader_retry": "mid"}  # reader: a question about a few passages of a long document; its retry after a failed quote check
 DEFAULT_TIER = "mid"
 TIMEOUTS_BEFORE_SKIP = 2  # calls in a row that time out before a model is skipped
@@ -161,8 +163,10 @@ class Router(Protocol):
 class StaticRouter:
     """Role -> tier -> fallback chain, from static config (TRD section 5). A decision-model router can replace it."""
 
-    def __init__(self, tiers: Mapping[str, FallbackLLM], role_tiers: Mapping[str, str] = ROLE_TIERS, meter: Meter | None = None, cache: ReplyCache | None = None, judge_other_family: bool = False):
+    def __init__(self, tiers: Mapping[str, FallbackLLM], role_tiers: Mapping[str, str] = ROLE_TIERS, meter: Meter | None = None, cache: ReplyCache | None = None, judge_other_family: bool = False,
+                 cache_scopes: Mapping[str, str] | None = None):
         self._tiers = dict(tiers)
+        self._cache_scopes = dict(cache_scopes or {})  # by tier, only where the model settings changed its models: part of the cache key
         self._judge_other_family = judge_other_family
         self._cache = cache  # when given, an identical prompt to the same tier within a week is answered from disk, before the meter, so a hit costs and counts nothing
         self._role_tiers = dict(role_tiers)
@@ -176,7 +180,9 @@ class StaticRouter:
 
     def _wrapped(self, chain: FallbackLLM, tier: str, avoid: str = "") -> FallbackLLM:
         client: Any = MeteredLLM(chain, tier, self._meter) if self._meter is not None else chain
-        return CachedLLM(client, tier, self._cache, avoid) if self._cache is not None else client  # type: ignore[no-any-return]
+        if self._cache is None:
+            return client  # type: ignore[no-any-return]
+        return CachedLLM(client, tier, self._cache, avoid, self._cache_scopes.get(tier, ""))  # type: ignore[return-value]
 
     def client_for(self, role: str) -> FallbackLLM:
         tier = self._tier(role)
@@ -212,7 +218,7 @@ def _chosen_agent(settings: ModelSettings) -> tuple[str, str] | None:
 def build_router(
     env_file: Path | str = DEFAULT_ENV_FILE,
     environ: Mapping[str, str] | None = None,
-    tiers: Mapping[str, Sequence[tuple[str, str]]] = TIERS,
+    tiers: Mapping[str, Sequence[tuple[str, str]]] | None = None,
     meter: Meter | None = None,
     cache: ReplyCache | None = None,
     health_path: Path | str | None = HEALTH_PATH,
@@ -225,8 +231,10 @@ def build_router(
 
     A key in the environment settings wins over a stored one. A provider the settings switch off is left out, their
     ``order`` moves providers ahead within each tier, and a chosen, switched-on coding agent leads every tier.
-    ``None`` for ``settings_path`` or ``keys_path`` reads no such file. ``client_options`` go to the providers, not
-    to the agent.
+    Without ``tiers`` they are ``TIERS``, or ``OTHER_FAMILY_TIERS`` when the settings ask for a judge of another family.
+    A tier whose models the settings change keeps its cached replies apart, under its list of models.
+    ``None`` for ``settings_path`` or ``keys_path`` reads no such file. ``client_options`` go to the providers; of
+    them the agent gets ``timeout`` only.
 
     Raises:
         AthenaError: There is neither a switched-on provider with a key nor a usable agent.
@@ -237,11 +245,11 @@ def build_router(
     elif settings.problem:
         _log.warning("%s", settings.problem)
     stored = read_stored_keys(Path(keys_path)) if keys_path is not None else {}
-    keys = {
-        name: environment_key(spec.key_name, env_file, environ) or stored.get(spec.key_name, "")
-        for name, spec in PROVIDERS.items()
-        if settings.enabled.get(name, True)
-    }
+    found = {name: environment_key(spec.key_name, env_file, environ) or stored.get(spec.key_name, "") for name, spec in PROVIDERS.items()}
+    keys = {name: key for name, key in found.items() if settings.enabled.get(name, True)}
+    plain = TIERS if tiers is None else tiers  # with the keys found, the models there would be without any settings
+    if tiers is None:
+        tiers = OTHER_FAMILY_TIERS if settings.judge_other_family else TIERS
     agent = _chosen_agent(settings)
     if agent is None and not any(keys.values()):
         raise AthenaError(
@@ -251,12 +259,14 @@ def build_router(
         )
     rank = {provider: position for position, provider in reversed(list(enumerate(settings.order)))}
     built: dict[str, FallbackLLM] = {}
+    scopes: dict[str, str] = {}
+    agent_options: dict[str, Any] = {"timeout": client_options["timeout"]} if "timeout" in client_options else {}
     health = HealthRegistry(health_path)  # one list for all tiers: a model is the same model whichever tier asks
     for tier, entries in tiers.items():
         clients: list[ChatClient] = []
         if agent is not None:
             name, path = agent
-            clients.append(AgentClient(name, path=path, runner=agent_runner or run_process))
+            clients.append(AgentClient(name, path=path, runner=agent_runner or run_process, **agent_options))
         for provider, model in sorted(entries, key=lambda entry: rank.get(entry[0], len(rank))):  # a stable sort
             spec = PROVIDERS[provider]
             if not keys.get(provider):
@@ -270,4 +280,6 @@ def build_router(
             )
         if clients:
             built[tier] = FallbackLLM(clients, health)
-    return StaticRouter(built, meter=meter, cache=cache, judge_other_family=settings.judge_other_family)
+            if built[tier].names != [f"{provider}:{model}" for provider, model in plain[tier] if found.get(provider)]:
+                scopes[tier] = "\n".join(built[tier].names)
+    return StaticRouter(built, meter=meter, cache=cache, judge_other_family=settings.judge_other_family, cache_scopes=scopes)

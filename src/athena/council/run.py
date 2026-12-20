@@ -46,6 +46,7 @@ def convene(council: Council, sheet: Mapping[str, Any], analyst_sources: Sequenc
         return None
     sources = [s for s in analyst_sources if family_of(s) != UNKNOWN] or [str(getattr(council.debate_llm, "last_source", ""))]  # read before the debate uses that client
     families = Counter(family_of(s) for s in sources)
+    untold = any(family_of(s) == UNKNOWN for s in analyst_sources)  # one of them may be of the judge's family
     most = families.most_common(1)[0][0]
     judge_llm, choice, judge_name = council.judge_llm, "off", council.judge_name
     if council.judge_for is not None:
@@ -57,7 +58,7 @@ def convene(council: Council, sheet: Mapping[str, Any], analyst_sources: Sequenc
     failed = "failed" in decided
     provider, model = _served_by("" if failed else str(getattr(judge_llm, "last_source", "")))  # a failed judge's client may still name an earlier call
     family = family_of(f"{provider}:{model}" if provider else model)
-    differs = family != UNKNOWN and UNKNOWN not in families and family not in families
+    differs = family != UNKNOWN and not untold and UNKNOWN not in families and family not in families
     if choice != "off" and not failed:
         choice = "other" if differs else "same"  # by who answered, not who was asked first
     decided.update(provider=provider, model=model, family=family, family_differs=differs, family_check=choice)

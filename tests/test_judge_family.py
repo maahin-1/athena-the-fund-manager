@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 
+import pytest
 from test_council_debate_judge import Script
 from test_council_run import JUDGE, case, people
 from test_verdicts_runner import NOW, database
@@ -11,7 +12,7 @@ from athena.council.run import ALWAYS, Council
 from athena.llm import envelope
 from athena.llm.cache import CachedLLM, ReplyCache
 from athena.llm.families import family_of
-from athena.llm.router import TIERS, FallbackLLM, StaticRouter, build_router
+from athena.llm.router import OTHER_FAMILY_TIERS, TIERS, FallbackLLM, StaticRouter, build_router
 from athena.llm.store import ModelSettings, save_settings
 from athena.verdicts.calibration import Calibration
 from athena.verdicts.cli import describe, live_runner
@@ -103,8 +104,9 @@ def test_a_cache_with_nothing_to_avoid_is_as_before(tmp_path):
     assert llm.last_source.startswith("cache (")
 
 
-def test_the_judge_tier_holds_a_free_model_that_is_not_nvidia():
-    assert any(p == "openrouter" and m.endswith(":free") and family_of(m) not in ("nvidia", "unknown") for p, m in TIERS["judge"])
+def test_with_the_choice_on_the_judge_tier_holds_a_free_model_that_is_not_nvidia():
+    assert any(p == "openrouter" and m.endswith(":free") and family_of(m) not in ("nvidia", "unknown") for p, m in OTHER_FAMILY_TIERS["judge"])
+    assert all(family_of(m) == "nvidia" for _, m in TIERS["judge"] if m.endswith(":free"))
 
 
 def test_build_router_takes_the_choice_from_the_settings(tmp_path):
@@ -165,6 +167,30 @@ def test_off_records_the_judge_without_printing_a_warning(tmp_path):
     entry = stored["payload"]["council"]["judge"]
     assert entry["family_check"] == "off" and entry["family_differs"] is False
     assert "judge family same as analysts" not in describe(stored)
+
+
+@pytest.mark.parametrize("untold", ["unknown", ""])
+def test_an_analyst_of_unknown_family_means_the_judge_is_not_said_to_be_of_another(tmp_path, untold):
+    sources = iter([NVIDIA_B, untold])
+    specialists = {name: Analyst(a.signal, next(sources, NVIDIA_B)) for name, a in people().items()}
+    judge_router = router(FallbackLLM([Model(NVIDIA_A, JUDGE), Model(GOOGLE, JUDGE)]))
+    council = Council(Script(case("Up from 100 (T1)."), case("Dear at 100 (T1).")), None, "", ALWAYS, judge_for=judge_router.judge_client)
+    runner = VerdictRunner(database(tmp_path), specialists, Calibration(), lambda: NOW + timedelta(minutes=1), model="fake", council=council)
+
+    entry = runner.make("TCS")["payload"]["council"]["judge"]
+
+    assert entry["family"] == "google"  # the known analysts' family is still the one avoided
+    assert entry["family_differs"] is False and entry["family_check"] == "same"
+
+
+def test_a_reordered_judges_cached_reply_is_not_served_with_the_choice_off(tmp_path):
+    cache = ReplyCache(tmp_path / "c.sqlite")
+    client, choice = router(chain(NVIDIA_A, OPENAI), cache=cache).judge_client(NVIDIA_A)
+    assert choice == "other" and client.complete("s", "u") == f"from {OPENAI}"
+
+    off, _ = router(chain(NVIDIA_A, OPENAI), on=False, cache=cache).judge_client(NVIDIA_A)
+
+    assert off.complete("s", "u") == f"from {NVIDIA_A}"
 
 
 def test_the_live_runner_chooses_the_judge_when_the_council_is_convened(tmp_path):
