@@ -81,9 +81,14 @@ TIERS["judge"] = (("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"), ("nv
 # The tiers when the owner asks for a judge of another family (`judge_other_family`), and only then. 20 December 2026: the free Gemma (already in the cheap tier; a Google model) is put
 # before the paid model, so that a judge of another family than NVIDIA analysts costs nothing.
 OTHER_FAMILY_TIERS = {**TIERS, "judge": (*TIERS["judge"][:2], ("openrouter", "google/gemma-4-26b-a4b-it:free"), *TIERS["judge"][2:])}
-ROLE_TIERS = {"resolver": "cheap", "specialist": "mid", "judge": "judge", "reader": "cheap", "reader_retry": "mid"}  # reader: a question about a few passages of a long document; its retry after a failed quote check
+ROLE_TIERS = {"resolver": "cheap", "specialist": "mid", "judge": "judge", "reader": "cheap", "reader_retry": "mid", "chat": "mid"}  # reader: a question about a few passages of a long document; its retry after a failed quote check
 DEFAULT_TIER = "mid"
-LEAD_ROLES = frozenset(("specialist", "judge"))  # interactive analysis: the roles a chosen coding agent leads. By role, not tier: `reader_retry` is mid too
+LEAD_ROLES = frozenset(("specialist", "judge", "chat"))  # interactive use: the roles a chosen coding agent leads. By role, not tier: `reader_retry` is mid too
+# What a private call (broker data in the prompt) asks of OpenRouter: only endpoints that neither store nor train on the
+# prompt, and only zero-data-retention ones. Field names `provider.data_collection` ("allow" or "deny") and `provider.zdr`
+# (boolean), from openrouter.ai/docs/guides/routing/provider-selection and /guides/features/zdr, read 21 December 2026.
+PRIVATE_PREFERENCES: dict[str, Any] = {"provider": {"data_collection": "deny", "zdr": True}}
+FREE_SUFFIX = ":free"  # OpenRouter's free endpoints; a private call leaves them out unless the owner allows them
 TIMEOUTS_BEFORE_SKIP = 2  # calls in a row that time out before a model is skipped
 SLOW_SKIP_SECONDS = 15 * 60
 
@@ -237,6 +242,8 @@ def build_router(
     keys_path: Path | str | None = KEYS_PATH,
     agent_runner: Runner | None = None,
     checks_path: Path | str | None = CHECKS_PATH,
+    private: bool = False,
+    allow_free_private: bool = False,
     **client_options: object,
 ) -> StaticRouter:
     """Build every tier from the providers that have a key and the owner's model settings.
@@ -248,6 +255,9 @@ def build_router(
     A tier whose models the settings change keeps its cached replies apart, under its list of models.
     ``None`` for ``settings_path`` or ``keys_path`` reads no such file, and ``None`` for ``checks_path`` means no agent
     counts as checked. ``client_options`` go to the providers; of them the agent gets ``timeout`` only.
+    With ``private`` the prompts may hold broker data: OpenRouter is sent ``PRIVATE_PREFERENCES``, its free models are
+    left out unless ``allow_free_private``, and the list of unusable models is kept in a file of its own, since a model
+    refused for the data policy is still usable for an ordinary call.
 
     Raises:
         AthenaError: There is neither a switched-on provider with a key nor a usable agent.
@@ -273,19 +283,24 @@ def build_router(
         )
     rank = {provider: position for position, provider in reversed(list(enumerate(settings.order)))}
     agent_options: dict[str, Any] = {"timeout": client_options["timeout"]} if "timeout" in client_options else {}
+    if private and health_path is not None:
+        health_path = Path(health_path).with_name(f"private_{Path(health_path).name}")
     health = HealthRegistry(health_path)  # one list for all tiers: a model is the same model whichever tier asks
 
     def providers(entries: Sequence[tuple[str, str]]) -> list[ChatClient]:
         clients: list[ChatClient] = []
         for provider, model in sorted(entries, key=lambda entry: rank.get(entry[0], len(rank))):  # a stable sort
             spec = PROVIDERS[provider]
-            if not keys.get(provider):
+            if not keys.get(provider) or (private and not allow_free_private and model.endswith(FREE_SUFFIX)):
                 continue
+            options: dict[str, Any] = dict(client_options)
+            if private and provider == "openrouter":
+                options["extra_body"] = PRIVATE_PREFERENCES
             clients.append(
                 OpenAICompatibleClient(
                     provider, model, spec.base_url, keys[provider],
                     token_param=spec.token_param, send_temperature=spec.send_temperature,
-                    **client_options,  # type: ignore[arg-type]
+                    **options,
                 )
             )
         return clients
