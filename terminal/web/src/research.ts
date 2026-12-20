@@ -1,6 +1,7 @@
 import type { Quote } from './feed';
 import { pct, price, signed } from './format';
 import { renderBacktest, runBacktest } from './backtestview';
+import { VERDICT_NOTICE } from './disclaimer';
 import { serverStrategiesIO } from './formula/strategies';
 import type { StrategyTree } from './formula/strategy';
 import { StrategyBuilder } from './strategybuilder';
@@ -223,7 +224,7 @@ export class ResearchView {
     if (v) {
       const top = el('div', 'vhead');
       top.append(el('span', `chip big ${v.tone}`, v.band), el('span', 'vconv', `conviction ${v.conviction ?? '—'}${v.raw !== null ? ` (raw ${v.raw})` : ''}`));
-      box.append(top);
+      box.append(top, el('div', 'note', VERDICT_NOTICE));
       if (v.calibration) box.append(el('div', 'note', `${v.calibration}${v.trust !== null ? ` · trust ${v.trust}` : ''}. Conviction is scaled down until the analysts beat a plain baseline in tests.`));
       box.append(el('div', 'note', `Made ${v.madeAt.slice(0, 16)} from data as of ${v.dataAsOf}${v.newerDays > 0 ? ` (${v.newerDays} days of newer prices exist)` : ''}.`));
       if (v.disagree.length) box.append(el('div', 'flagline', `The analysts disagree — ${v.disagree.join(' · ')}.`));

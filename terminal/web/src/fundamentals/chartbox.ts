@@ -48,7 +48,7 @@ export function makePriceChart(): PriceChart {
   const make = () => {
     chart = createChart(host, {
       autoSize: true,
-      layout: { background: { type: ColorType.Solid, color: css('--bg-panel') }, textColor: css('--fg-dim'), fontFamily: 'inherit', attributionLogo: false },
+      layout: { background: { type: ColorType.Solid, color: css('--bg-panel') }, textColor: css('--fg-dim'), fontFamily: 'inherit', attributionLogo: true },
       grid: { vertLines: { color: css('--grid') }, horzLines: { color: css('--grid') } },
       crosshair: { mode: CrosshairMode.Normal },
       rightPriceScale: { borderColor: css('--border') },

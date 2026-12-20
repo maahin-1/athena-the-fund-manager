@@ -13,7 +13,7 @@ athena status
 
 `athena status` answers with JSON: whether the dashboard is up, how the background jobs are doing, whether the data is fresh and which keys are set (never their values), with what each key switches off when it is not set. If it prints `{"ok": true, ...}`, the install works. `athena tools` lists every tool, and `athena <command> --help` shows the arguments of one. Add `--text` to print for a person instead of JSON.
 
-Every answer is one JSON object: `{ok, data, as_of}` when it worked, `{ok: false, error, hint}` when it did not. The command exits 0 on success, 1 on a failed tool and 2 on a usage mistake.
+Every answer is one JSON object: `{ok, data, as_of}` when it worked (with a `disclaimer` as well from `verdict`, `research`, `analyse` and `backtest`, to be passed on with the rating), `{ok: false, error, hint}` when it did not. The command exits 0 on success, 1 on a failed tool and 2 on a usage mistake.
 
 ## The tools
 

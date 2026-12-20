@@ -50,7 +50,7 @@ const cssVar = (name: string) => getComputedStyle(document.documentElement).getP
 function drawCurve(host: HTMLElement, curve: BacktestCurve): IChartApi {
   const chart = createChart(host, {
     autoSize: true,
-    layout: { background: { type: ColorType.Solid, color: cssVar('--bg-panel') }, textColor: cssVar('--fg-dim'), fontFamily: 'inherit', attributionLogo: false },
+    layout: { background: { type: ColorType.Solid, color: cssVar('--bg-panel') }, textColor: cssVar('--fg-dim'), fontFamily: 'inherit', attributionLogo: true },
     grid: { vertLines: { color: cssVar('--grid') }, horzLines: { color: cssVar('--grid') } },
     rightPriceScale: { borderColor: cssVar('--border') },
     timeScale: { borderColor: cssVar('--border'), fixLeftEdge: true, fixRightEdge: true },

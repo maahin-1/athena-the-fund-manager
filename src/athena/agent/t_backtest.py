@@ -16,7 +16,7 @@ from typing import Any
 
 from athena.agent import paths
 from athena.agent.capture import run_main
-from athena.agent.envelope import fail, ok
+from athena.agent.envelope import fail, ok, rated
 from athena.agent.tools import Param, Tool, clean_symbol, redact, register
 from athena.strategies.describe import describe
 from athena.strategies.presets import PRESET_DATA, PRESETS
@@ -168,7 +168,7 @@ register(
             Param("strategy", str, "your own strategy: the path of a JSON file, or the JSON text", required=False),
             Param("years", int, f"years of history (default {DEFAULT_YEARS})", required=False),
         ),
-        run=_backtest,
+        run=lambda args: rated(_backtest(args)),
         read_only=False,  # it refreshes reference data in the local store
     )
 )

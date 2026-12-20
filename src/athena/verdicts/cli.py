@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from athena.clock import utc_now
+from athena.disclaimer import VERDICT_NOTICE
 from athena.llm.envfile import DEFAULT_ENV_FILE
 from athena.verdicts.calibration import CALIBRATION_PATH, DEFAULT_EVIDENCE, Calibration
 from athena.verdicts.runner import VerdictRunner
@@ -70,6 +71,7 @@ def describe(stored: dict[str, Any]) -> str:
     verdict = payload["verdict"]
     lines = [
         f"{stored['symbol']}: {verdict['verdict']}, conviction {verdict['conviction']} ({verdict['calibration']}; raw {verdict['raw_conviction']})",
+        f"  {VERDICT_NOTICE}",
         f"  made {stored['made_at']:%Y-%m-%d %H:%M} UTC from prices to {stored['data_as_of']}; {payload['why']}",
     ]
     decision = payload.get("decision")
@@ -145,6 +147,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             stale = "" if state["inputs"]["fresh"] else f"; STALE INPUTS, a new verdict cannot be made: {state['inputs']['reason']}"
             print(f"{symbol}: {latest['payload']['verdict']['verdict']} made {latest['made_at']:%Y-%m-%d}" + (f"; out of date: {'; '.join(state['reasons'])}" if state["reasons"] else "") + stale)
         print(f"{len(symbols)} stocks with a verdict")
+        if symbols:
+            print(VERDICT_NOTICE)
         return 0
     runner = live_runner(args.db, council_mode=args.council)
     started = utc_now()

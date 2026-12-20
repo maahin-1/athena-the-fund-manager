@@ -346,7 +346,17 @@ No. See the disclaimer below.
 
 ## Disclaimer
 
-Athena is a personal research and educational project. It is **not** investment advice, a recommendation, or an offer to buy or sell any security. The author is not a SEBI-registered investment adviser or research analyst. Market data may be delayed, incomplete or wrong, and model output can be mistaken. Do your own research and consult a registered professional before making investment decisions. You are solely responsible for any use of this software.
+Athena is open-source research software that you run on your own computer. It is not investment advice, not a research report and not a recommendation to buy, sell or hold any security. Its ratings (Buy, Sell, Hold, Review, technical "buy" or "sell" readings) are produced by software and language models from data that may be delayed, incomplete or wrong. In our own tests they have not beaten simple baselines (see [What we tested](#what-we-tested-and-what-did-not-work)).
+
+The author and contributors are not registered with SEBI as investment advisers or research analysts, and do not offer advice, research, portfolio management or strategies to anyone. Nothing in this repository, its screenshots or its examples is a view on any security.
+
+Trading is paper by default. If you connect a broker and turn on real orders, every order is yours: you set the limits, you confirm each order at a console, and you are responsible for following your broker's terms and SEBI and exchange rules, including the rules on API and algorithmic trading.
+
+Data comes from public websites and your own broker and model accounts, under those providers' terms. You are responsible for your use of them. The software is provided "as is", without warranty, under the MIT License.
+
+Talk to a SEBI-registered investment adviser before making investment decisions.
+
+Third-party software and its notices, including the chart library, are listed in [NOTICE](NOTICE).
 
 ---
 
