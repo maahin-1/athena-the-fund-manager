@@ -39,6 +39,12 @@ def _served_by(source: str) -> tuple[str, str]:
     return (provider, model) if colon else ("", source)
 
 
+def answering(calls: Sequence[Mapping[str, Any]]) -> list[str]:
+    """The source of each recorded request that a model answered. A request nobody answered says nothing about which
+    families the analysts were; an answered cache hit of unknown origin stays, as a family that cannot be told."""
+    return [str(call.get("responding_model", "")) for call in calls if call.get("outcome", "answered") == "answered"]
+
+
 def convene(council: Council, sheet: Mapping[str, Any], analyst_sources: Sequence[str] = ()) -> dict[str, Any] | None:
     """The council's record for the sheet, or None when it was not called for. `analyst_sources` are the models that served the analysts, one per request; without any, the last model of
     `debate_llm` (the analysts' client) stands for them."""

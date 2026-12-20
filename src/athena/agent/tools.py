@@ -14,6 +14,7 @@ from typing import Any, Callable
 from athena.agent.envelope import fail
 from athena.contracts import AthenaError
 from athena.llm.envfile import read_setting
+from athena.llm.store import KEYS_PATH, read_stored_keys
 
 # Tool names that start with one of these become ``athena <group> <rest>``.
 GROUPED = ("jobs", "dashboard", "trade", "strategies", "brokers", "agents", "models")
@@ -110,21 +111,24 @@ def _now() -> float:
 
 
 def _configured_secrets() -> tuple[str, ...]:
-    """The values of the configured key settings, longest first. Read again after ``SECRET_CACHE_SECONDS``, never shown.
+    """The values of the configured key settings and of the keys stored from the dashboard, longest first. Read again after ``SECRET_CACHE_SECONDS``, never shown.
 
     A server that runs for days would otherwise keep hiding only the keys it saw at start: a key added later to the settings
     file would show in error text.
     """
     global _secret_cache
     if _secret_cache is None or _now() - _secret_cache[1] >= SECRET_CACHE_SECONDS:
-        found: set[str] = set()
+        values: list[object] = []
         for name in SECRET_SETTINGS:
             try:
-                value = read_setting(name)
+                values.append(read_setting(name))
             except Exception:  # noqa: BLE001 - an unreadable settings file must not break error text
                 continue
-            if isinstance(value, str) and len(value) >= _SECRET_MIN_LENGTH:
-                found.add(value)
+        try:
+            values.extend(read_stored_keys(KEYS_PATH).values())
+        except Exception:  # noqa: BLE001 - nor an unreadable key store
+            pass
+        found = {value for value in values if isinstance(value, str) and len(value) >= _SECRET_MIN_LENGTH}
         _secret_cache = (tuple(sorted(found, key=len, reverse=True)), _now())
     return _secret_cache[0]
 

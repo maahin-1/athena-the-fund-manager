@@ -24,7 +24,7 @@ from athena.resolver import Resolution
 from athena.routing import route
 from athena.verdicts.calibration import Calibration, dampen
 from athena.council.evidence import build_sheet
-from athena.council.run import Council, convene
+from athena.council.run import Council, answering, convene
 from athena.news.hub import NewsHub
 from athena.news.packet import news_packet_builder
 from athena.valuation.facts import with_model
@@ -192,7 +192,7 @@ class VerdictRunner:
             if self._council is not None:
                 sheet = build_sheet(symbol, str(facts.data_as_of), seen, result.specialists, verdict, payload["decision"], conflict, result.net)
                 try:
-                    served = [str(call.get("responding_model", "")) for call in run.calls]  # so far only the analysts have asked a model
+                    served = answering(run.calls)  # so far only the analysts have asked a model
                     payload["council"] = convene(self._council, sheet, served)
                 except Exception as exc:  # the blend stands; a council that fell over is recorded, not fatal
                     payload["council"] = {"failed": f"{type(exc).__name__}: {str(exc)[:160]}"}

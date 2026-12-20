@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from athena.llm import store
 from athena.agent import cli, envelope, paths, t_status, t_trade, tools
 from athena.brokers.desk import KillReport
 from athena.ops import gates
@@ -268,7 +269,10 @@ def test_status_reports_keys_that_are_not_set_and_what_each_one_switches_off(qui
     keys = res["data"]["keys"]
     assert _states(keys) == {"OPENROUTER_API_KEY": "not set", "NVIDIA_API_KEY": "not set", "OPENAI_API_KEY": "not set"}
     assert all(set(entry) == {"state", "without"} and entry["without"] for entry in keys.values())
-    assert keys["OPENROUTER_API_KEY"]["without"] == "model calls use NVIDIA or OpenAI if set; otherwise analyse and verdict --fresh fail"
+    assert keys["OPENROUTER_API_KEY"]["without"] == (
+        "model calls use NVIDIA or OpenAI if set, or a coding agent that is switched on and checked; "
+        "with none of these analyse and verdict --fresh fail"
+    )
     assert "OpenRouter" not in keys["OPENROUTER_API_KEY"]["without"]  # it names the others, not itself
 
 
@@ -462,3 +466,14 @@ def test_dunder_main_calls_cli_main(monkeypatch):
         runpy.run_module("athena.agent", run_name="__main__")
     assert stop.value.code == 0
     assert len(calls) == 1
+
+
+def test_status_says_a_key_stored_from_the_dashboard_is_set_and_shows_no_value(quiet_status, monkeypatch, tmp_path):
+    keys = tmp_path / ".athena" / "keys.json"
+    monkeypatch.setattr(t_status, "KEYS_PATH", keys)
+    store.set_key("OPENAI_API_KEY", "stored-value-1234567890", keys)
+
+    res = tools.call("status", {})
+
+    assert _states(res["data"]["keys"]) == {"OPENROUTER_API_KEY": "not set", "NVIDIA_API_KEY": "not set", "OPENAI_API_KEY": "set"}
+    assert "stored-value" not in json.dumps(res)

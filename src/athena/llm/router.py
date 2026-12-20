@@ -17,9 +17,11 @@ from athena.llm.envfile import DEFAULT_ENV_FILE
 from athena.llm.errors import ProviderError
 from athena.llm.families import UNKNOWN, family_of
 from athena.llm.store import (
+    CHECKS_PATH,
     KEYS_PATH,
     SETTINGS_PATH,
     ModelSettings,
+    check_passed,
     environment_key,
     load_settings,
     read_stored_keys,
@@ -81,6 +83,7 @@ TIERS["judge"] = (("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"), ("nv
 OTHER_FAMILY_TIERS = {**TIERS, "judge": (*TIERS["judge"][:2], ("openrouter", "google/gemma-4-26b-a4b-it:free"), *TIERS["judge"][2:])}
 ROLE_TIERS = {"resolver": "cheap", "specialist": "mid", "judge": "judge", "reader": "cheap", "reader_retry": "mid"}  # reader: a question about a few passages of a long document; its retry after a failed quote check
 DEFAULT_TIER = "mid"
+LEAD_ROLES = frozenset(("specialist", "judge"))  # interactive analysis: the roles a chosen coding agent leads. By role, not tier: `reader_retry` is mid too
 TIMEOUTS_BEFORE_SKIP = 2  # calls in a row that time out before a model is skipped
 SLOW_SKIP_SECONDS = 15 * 60
 
@@ -164,8 +167,10 @@ class StaticRouter:
     """Role -> tier -> fallback chain, from static config (TRD section 5). A decision-model router can replace it."""
 
     def __init__(self, tiers: Mapping[str, FallbackLLM], role_tiers: Mapping[str, str] = ROLE_TIERS, meter: Meter | None = None, cache: ReplyCache | None = None, judge_other_family: bool = False,
-                 cache_scopes: Mapping[str, str] | None = None):
+                 cache_scopes: Mapping[str, str] | None = None, background: Mapping[str, FallbackLLM] | None = None, background_scopes: Mapping[str, str] | None = None):
         self._tiers = dict(tiers)
+        self._background = dict(background or {})  # by tier: what a role outside `LEAD_ROLES` gets, where that differs from `tiers`
+        self._background_scopes = dict(background_scopes or {})
         self._cache_scopes = dict(cache_scopes or {})  # by tier, only where the model settings changed its models: part of the cache key
         self._judge_other_family = judge_other_family
         self._cache = cache  # when given, an identical prompt to the same tier within a week is answered from disk, before the meter, so a hit costs and counts nothing
@@ -178,14 +183,16 @@ class StaticRouter:
             raise AthenaError(f"no models configured for tier {tier!r}")
         return tier
 
-    def _wrapped(self, chain: FallbackLLM, tier: str, avoid: str = "") -> FallbackLLM:
+    def _wrapped(self, chain: FallbackLLM, tier: str, avoid: str = "", scopes: Mapping[str, str] | None = None) -> FallbackLLM:
         client: Any = MeteredLLM(chain, tier, self._meter) if self._meter is not None else chain
         if self._cache is None:
             return client  # type: ignore[no-any-return]
-        return CachedLLM(client, tier, self._cache, avoid, self._cache_scopes.get(tier, ""))  # type: ignore[return-value]
+        return CachedLLM(client, tier, self._cache, avoid, (self._cache_scopes if scopes is None else scopes).get(tier, ""))  # type: ignore[return-value]
 
     def client_for(self, role: str) -> FallbackLLM:
         tier = self._tier(role)
+        if role not in LEAD_ROLES and tier in self._background:
+            return self._wrapped(self._background[tier], tier, scopes=self._background_scopes)
         return self._wrapped(self._tiers[tier], tier)
 
     def judge_client(self, analyst_source: str) -> tuple[LLMClient, str]:
@@ -202,8 +209,9 @@ class StaticRouter:
         return self._wrapped(chain.avoiding(family), tier, avoid=family), "other"
 
 
-def _chosen_agent(settings: ModelSettings) -> tuple[str, str] | None:
-    """The name and executable of the agent the owner chose and switched on, if it is supported and found."""
+def _chosen_agent(settings: ModelSettings, checks_path: Path | None, runner: Runner) -> tuple[str, str] | None:
+    """The name and executable of the agent the owner chose and switched on, if it is supported, found and has a passed
+    check on record for that executable at its present version."""
     name = settings.agent
     if name is None or name not in AGENTS or settings.enabled.get(name) is not True:
         return None
@@ -211,6 +219,9 @@ def _chosen_agent(settings: ModelSettings) -> tuple[str, str] | None:
     if path is None:
         why = "found" if AGENTS[name].supported else "supported"
         _log.warning("the chosen coding agent %s is not %s; it is not used", name, why)
+        return None
+    if checks_path is None or not check_passed(name, path, checks_path, runner):
+        _log.warning("the chosen coding agent %s has no passed check for this program and version; it is not used. Run `athena models check`", name)
         return None
     return name, path
 
@@ -225,16 +236,18 @@ def build_router(
     settings_path: Path | str | None = SETTINGS_PATH,
     keys_path: Path | str | None = KEYS_PATH,
     agent_runner: Runner | None = None,
+    checks_path: Path | str | None = CHECKS_PATH,
     **client_options: object,
 ) -> StaticRouter:
     """Build every tier from the providers that have a key and the owner's model settings.
 
-    A key in the environment settings wins over a stored one. A provider the settings switch off is left out, their
-    ``order`` moves providers ahead within each tier, and a chosen, switched-on coding agent leads every tier.
+    A key in the environment settings wins over a stored one. A provider the settings switch off is left out and their
+    ``order`` moves providers ahead within each tier. A chosen, switched-on coding agent with a passed check leads the
+    roles in ``LEAD_ROLES``; the other roles keep the providers that have a key and get the agent only when none has one.
     Without ``tiers`` they are ``TIERS``, or ``OTHER_FAMILY_TIERS`` when the settings ask for a judge of another family.
     A tier whose models the settings change keeps its cached replies apart, under its list of models.
-    ``None`` for ``settings_path`` or ``keys_path`` reads no such file. ``client_options`` go to the providers; of
-    them the agent gets ``timeout`` only.
+    ``None`` for ``settings_path`` or ``keys_path`` reads no such file, and ``None`` for ``checks_path`` means no agent
+    counts as checked. ``client_options`` go to the providers; of them the agent gets ``timeout`` only.
 
     Raises:
         AthenaError: There is neither a switched-on provider with a key nor a usable agent.
@@ -250,23 +263,20 @@ def build_router(
     plain = TIERS if tiers is None else tiers  # with the keys found, the models there would be without any settings
     if tiers is None:
         tiers = OTHER_FAMILY_TIERS if settings.judge_other_family else TIERS
-    agent = _chosen_agent(settings)
+    runner = agent_runner or run_process
+    agent = _chosen_agent(settings, None if checks_path is None else Path(checks_path), runner)
     if agent is None and not any(keys.values()):
         raise AthenaError(
             "no LLM provider key is set for a provider that is switched on (NVIDIA_API_KEY, OPENROUTER_API_KEY or "
-            "OPENAI_API_KEY, in the environment settings or the dashboard) and no coding agent is chosen, switched on "
-            "and installed"
+            "OPENAI_API_KEY, in the environment settings or the dashboard) and no coding agent is chosen, switched on, "
+            "installed and checked (`athena models check`)"
         )
     rank = {provider: position for position, provider in reversed(list(enumerate(settings.order)))}
-    built: dict[str, FallbackLLM] = {}
-    scopes: dict[str, str] = {}
     agent_options: dict[str, Any] = {"timeout": client_options["timeout"]} if "timeout" in client_options else {}
     health = HealthRegistry(health_path)  # one list for all tiers: a model is the same model whichever tier asks
-    for tier, entries in tiers.items():
+
+    def providers(entries: Sequence[tuple[str, str]]) -> list[ChatClient]:
         clients: list[ChatClient] = []
-        if agent is not None:
-            name, path = agent
-            clients.append(AgentClient(name, path=path, runner=agent_runner or run_process, **agent_options))
         for provider, model in sorted(entries, key=lambda entry: rank.get(entry[0], len(rank))):  # a stable sort
             spec = PROVIDERS[provider]
             if not keys.get(provider):
@@ -278,8 +288,30 @@ def build_router(
                     **client_options,  # type: ignore[arg-type]
                 )
             )
-        if clients:
-            built[tier] = FallbackLLM(clients, health)
-            if built[tier].names != [f"{provider}:{model}" for provider, model in plain[tier] if found.get(provider)]:
-                scopes[tier] = "\n".join(built[tier].names)
-    return StaticRouter(built, meter=meter, cache=cache, judge_other_family=settings.judge_other_family, cache_scopes=scopes)
+        return clients
+
+    def scope(chain: FallbackLLM, tier: str) -> str:
+        usual = [f"{provider}:{model}" for provider, model in plain[tier] if found.get(provider)]
+        return "" if chain.names == usual else "\n".join(chain.names)
+
+    built: dict[str, FallbackLLM] = {}
+    scopes: dict[str, str] = {}
+    background: dict[str, FallbackLLM] = {}
+    background_scopes: dict[str, str] = {}
+    for tier, entries in tiers.items():
+        leading: list[ChatClient] = []
+        if agent is not None:
+            name, path = agent
+            leading.append(AgentClient(name, path=path, runner=runner, **agent_options))
+        clients = [*leading, *providers(entries)]
+        if not clients:
+            continue
+        built[tier] = FallbackLLM(clients, health)
+        scopes[tier] = scope(built[tier], tier)
+        others = providers(entries) if leading and any(keys.values()) else []  # with no key at all the agent is the only route
+        if others:
+            background[tier] = FallbackLLM(others, health)
+            background[tier]._timeouts = built[tier]._timeouts
+            background_scopes[tier] = scope(background[tier], tier)
+    return StaticRouter(built, meter=meter, cache=cache, judge_other_family=settings.judge_other_family, cache_scopes=scopes,
+                        background=background, background_scopes=background_scopes)

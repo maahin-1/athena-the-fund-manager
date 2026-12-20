@@ -58,6 +58,7 @@ from typing import Any
 from athena.llm.errors import ProviderError
 
 TIMEOUT_SECONDS = 120.0
+VERSION_SECONDS = 30.0
 DEFAULT_MODEL = "default"  # no --model option: the agent uses the model it is set to
 CHECK_FILE = "athena-tool-check.txt"
 CHECK_SYSTEM = "You are a tool check."
@@ -454,6 +455,21 @@ class AgentClient:
         self.last_usage = _usage(last.get("usage"))
         entry["outcome"] = "ok"
         return reply
+
+
+def agent_version(name: str, executable: str, runner: Runner = run_process) -> str:
+    """The first line ``executable --version`` prints, or "" when it cannot be had. No prompt is sent."""
+    client = AgentClient(name, path=executable, runner=runner)
+    try:
+        argv = [*_launch(executable), "--version"]
+        with tempfile.TemporaryDirectory(prefix="athena-agent-", ignore_cleanup_errors=True) as scratch:
+            result = runner(argv, b"", scratch, client._env(), VERSION_SECONDS)
+    except (OSError, ValueError):
+        return ""
+    if result.timed_out or result.returncode != 0:
+        return ""
+    lines = result.stdout.decode("utf-8", errors="replace").strip().splitlines()
+    return lines[0].strip()[:200] if lines else ""
 
 
 def self_check(client: AgentClient) -> tuple[bool, str]:

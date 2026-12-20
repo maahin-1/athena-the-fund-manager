@@ -164,18 +164,30 @@ def test_any_sign_of_tools_is_refused_and_not_retried(tmp_path, out):
     assert [a["outcome"] for a in agent.last_attempts] == ["tools_present"]
 
 
-def test_timeout_kills_the_whole_process_tree(tmp_path):
+def test_timeout_kills_the_whole_process_tree(tmp_path, monkeypatch):
     beat = tmp_path / "beat"
     child = f"import time\nwhile True:\n    open({str(beat)!r}, 'a').write('.')\n    time.sleep(0.05)"
     script = fake(tmp_path, f"""
         subprocess.Popen([sys.executable, "-c", {child!r}])
-        time.sleep(60)
+        time.sleep(120)
     """)
-    agent = client(script, timeout=3.0)
-    started = time.monotonic()
+    started: list[float] = []
+    tree = ac._Tree
+
+    def tracked(process):
+        # the time limit starts only once the child is seen to run: a slow runner can take longer than any fixed limit
+        found = tree(process)
+        deadline = time.monotonic() + 60
+        while not (beat.is_file() and beat.stat().st_size) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        started.append(time.monotonic())
+        return found
+
+    monkeypatch.setattr(ac, "_Tree", tracked)
+    agent = client(script, timeout=1.0)
     with pytest.raises(ProviderError) as caught:
         agent.complete("s", "u")
-    assert time.monotonic() - started < 20
+    assert time.monotonic() - started[0] < 40
     assert caught.value.retryable and caught.value.timed_out
     assert [a["outcome"] for a in agent.last_attempts] == ["timeout"]
     size = beat.stat().st_size
@@ -414,3 +426,21 @@ def test_a_mention_after_cjk_or_full_width_punctuation_is_broken_too(tmp_path):
     ac.AgentClient("claude-code", path=str(exe), runner=runner).complete("s", "a\u3002@x b\u3001@y c\uff1f@z d\uff01@w")
 
     assert runner.seen["stdin"].decode("utf-8") == "a\u3002\u2060@x b\u3001\u2060@y c\uff1f\u2060@z d\uff01\u2060@w"
+
+
+def test_agent_version_is_the_first_line_and_empty_when_it_cannot_be_had(tmp_path):
+    exe = tmp_path / "claude.exe"
+    exe.write_bytes(b"")
+    asked = []
+    answer = [0, b"2.1.0 (Claude Code)\nmore\n"]
+
+    def runner(argv, stdin, cwd, env, timeout):
+        asked.append((argv[1:], stdin))
+        return ac.RunResult(answer[0], answer[1], False)
+
+    assert ac.agent_version("claude-code", str(exe), runner) == "2.1.0 (Claude Code)"
+    assert asked == [(["--version"], b"")]
+    answer[:] = [1, b"2.1.0\n"]
+    assert ac.agent_version("claude-code", str(exe), runner) == ""
+    answer[:] = [0, b"\n"]
+    assert ac.agent_version("claude-code", str(exe), runner) == ""

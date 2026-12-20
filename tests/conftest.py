@@ -32,8 +32,9 @@ def _a_test_cannot_move_the_working_directory_for_the_next(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _tests_never_use_the_owners_model_settings(monkeypatch):
-    """``build_router`` reads the model settings and the key store by default. In every test the store sees no file in
-    the project's ``.athena`` folder and cannot write one; temporary paths work as usual."""
+    """``build_router`` reads the model settings, the key store and the record of checked agents by default. In every test
+    the store sees no file in the project's ``.athena`` folder and cannot write one; temporary paths work as usual. With no
+    record, no coding agent counts as checked, so none is started."""
     from athena.llm import store
 
     read, write, real = store._read_object, store._write_object, store.SETTINGS_PATH.parent
@@ -42,7 +43,7 @@ def _tests_never_use_the_owners_model_settings(monkeypatch):
         return None if path.parent == real else read(path)
 
     def guarded_write(path, data):
-        assert path.parent != real, "a test tried to write the owner's model settings or keys"
+        assert path.parent != real, "a test tried to write the owner's model settings, keys or agent checks"
         write(path, data)
 
     monkeypatch.setattr(store, "_read_object", guarded_read)

@@ -28,7 +28,7 @@ tools.load_all()
 DESTRUCTIVE = {"trade_cancel", "trade_kill", "dashboard_stop"}
 OPEN_WORLD = {
     "trade_book", "trade_cancel", "trade_confirm", "trade_kill", "trade_orders", "trade_preview",
-    "backtest", "analyse", "verdict", "dashboard_start", "brokers_portfolio",
+    "backtest", "analyse", "verdict", "dashboard_start", "brokers_portfolio", "models_check",
 }  # brokers_status is not here: it reads the limits file and calls nobody
 
 LIVE = "live_delivery"

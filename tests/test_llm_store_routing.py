@@ -3,6 +3,7 @@ runner; no model is asked."""
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -33,21 +34,37 @@ def keys_path(tmp_path):
 
 
 @pytest.fixture
-def build(tmp_path, settings_path, keys_path):
+def build(tmp_path, settings_path, keys_path, checks_path):
     def make(environ=None, **options):
-        options = {"settings_path": settings_path, "keys_path": keys_path, "health_path": None, **options}
+        options = {"settings_path": settings_path, "keys_path": keys_path, "checks_path": checks_path, "health_path": None, **options}
         return build_router(env_file=tmp_path / "no-settings-file", environ=ALL_KEYS if environ is None else environ, **options)
 
     return make
 
 
 @pytest.fixture
-def installed(monkeypatch, tmp_path):
-    """Every agent is found, as a file in the temporary folder."""
+def checks_path(tmp_path):
+    return tmp_path / ".athena" / "agent_checks.json"
+
+
+VERSION = "9.9.9 (fake)"
+
+
+@pytest.fixture
+def unchecked(monkeypatch, tmp_path):
+    """Every agent is found, as a file in the temporary folder, and answers ``--version`` with ``VERSION``."""
     executable = tmp_path / "agent.py"
     executable.write_text("", encoding="utf-8")
     monkeypatch.setattr(routing, "find_agent", lambda name, path=None: str(executable))
+    monkeypatch.setattr(store, "agent_version", lambda name, path, runner=None: VERSION)
     return executable
+
+
+@pytest.fixture
+def installed(unchecked, checks_path):
+    """As ``unchecked``, with a passed check on record."""
+    store.record_check("claude-code", str(unchecked), VERSION, checks_path)
+    return unchecked
 
 
 def choose(path, *, enabled=None, order=(), agent=None):
@@ -55,7 +72,8 @@ def choose(path, *, enabled=None, order=(), agent=None):
 
 
 def names(router):
-    return {tier: router.client_for(role).names for role, tier in routing.ROLE_TIERS.items()}
+    """By role: two roles can share a tier and still be served differently."""
+    return {role: router.client_for(role).names for role in routing.ROLE_TIERS}
 
 
 def providers(router):
@@ -63,7 +81,7 @@ def providers(router):
 
 
 def configured():
-    return {tier: [f"{provider}:{model}" for provider, model in TIERS[tier]] for tier in routing.ROLE_TIERS.values()}
+    return {role: [f"{provider}:{model}" for provider, model in TIERS[tier]] for role, tier in routing.ROLE_TIERS.items()}
 
 
 def test_without_a_settings_file_every_tier_is_as_configured(build):
@@ -126,20 +144,38 @@ def test_order_moves_providers_within_each_tier_and_keeps_their_models_in_order(
     assert providers(router)["judge"] == ["openai", "nvidia", "openrouter"]
 
 
-def test_a_chosen_agent_is_first_in_every_tier(build, settings_path, installed):
+LEADS = ("specialist", "judge")
+BACKGROUND = ("resolver", "reader", "reader_retry")
+
+
+def test_a_chosen_agent_leads_the_analysts_and_the_judge_only(build, settings_path, installed):
     choose(settings_path, enabled={"claude-code": True}, order=("openai",), agent="claude-code")
 
-    for tier, clients in names(build()).items():
-        assert clients[0] == "claude-code:default", tier
-        assert sorted(clients[1:]) == sorted(configured()[tier]), tier
+    found = names(build())
+
+    assert set(found) == {*LEADS, *BACKGROUND}
+    for role in LEADS:
+        assert found[role][0] == "claude-code:default", role
+        assert sorted(found[role][1:]) == sorted(configured()[role]), role
+    for role in BACKGROUND:
+        assert sorted(found[role]) == sorted(configured()[role]), role
+    assert found["reader_retry"][0].startswith("openai:")  # it shares the specialists' tier, and the owner's order
 
 
-def test_an_agent_without_any_key_serves_every_tier(build, settings_path, installed):
+def test_background_readers_keep_their_cache_keys_and_the_analysts_do_not(build, settings_path, installed, tmp_path, answering):
+    choose(settings_path, enabled={"claude-code": True}, agent="claude-code")
+    router = build(cache=kept(tmp_path), agent_runner=agent_replies)
+
+    assert router.client_for("reader_retry").complete("s", "u") == "old"
+    assert router.client_for("specialist").complete("s", "u") == "new"
+
+
+def test_an_agent_without_any_key_serves_every_role(build, settings_path, installed):
     choose(settings_path, enabled={"claude-code": True}, agent="claude-code")
 
     router = build(environ={})
 
-    assert names(router) == {tier: ["claude-code:default"] for tier in routing.ROLE_TIERS.values()}
+    assert names(router) == {role: ["claude-code:default"] for role in routing.ROLE_TIERS}
 
 
 def test_the_agent_answers_through_the_given_runner(build, settings_path, installed):
@@ -339,3 +375,99 @@ def test_an_undecodable_settings_file_of_the_environment_is_warned_about_once_by
     warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
     assert len(warnings) == 1 and undecodable.name in warnings[0]
     assert str(tmp_path) not in warnings[0] and SECRET not in caplog.text and "codec" not in caplog.text
+
+
+@pytest.mark.parametrize("record", ["none", "another-path", "another-version", "no-version-now"])
+def test_an_agent_without_a_matching_passed_check_is_left_out_with_one_warning(
+    build, settings_path, checks_path, unchecked, monkeypatch, caplog, tmp_path, record
+):
+    choose(settings_path, enabled={"claude-code": True}, agent="claude-code")
+    if record != "none":
+        where = tmp_path / "elsewhere.py" if record == "another-path" else unchecked
+        store.record_check("claude-code", str(where), "0.1" if record == "another-version" else VERSION, checks_path)
+    if record == "no-version-now":
+        monkeypatch.setattr(store, "agent_version", lambda name, path, runner=None: "")
+
+    assert names(build()) == configured()
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1 and "athena models check" in warnings[0]
+    with pytest.raises(AthenaError, match="athena models check"):
+        build(environ={})
+
+
+def test_an_unusable_record_of_checks_counts_as_not_checked(build, settings_path, checks_path, unchecked):
+    choose(settings_path, enabled={"claude-code": True}, agent="claude-code")
+    checks_path.parent.mkdir(exist_ok=True)
+    checks_path.write_text("{", encoding="utf-8")
+
+    assert names(build()) == configured()
+
+
+def test_without_a_record_no_process_is_started(build, settings_path, unchecked, monkeypatch):
+    choose(settings_path, enabled={"claude-code": True}, agent="claude-code")
+    monkeypatch.setattr(store, "agent_version", lambda *a, **k: pytest.fail("asked for a version"))
+
+    assert names(build()) == configured()
+
+
+def checking_runner(*, tools: tuple = (), version: str = VERSION):
+    sent = []
+
+    def runner(argv, stdin, cwd, env, timeout):
+        sent.append(argv[-1])
+        if argv[-1] == "--version":
+            return RunResult(0, f"{version}\n".encode(), False)
+        lines = (
+            {"type": "system", "subtype": "init", "tools": list(tools), "mcp_servers": []},
+            {"type": "result", "is_error": False, "result": "NO TOOLS"},
+        )
+        return RunResult(0, "\n".join(map(json.dumps, lines)).encode(), False)
+
+    runner.sent = sent
+    return runner
+
+
+def test_a_passed_check_is_recorded_and_lets_the_agent_in(build, settings_path, checks_path, tmp_path, monkeypatch):
+    executable = tmp_path / "agent.py"
+    executable.write_text("", encoding="utf-8")
+    monkeypatch.setattr(routing, "find_agent", lambda name, path=None: str(executable))
+    choose(settings_path, enabled={"claude-code": True}, agent="claude-code")
+    runner = checking_runner()
+
+    passed, reason, version = store.run_check("claude-code", str(executable), checks_path, runner)
+
+    assert (passed, version) == (True, VERSION) and reason
+    assert runner.sent[0] == "--version" and len(runner.sent) == 2
+    saved = json.loads(checks_path.read_text(encoding="utf-8"))
+    assert saved["claude-code"]["path"] == os.path.realpath(executable) and saved["claude-code"]["version"] == VERSION
+    assert list(checks_path.parent.glob("*.tmp")) == []
+    router = build(agent_runner=runner)
+    assert router.client_for("specialist").names[0] == "claude-code:default"
+
+
+def test_a_failed_check_removes_the_earlier_pass(checks_path, tmp_path):
+    executable = tmp_path / "agent.py"
+    executable.write_text("", encoding="utf-8")
+    store.record_check("claude-code", str(executable), VERSION, checks_path)
+
+    passed, reason, _ = store.run_check("claude-code", str(executable), checks_path, checking_runner(tools=("Bash",)))
+
+    assert passed is False and "tool" in reason
+    assert not store.check_passed("claude-code", str(executable), checks_path, checking_runner())
+
+
+def test_an_agent_that_gives_no_version_is_not_asked_anything_else(checks_path, tmp_path):
+    executable = tmp_path / "agent.py"
+    executable.write_text("", encoding="utf-8")
+    runner = checking_runner(version="")
+
+    passed, reason, _ = store.run_check("claude-code", str(executable), checks_path, runner)
+
+    assert passed is False and "--version" in reason and runner.sent == ["--version"]
+
+
+def test_the_guard_covers_the_record_of_checks():
+    assert store.CHECKS_PATH.parent == store.SETTINGS_PATH.parent
+    with pytest.raises(AssertionError, match="owner's"):
+        store.record_check("claude-code", "agent", VERSION)

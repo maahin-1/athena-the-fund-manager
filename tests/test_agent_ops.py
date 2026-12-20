@@ -20,7 +20,7 @@ import pytest
 from athena.agent import cli, paths, t_dashboard, t_jobs, t_status, tools
 from athena.llm import router as routing
 from athena.llm import store
-from athena.llm.agent_client import AGENTS
+from athena.llm.agent_client import AGENTS, RunResult
 from athena.llm.store import ModelSettings
 from athena.strategies.presets import PRESETS
 
@@ -615,9 +615,29 @@ def models(monkeypatch, tmp_path):
         settings = tmp_path / ".athena" / "models.json"
         keys = tmp_path / ".athena" / "keys.json"
         usage = tmp_path / ".athena" / "llm_usage.jsonl"
+        checks = tmp_path / ".athena" / "agent_checks.json"
+        executable = str(tmp_path / "claude.exe")
+        sent: list[str] = []
+        agent_tools: list[str] = []
+
+    Paths.sent, Paths.agent_tools = [], []
+    Path(Paths.executable).write_bytes(b"")
 
     def found(name, path=None):
-        return str(tmp_path / "claude") if name == "claude-code" else None
+        return Paths.executable if name == "claude-code" else None
+
+    def runner(argv, stdin, cwd, env, timeout):
+        Paths.sent.append(argv[-1])
+        if argv[-1] == "--version":
+            return RunResult(0, b"9.9.9 (fake)\n", False)
+        lines = (
+            {"type": "system", "subtype": "init", "tools": Paths.agent_tools, "mcp_servers": []},
+            {"type": "result", "is_error": False, "result": "NO TOOLS"},
+        )
+        return RunResult(0, "\n".join(map(json.dumps, lines)).encode(), False)
+
+    monkeypatch.setattr(t_status, "CHECKS_PATH", Paths.checks)
+    monkeypatch.setattr(t_status, "AGENT_RUNNER", runner)
 
     monkeypatch.setattr(t_status, "SETTINGS_PATH", Paths.settings)
     monkeypatch.setattr(t_status, "KEYS_PATH", Paths.keys)
@@ -646,7 +666,7 @@ def test_models_status_without_any_settings(models):
     assert data["order"] == ["openrouter", "nvidia", "openai"]
     agents = {row["name"]: row for row in data["agents"]}
     assert set(agents) == set(AGENTS)
-    assert agents["claude-code"] == {"name": "claude-code", "found": True, "supported": True, "reason": "", "enabled": False, "chosen": False}
+    assert agents["claude-code"] == {"name": "claude-code", "found": True, "supported": True, "reason": "", "enabled": False, "chosen": False, "check": "not checked"}
     assert agents["codex"]["supported"] is False and agents["codex"]["found"] is False and "apply_patch" in agents["codex"]["reason"]
     assert data["judge_other_family"] is False and data["judge_note"] is None
     assert data["last_answer"] is None and data["settings_problem"] is None
@@ -707,3 +727,56 @@ def test_models_status_with_an_unusable_settings_file_says_so_without_its_conten
     got = tools.call("models_status", {})
 
     assert "models.json" in got["data"]["settings_problem"] and STORED_SECRET not in json.dumps(got)
+
+
+WARNING = "Using a subscription this way may breach the vendor's terms and can get your account limited."
+
+
+def test_models_status_warns_when_an_agent_can_be_selected(models, monkeypatch):
+    assert _models()["warning"] == WARNING
+
+    monkeypatch.setattr(t_status, "find_agent", lambda name, path=None: None)
+
+    assert _models()["warning"] is None
+
+
+def test_models_check_says_what_it_spends_and_is_not_read_only():
+    tool = tools.REGISTRY["models_check"]
+    assert tool.read_only is False and tool.calls_model is True and tool.cli_path == ["models", "check"]
+    assert "one small prompt on your subscription" in tool.summary
+    assert [(p.name, p.required) for p in tool.params] == [("agent", False)]
+
+
+def test_models_check_records_a_pass_and_status_shows_it(models):
+    got = tools.call("models_check", {"agent": "claude-code"})
+
+    assert got["ok"] is True, got
+    assert got["data"]["agent"] == "claude-code" and got["data"]["version"] == "9.9.9 (fake)"
+    assert models.sent[0] == "--version" and models.checks.is_file()
+    rows = {row["name"]: row for row in _models()["agents"]}
+    assert rows["claude-code"]["check"] == "checked" and rows["codex"]["check"] == "not checked"
+
+
+def test_models_check_without_a_name_checks_the_chosen_agent(models):
+    assert tools.call("models_check", {})["ok"] is False and models.sent == []
+
+    store.save_settings(ModelSettings({"claude-code": True}, (), "claude-code", False), models.settings)
+
+    assert tools.call("models_check", {})["data"]["agent"] == "claude-code"
+
+
+def test_a_failed_models_check_is_an_error_and_is_not_recorded_as_checked(models):
+    models.agent_tools.append("Bash")
+
+    got = tools.call("models_check", {"agent": "claude-code"})
+
+    assert got["ok"] is False and "tool" in got["error"]
+    rows = {row["name"]: row for row in _models()["agents"]}
+    assert rows["claude-code"]["check"] == "not checked"
+
+
+@pytest.mark.parametrize(("agent", "said"), [("codex", "apply_patch"), ("gemini-cli", "not installed"), ("other", "unknown agent")])
+def test_models_check_starts_nothing_for_an_agent_it_cannot_check(models, agent, said):
+    got = tools.call("models_check", {"agent": agent})
+
+    assert got["ok"] is False and said in got["error"] and models.sent == []

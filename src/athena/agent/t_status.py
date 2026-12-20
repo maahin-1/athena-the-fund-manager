@@ -1,31 +1,46 @@
-"""The ``status`` tool (is the dashboard up, how are the jobs, is the data fresh, which keys are set) and the
-``models_status`` tool (how models are reached). Both only read; keys are entered in the dashboard."""
+"""The ``status`` tool (is the dashboard up, how are the jobs, is the data fresh, which keys are set), the
+``models_status`` tool (how models are reached) and the ``models_check`` tool (may a coding agent be used as a model).
+The first two only read; ``models_check`` sends one prompt to the agent and records the result. Keys are entered in the
+dashboard."""
 from __future__ import annotations
 
 import json
 import urllib.request
 from datetime import datetime, timezone
 
-from athena.agent.envelope import ok
+from athena.agent.envelope import fail, ok
 from athena.agent.tools import Param, Tool, redact, register
 from athena.contracts import AthenaError
-from athena.llm.agent_client import AGENTS, find_agent
+from athena.llm.agent_client import AGENTS, find_agent, run_process
 from athena.llm.budget import USAGE_PATH, Meter
 from athena.llm.envfile import DEFAULT_ENV_FILE as ENV_FILE
 from athena.llm.envfile import read_setting
 from athena.llm.router import PROVIDERS, TIERS, build_router
-from athena.llm.store import KEYS_PATH, SETTINGS_PATH, ModelSettings, key_status, load_settings
+from athena.llm.store import (
+    CHECKS_PATH,
+    KEYS_PATH,
+    SETTINGS_PATH,
+    ModelSettings,
+    check_passed,
+    key_status,
+    load_settings,
+    read_stored_keys,
+    run_check,
+)
 from athena.ops import gates
 from athena.ops.cli import assess_job
 from athena.ops.jobs import all_status
 
 DEFAULT_PORT = 8700
-# Each model key, and what is switched off when it is not set: the other providers take over, and with none set the model tools fail.
+# Each model key, and what is switched off when it is not set: the other routes take over, and with none the model tools fail.
+_WITHOUT = "model calls use {} if set, or a coding agent that is switched on and checked; with none of these analyse and verdict --fresh fail"
 KEYS = {
-    "OPENROUTER_API_KEY": "model calls use NVIDIA or OpenAI if set; otherwise analyse and verdict --fresh fail",
-    "NVIDIA_API_KEY": "model calls use OpenRouter or OpenAI if set; otherwise analyse and verdict --fresh fail",
-    "OPENAI_API_KEY": "model calls use OpenRouter or NVIDIA if set; otherwise analyse and verdict --fresh fail",
+    "OPENROUTER_API_KEY": _WITHOUT.format("NVIDIA or OpenAI"),
+    "NVIDIA_API_KEY": _WITHOUT.format("OpenRouter or OpenAI"),
+    "OPENAI_API_KEY": _WITHOUT.format("OpenRouter or NVIDIA"),
 }
+SUBSCRIPTION_WARNING = "Using a subscription this way may breach the vendor's terms and can get your account limited."
+AGENT_RUNNER = run_process  # starts a coding agent; the tests replace it
 _PROBE_SECONDS = 2
 _PROBE_BODY_MAX = 65536
 
@@ -79,11 +94,12 @@ def _data(now: datetime) -> list[dict]:
 def _keys() -> dict[str, dict[str, str]]:
     """Whether each key is set, and what is switched off without it. The value is never kept, shown or logged."""
     out: dict[str, dict[str, str]] = {}
+    stored = read_stored_keys(KEYS_PATH)  # entered in the dashboard; a file that cannot be used holds none
     for name, without in KEYS.items():
         try:
-            state = "set" if read_setting(name) else "not set"
+            state = "set" if read_setting(name) or name in stored else "not set"
         except Exception:  # noqa: BLE001 - an unreadable settings file must not break status
-            state = "unknown"
+            state = "set" if name in stored else "unknown"
         out[name] = {"state": state, "without": without}
     return out
 
@@ -115,7 +131,8 @@ def _judge_note() -> str | None:
     """Why a judge of another family than the analysts cannot be had; None when it can. It builds the router, which
     reads the settings and keys and asks no model. The analysts' family is taken from the model they are asked first."""
     try:
-        router = build_router(env_file=ENV_FILE, settings_path=SETTINGS_PATH, keys_path=KEYS_PATH, health_path=None)
+        router = build_router(env_file=ENV_FILE, settings_path=SETTINGS_PATH, keys_path=KEYS_PATH, health_path=None,
+                              checks_path=CHECKS_PATH, agent_runner=AGENT_RUNNER)
         analyst = router.client_for("specialist").names[0]
         if router.judge_client(analyst)[1] == "other":
             return None
@@ -132,11 +149,47 @@ def _last_answer() -> dict[str, str] | None:
     return None
 
 
+def _agent_row(name: str, settings: ModelSettings) -> dict:
+    spec, path = AGENTS[name], find_agent(name)
+    checked = path is not None and spec.supported and check_passed(name, path, CHECKS_PATH, AGENT_RUNNER)
+    return {
+        "name": name,
+        "found": path is not None,
+        "supported": spec.supported,
+        "reason": spec.reason,
+        "enabled": settings.enabled.get(name) is True,
+        "chosen": settings.agent == name,
+        "check": "checked" if checked else "not checked",
+    }
+
+
+def _check_agent(args: dict) -> dict:
+    name = args.get("agent")
+    if not name:
+        settings = load_settings(SETTINGS_PATH)
+        name = settings.agent if settings else None
+    if not name:
+        return fail("no coding agent is chosen", "name one: `athena models check --agent claude-code`")
+    if name not in AGENTS:
+        return fail(redact(f"unknown agent: {name}"), f"one of {', '.join(AGENTS)}")
+    spec = AGENTS[name]
+    if not spec.supported:
+        return fail(spec.reason, "use another agent or a provider key")
+    path = find_agent(name)
+    if path is None:
+        return fail(f"the {spec.command} command was not found", "install the agent and sign in, then check it again")
+    passed, reason, version = run_check(name, path, CHECKS_PATH, AGENT_RUNNER)
+    if not passed:
+        return fail(redact(reason), "the agent is not used as a model; see docs/agents.md")
+    return ok({"agent": name, "version": redact(version), "reason": reason})
+
+
 def _models(args: dict) -> dict:
     settings = load_settings(SETTINGS_PATH) or ModelSettings({}, (), None, False)
     keys = key_status(ENV_FILE, path=KEYS_PATH)
     configured = (*settings.order, *(provider for provider, _ in TIERS["mid"]))  # ranked ones first, the rest as in a tier
     order = [name for name in dict.fromkeys(configured) if name in PROVIDERS]
+    agents = [_agent_row(name, settings) for name in AGENTS]
     return ok(
         {
             "providers": [
@@ -144,17 +197,8 @@ def _models(args: dict) -> dict:
                 for name in order
             ],
             "order": order,
-            "agents": [
-                {
-                    "name": name,
-                    "found": find_agent(name) is not None,
-                    "supported": spec.supported,
-                    "reason": spec.reason,
-                    "enabled": settings.enabled.get(name) is True,
-                    "chosen": settings.agent == name,
-                }
-                for name, spec in AGENTS.items()
-            ],
+            "agents": agents,
+            "warning": SUBSCRIPTION_WARNING if any(a["found"] and a["supported"] for a in agents) else None,
             "judge_other_family": settings.judge_other_family,
             "judge_note": _judge_note() if settings.judge_other_family else None,
             "last_answer": _last_answer(),
@@ -170,6 +214,18 @@ register(
         params=(),
         run=_models,
         read_only=True,
+    )
+)
+
+
+register(
+    Tool(
+        name="models_check",
+        summary="Check that a coding agent runs with its tools off and record the result; it runs the agent's --version and sends one small prompt on your subscription",
+        params=(Param("agent", str, "the agent to check; the chosen one when left out", required=False, choices=tuple(AGENTS)),),
+        run=_check_agent,
+        read_only=False,
+        calls_model=True,
     )
 )
 

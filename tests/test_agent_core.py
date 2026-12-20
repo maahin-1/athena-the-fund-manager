@@ -6,6 +6,7 @@ from datetime import datetime
 
 import pytest
 
+from athena.llm import store
 from athena.agent import capture, envelope, tools
 
 
@@ -429,3 +430,19 @@ def test_the_unknown_tool_hint_points_at_a_command_that_exists(capsys):
     assert cli.main(["tools"]) == 0
     printed = json.loads(capsys.readouterr().out)
     assert printed["ok"] is True and [row["name"] for row in printed["data"]] == sorted(tools.REGISTRY)
+
+
+def test_redact_hides_a_key_stored_from_the_dashboard_and_reads_it_again(monkeypatch, tmp_path):
+    now = [1000.0]
+    keys = tmp_path / ".athena" / "keys.json"
+    monkeypatch.setattr(tools, "_now", lambda: now[0])
+    monkeypatch.setattr(tools, "KEYS_PATH", keys)
+    monkeypatch.setattr(tools, "_secret_cache", None)
+    text = "refused for stored-value-1234567890 and short12"
+    assert tools.redact(text) == text  # nothing is stored yet
+
+    store.set_key("OPENAI_API_KEY", "stored-value-1234567890", keys)
+    store.set_key("NVIDIA_API_KEY", "short12", keys)
+    now[0] += tools.SECRET_CACHE_SECONDS
+
+    assert tools.redact(text) == "refused for <redacted> and short12"  # under 8 characters: kept

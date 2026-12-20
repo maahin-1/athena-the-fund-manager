@@ -1,4 +1,5 @@
-"""The owner's model settings (``.athena/models.json``) and the keys entered in the dashboard (``.athena/keys.json``).
+"""The owner's model settings (``.athena/models.json``), the keys entered in the dashboard (``.athena/keys.json``) and
+the coding agents that passed their check (``.athena/agent_checks.json``).
 
 In the settings, a provider that ``enabled`` does not name is left as it is by default; a coding agent is on only when
 ``enabled`` holds True for it. No message or log line here carries a key or the content of either file."""
@@ -10,14 +11,16 @@ import os
 import tempfile
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from athena.llm.agent_client import AGENTS
+from athena.llm.agent_client import AGENTS, AgentClient, Runner, agent_version, run_process, self_check
 from athena.llm.envfile import DEFAULT_ENV_FILE, PROJECT_ROOT, read_setting
 
 SETTINGS_PATH = PROJECT_ROOT / ".athena" / "models.json"
 KEYS_PATH = PROJECT_ROOT / ".athena" / "keys.json"
+CHECKS_PATH = PROJECT_ROOT / ".athena" / "agent_checks.json"
 KEY_NAMES = ("NVIDIA_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY")  # each `router.ProviderSpec.key_name`
 PROVIDER_NAMES = ("nvidia", "openrouter", "openai")  # the keys of `router.PROVIDERS`; not imported: the router uses this module
 
@@ -194,3 +197,53 @@ def key_status(
     """Whether each provider key is set, in the environment settings or in the store. Never the values."""
     stored = read_stored_keys(path)
     return {name: bool(environment_key(name, env_file, environ) or stored.get(name)) for name in KEY_NAMES}
+
+
+def _load_checks(path: Path) -> dict[str, Any]:
+    """The records of passed checks by agent name; a file that cannot be used holds none."""
+    try:
+        return _read_object(path) or {}
+    except ValueError:
+        return {}
+
+
+def record_check(name: str, executable: str, version: str, path: Path = CHECKS_PATH) -> None:
+    """Note that the agent at ``executable``, at this ``version``, passed ``self_check``."""
+    path = Path(path)
+    record = {"path": os.path.realpath(executable), "version": version, "checked_at": datetime.now(timezone.utc).isoformat()}
+    _write_object(path, {**_load_checks(path), name: record})
+
+
+def forget_check(name: str, path: Path = CHECKS_PATH) -> None:
+    path = Path(path)
+    checks = _load_checks(path)
+    if checks.pop(name, None) is not None:
+        _write_object(path, checks)
+
+
+def check_passed(name: str, executable: str, path: Path = CHECKS_PATH, runner: Runner = run_process) -> bool:
+    """Whether a passed check is on record for this agent, this executable and the version it reports now. The agent is
+    started (for ``--version``) only when the name and the executable already match."""
+    record = _load_checks(Path(path)).get(name)
+    if not isinstance(record, dict) or record.get("path") != os.path.realpath(executable):
+        return False
+    version = agent_version(name, executable, runner)
+    return bool(version) and record.get("version") == version
+
+
+def run_check(name: str, executable: str, path: Path = CHECKS_PATH, runner: Runner = run_process) -> tuple[bool, str, str]:
+    """``self_check`` the agent and record the outcome: ``(passed, reason, version)``. A failed check removes an earlier
+    pass.
+
+    This sends one prompt to the agent.
+    """
+    version = agent_version(name, executable, runner)
+    if not version:
+        passed, reason = False, f"{name}: the command did not answer --version, so no prompt was sent"
+    else:
+        passed, reason = self_check(AgentClient(name, path=executable, runner=runner))
+    if passed:
+        record_check(name, executable, version, path)
+    else:
+        forget_check(name, path)
+    return passed, reason, version

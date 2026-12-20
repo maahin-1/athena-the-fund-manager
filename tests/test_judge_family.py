@@ -198,3 +198,25 @@ def test_the_live_runner_chooses_the_judge_when_the_council_is_convened(tmp_path
     judge_router._tiers["mid"] = chain(NVIDIA_B)
     runner = live_runner(tmp_path / "w.duckdb", env_file=tmp_path / "none.env", calibration=Calibration(), router=judge_router, council_mode="always")
     assert runner._council.judge_for == judge_router.judge_client
+
+
+@pytest.mark.parametrize(("call", "counted"), [
+    ({"origin": "live", "responding_model": "unknown", "outcome": "unknown_outcome"}, False),
+    ({"origin": "live", "responding_model": "unknown", "outcome": "refused"}, False),
+    ({"origin": "cache", "responding_model": "cache (unknown)", "outcome": "answered"}, True),
+])
+def test_only_an_answered_request_of_unknown_origin_is_an_unknown_analyst_family(tmp_path, call, counted):
+    class Noting(Analyst):
+        def analyze(self, packet):
+            envelope.note_call(**call)
+            return super().analyze(packet)
+
+    specialists = {name: (Noting if i == 0 else Analyst)(a.signal, NVIDIA_B) for i, (name, a) in enumerate(people().items())}
+    judge_router = router(FallbackLLM([Model(NVIDIA_A, JUDGE), Model(GOOGLE, JUDGE)]))
+    council = Council(Script(case("Up from 100 (T1)."), case("Dear at 100 (T1).")), None, "", ALWAYS, judge_for=judge_router.judge_client)
+    runner = VerdictRunner(database(tmp_path), specialists, Calibration(), lambda: NOW + timedelta(minutes=1), model="fake", council=council)
+
+    entry = runner.make("TCS")["payload"]["council"]["judge"]
+
+    assert entry["family"] == "google"
+    assert entry["family_differs"] is (not counted) and entry["family_check"] == ("same" if counted else "other")

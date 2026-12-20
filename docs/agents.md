@@ -29,6 +29,7 @@ Every answer is one JSON object: `{ok, data, as_of}` when it worked (with a `dis
 | `dashboard_stop` | Stop the dashboard that `dashboard start` started; it never stops one started anywhere else | changes state |
 | `fundamentals` | Key figures, quarters, annual statements, ratios and growth for one company, from the stored filings | read-only |
 | `jobs_list` | How the background data jobs are doing, and which the supervisor runs, how often, and which are switched off | read-only |
+| `models_check` | Check that a coding agent runs with its tools off and record the result; it runs the agent's --version and sends one small prompt on your subscription | changes state, spends model calls |
 | `models_status` | How models are reached: which provider keys are set (never their values), the coding agents, the judge setting and the last model that answered | read-only |
 | `research` | Fundamentals, valuation and the stored verdict for one company in one answer; a part that fails is reported, not hidden | read-only |
 | `screen` | The stored screen rows for every stock, or only the given kinds (stock, etf, ...) | read-only |
@@ -50,11 +51,29 @@ Every answer is one JSON object: `{ok, data, as_of}` when it worked (with a `dis
 
 `trade_preview` checks the limit price against a live price, and the only live price Athena has is the dashboard's own stream on port 8700. With the dashboard not running it answers `ok: false`, "no live price: the dashboard on port 8700 is not running", with the hint `athena dashboard start`; with it running but no price for the symbol it says so, and for a symbol that is not in the universe it points at `athena search SYMBOL`. `dashboard_start` starts the dashboard without its background data jobs (they use the network and some call a model); add `jobs` (`athena dashboard start --jobs`) to start them too.
 
-The command names follow the tool names: `trade_preview` is `athena trade preview`, `jobs_list` is `athena jobs list`, `models_status` is `athena models status`, `agents_setup` is `athena agents setup`; a tool with no underscore is `athena <name>`.
+The command names follow the tool names: `trade_preview` is `athena trade preview`, `jobs_list` is `athena jobs list`, `models_status` is `athena models status`, `models_check` is `athena models check`, `agents_setup` is `athena agents setup`; a tool with no underscore is `athena <name>`.
 
 ## How models are reached
 
 `athena models status` shows it. No tool writes a key or a model setting: keys are entered in the dashboard only, and are stored in `.athena/keys.json`; a key in the environment settings wins over a stored one. `last_answer` comes from the usage log, so a reply served from the cache does not change it.
+
+### A coding agent as the model
+
+Using a subscription this way may breach the vendor's terms and can get your account limited.
+
+It is off until you turn it on. Only `claude-code` can be used; `codex` and `gemini-cli` cannot be run with their tools off, and `athena models status` says why.
+
+1. Install the agent and sign in to it.
+2. Write `.athena/models.json` yourself (no tool writes it). Both fields are needed: `enabled` switches the agent on, `agent` chooses it.
+
+   ```json
+   {"enabled": {"claude-code": true}, "agent": "claude-code"}
+   ```
+
+3. Run `athena models check` (the MCP tool `models_check`). It runs the agent's `--version`, then sends one small prompt on your subscription to see that the agent has no tools and attaches no file. A pass is recorded in `.athena/agent_checks.json` for that program and version. Athena does not use the agent without a matching record, so check again after the agent updates. The check is not counted against the daily request caps.
+4. `athena models status` shows the agent as `checked`.
+
+A checked agent answers first for the analysts and the judge (`analyse`, `verdict --fresh`, and the other work that asks as a specialist). The background readers of filings and documents keep using the API providers whenever any provider key is set, and use the agent only when there is no key.
 
 ## The portfolio in the dashboard
 
