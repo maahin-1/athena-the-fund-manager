@@ -164,3 +164,51 @@ def test_key_status_says_which_keys_are_set_and_holds_no_value(keys_path, tmp_pa
 
     assert status == {"NVIDIA_API_KEY": True, "OPENROUTER_API_KEY": False, "OPENAI_API_KEY": True}
     assert SECRET not in repr(status)
+
+
+@pytest.mark.parametrize("stored,read", [(f"  {SECRET}\n", SECRET), (" \t\n", ""), ("", "")])
+def test_a_stored_key_is_stripped_and_a_blank_one_is_unset(keys_path, tmp_path, stored, read):
+    keys_path.parent.mkdir()
+    keys_path.write_text(json.dumps({"OPENAI_API_KEY": stored}), encoding="utf-8")
+
+    assert store.read_stored_key("OPENAI_API_KEY", keys_path) == read
+    assert store.key_status(tmp_path / "no-settings-file", {}, keys_path)["OPENAI_API_KEY"] is bool(read)
+
+
+@pytest.mark.parametrize("bad", [" ", "\n", "\t", "\x00", "\x1b", "\x7f", "\u200b"])
+def test_a_key_with_white_space_or_a_control_character_is_refused_without_its_value(keys_path, bad):
+    with pytest.raises(ValueError, match="OPENAI_API_KEY") as refused:
+        store.set_key("OPENAI_API_KEY", f"{SECRET}{bad}tail", keys_path)
+
+    assert SECRET not in str(refused.value)
+    assert not keys_path.exists()
+
+
+@pytest.mark.parametrize(
+    "content",
+    [{"enabled": {SECRET: True}}, {"order": [SECRET]}, {"order": ["codex"]}, {"agent": SECRET}, {"agent": "openai"}],
+    ids=["enabled", "order", "agent-in-order", "agent", "provider-as-agent"],
+)
+def test_an_unknown_name_in_the_settings_is_a_problem_that_does_not_repeat_it(settings_path, content):
+    settings_path.parent.mkdir()
+    settings_path.write_text(json.dumps({**content, "judge_other_family": True}), encoding="utf-8")
+
+    loaded = store.load_settings(settings_path)
+
+    assert "models.json" in loaded.problem and "unknown" in loaded.problem
+    assert SECRET not in loaded.problem
+    assert loaded.judge_other_family is True  # the rest of the file is still used
+
+
+def test_the_provider_names_are_those_of_the_router():
+    assert set(store.PROVIDER_NAMES) == set(PROVIDERS)
+
+
+def test_key_status_reads_the_key_file_once(keys_path, tmp_path, monkeypatch):
+    store.set_key("OPENAI_API_KEY", SECRET, keys_path)
+    read, seen = store._read_object, []
+    monkeypatch.setattr(store, "_read_object", lambda path: seen.append(path) or read(path))
+
+    store.key_status(tmp_path / "no-settings-file", {}, keys_path)
+
+    assert seen == [keys_path]

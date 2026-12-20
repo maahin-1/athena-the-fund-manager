@@ -9,22 +9,25 @@ import logging
 import os
 import tempfile
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from athena.llm.agent_client import AGENTS
 from athena.llm.envfile import DEFAULT_ENV_FILE, PROJECT_ROOT, read_setting
 
 SETTINGS_PATH = PROJECT_ROOT / ".athena" / "models.json"
 KEYS_PATH = PROJECT_ROOT / ".athena" / "keys.json"
 KEY_NAMES = ("NVIDIA_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY")  # each `router.ProviderSpec.key_name`
+PROVIDER_NAMES = ("nvidia", "openrouter", "openai")  # the keys of `router.PROVIDERS`; not imported: the router uses this module
 
 _log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
 class ModelSettings:
-    """What the owner chose. ``problem`` is set when the file could not be used and these are the defaults."""
+    """What the owner chose. ``problem`` is set when the file could not be used and these are the defaults, or when
+    it names a provider or agent that does not exist and that name has no effect."""
 
     enabled: dict[str, bool]
     order: tuple[str, ...]
@@ -78,7 +81,8 @@ def _parse_settings(data: Mapping[str, Any]) -> ModelSettings | None:
 
 
 def load_settings(path: Path = SETTINGS_PATH) -> ModelSettings | None:
-    """The saved settings; None when there is no file; the defaults with ``problem`` set when it cannot be used."""
+    """The saved settings; None when there is no file; the defaults with ``problem`` set when it cannot be used.
+    A name in it that is not a provider or agent also sets ``problem``; the rest of the file is used."""
     path = Path(path)
     try:
         data = _read_object(path)
@@ -89,7 +93,15 @@ def load_settings(path: Path = SETTINGS_PATH) -> ModelSettings | None:
             return None
         settings = _parse_settings(data)
         if settings is not None:
-            return settings
+            known = (
+                set(settings.enabled) <= {*PROVIDER_NAMES, *AGENTS}
+                and set(settings.order) <= set(PROVIDER_NAMES)
+                and (settings.agent is None or settings.agent in AGENTS)
+            )
+            if known:
+                return settings
+            # the name is not repeated: it may be anything, a pasted key included
+            return replace(settings, problem=f"{path.name} names an unknown provider or agent, which has no effect")
         problem = f"{path.name} holds a setting of the wrong type"
     return ModelSettings({}, (), None, False, problem=f"{problem}; using the defaults")
 
@@ -113,22 +125,41 @@ def _load_keys(path: Path) -> dict[str, str]:
     return data
 
 
+def read_stored_keys(path: Path = KEYS_PATH) -> dict[str, str]:
+    """The stored keys by name, stripped, without the blank ones. A file that cannot be used is logged and holds none."""
+    try:
+        keys = _load_keys(Path(path))
+    except ValueError as error:
+        _log.warning("%s; no stored key is used. Fix or delete the file.", error)
+        return {}
+    return {name: value.strip() for name, value in keys.items() if value.strip()}
+
+
 def read_stored_key(name: str, path: Path = KEYS_PATH) -> str:
     """The stored key, or "" when there is none. A file that cannot be used is logged and reads as no key."""
     _check_name(name)
+    return read_stored_keys(path).get(name, "")
+
+
+def environment_key(
+    name: str, env_file: Path | str = DEFAULT_ENV_FILE, environ: Mapping[str, str] | None = None
+) -> str:
+    """``read_setting``, with an environment file that cannot be decoded counting as not set."""
     try:
-        return _load_keys(Path(path)).get(name, "")
-    except ValueError as error:
-        _log.warning("%s; no stored key is used. Fix or delete the file.", error)
+        return read_setting(name, env_file, environ)
+    except UnicodeDecodeError:  # not logged: the error holds the bytes of the file
         return ""
 
 
 def set_key(name: str, value: str, path: Path = KEYS_PATH) -> None:
-    """Store a key. Raises ``ValueError`` rather than replace a file that cannot be read, which would lose its keys."""
+    """Store a key. Raises ``ValueError``, never with the value, for a value that is empty or holds white space or a
+    control character, and rather than replace a file that cannot be read, which would lose its keys."""
     _check_name(name)
     value = value.strip()
     if not value:
         raise ValueError(f"the value for {name} is empty")
+    if " " in value or not value.isprintable():  # `isprintable` is false for every other space and control character
+        raise ValueError(f"the value for {name} holds white space or a control character")
     path = Path(path)
     _write_object(path, {**_load_keys(path), name: value})
 
@@ -148,4 +179,5 @@ def key_status(
     path: Path = KEYS_PATH,
 ) -> dict[str, bool]:
     """Whether each provider key is set, in the environment settings or in the store. Never the values."""
-    return {name: bool(read_setting(name, env_file, environ) or read_stored_key(name, path)) for name in KEY_NAMES}
+    stored = read_stored_keys(path)
+    return {name: bool(environment_key(name, env_file, environ) or stored.get(name)) for name in KEY_NAMES}

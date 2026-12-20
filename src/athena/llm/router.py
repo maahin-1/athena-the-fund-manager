@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -8,11 +9,22 @@ from typing import Any, Protocol
 from athena.agents.base import LLMClient
 from athena.contracts import AthenaError
 from athena.fallback import FallbackChain, HealthRegistry
+from athena.llm.agent_client import AGENTS, AgentClient, Runner, find_agent, run_process
 from athena.llm.budget import Meter, MeteredLLM
 from athena.llm.cache import CachedLLM, ReplyCache
 from athena.llm.client import OpenAICompatibleClient
-from athena.llm.envfile import DEFAULT_ENV_FILE, read_setting
+from athena.llm.envfile import DEFAULT_ENV_FILE
 from athena.llm.errors import ProviderError
+from athena.llm.store import (
+    KEYS_PATH,
+    SETTINGS_PATH,
+    ModelSettings,
+    environment_key,
+    load_settings,
+    read_stored_keys,
+)
+
+_log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -69,11 +81,20 @@ TIMEOUTS_BEFORE_SKIP = 2  # calls in a row that time out before a model is skipp
 SLOW_SKIP_SECONDS = 15 * 60
 
 
+class ChatClient(Protocol):
+    """One model that `FallbackLLM` can ask: an `OpenAICompatibleClient` or an `AgentClient`."""
+
+    @property
+    def name(self) -> str: ...
+
+    def complete(self, system: str, user: str) -> str: ...
+
+
 class FallbackLLM:
     """Tries each client in order. A model the account cannot use (401/403/404) is marked degraded and skipped
     for the rest of the session; rate limits, timeouts and empty replies just move on to the next one."""
 
-    def __init__(self, clients: Sequence[OpenAICompatibleClient], health: HealthRegistry | None = None):
+    def __init__(self, clients: Sequence[ChatClient], health: HealthRegistry | None = None):
         self.clients = list(clients)
         self.health = health or HealthRegistry()
         self.last_source = ""
@@ -86,7 +107,7 @@ class FallbackLLM:
     def names(self) -> list[str]:
         return [client.name for client in self.clients]
 
-    def _guarded(self, client: OpenAICompatibleClient) -> Callable[[str, str], str]:
+    def _guarded(self, client: ChatClient) -> Callable[[str, str], str]:
         def call(system: str, user: str) -> str:
             try:
                 try:
@@ -145,6 +166,19 @@ class StaticRouter:
         return CachedLLM(client, tier, self._cache) if self._cache is not None else client  # type: ignore[no-any-return]
 
 
+def _chosen_agent(settings: ModelSettings) -> tuple[str, str] | None:
+    """The name and executable of the agent the owner chose and switched on, if it is supported and found."""
+    name = settings.agent
+    if name is None or name not in AGENTS or settings.enabled.get(name) is not True:
+        return None
+    path = find_agent(name) if AGENTS[name].supported else None
+    if path is None:
+        why = "found" if AGENTS[name].supported else "supported"
+        _log.warning("the chosen coding agent %s is not %s; it is not used", name, why)
+        return None
+    return name, path
+
+
 def build_router(
     env_file: Path | str = DEFAULT_ENV_FILE,
     environ: Mapping[str, str] | None = None,
@@ -152,19 +186,50 @@ def build_router(
     meter: Meter | None = None,
     cache: ReplyCache | None = None,
     health_path: Path | str | None = HEALTH_PATH,
+    settings_path: Path | str | None = SETTINGS_PATH,
+    keys_path: Path | str | None = KEYS_PATH,
+    agent_runner: Runner | None = None,
     **client_options: object,
 ) -> StaticRouter:
-    """Build every tier from the providers whose keys are set. Raises if no key is set at all."""
-    keys = {name: read_setting(spec.key_name, env_file, environ) for name, spec in PROVIDERS.items()}
-    if not any(keys.values()):
-        raise AthenaError("no LLM provider key is set (NVIDIA_API_KEY, OPENROUTER_API_KEY or OPENAI_API_KEY)")
+    """Build every tier from the providers that have a key and the owner's model settings.
+
+    A key in the environment settings wins over a stored one. A provider the settings switch off is left out, their
+    ``order`` moves providers ahead within each tier, and a chosen, switched-on coding agent leads every tier.
+    ``None`` for ``settings_path`` or ``keys_path`` reads no such file. ``client_options`` go to the providers, not
+    to the agent.
+
+    Raises:
+        AthenaError: There is neither a switched-on provider with a key nor a usable agent.
+    """
+    settings = load_settings(Path(settings_path)) if settings_path is not None else None
+    if settings is None:
+        settings = ModelSettings({}, (), None, False)
+    elif settings.problem:
+        _log.warning("%s", settings.problem)
+    stored = read_stored_keys(Path(keys_path)) if keys_path is not None else {}
+    keys = {
+        name: environment_key(spec.key_name, env_file, environ) or stored.get(spec.key_name, "")
+        for name, spec in PROVIDERS.items()
+        if settings.enabled.get(name, True)
+    }
+    agent = _chosen_agent(settings)
+    if agent is None and not any(keys.values()):
+        raise AthenaError(
+            "no LLM provider key is set for a provider that is switched on (NVIDIA_API_KEY, OPENROUTER_API_KEY or "
+            "OPENAI_API_KEY, in the environment settings or the dashboard) and no coding agent is chosen, switched on "
+            "and installed"
+        )
+    rank = {provider: position for position, provider in reversed(list(enumerate(settings.order)))}
     built: dict[str, FallbackLLM] = {}
     health = HealthRegistry(health_path)  # one list for all tiers: a model is the same model whichever tier asks
     for tier, entries in tiers.items():
-        clients = []
-        for provider, model in entries:
+        clients: list[ChatClient] = []
+        if agent is not None:
+            name, path = agent
+            clients.append(AgentClient(name, path=path, runner=agent_runner or run_process))
+        for provider, model in sorted(entries, key=lambda entry: rank.get(entry[0], len(rank))):  # a stable sort
             spec = PROVIDERS[provider]
-            if not keys[provider]:
+            if not keys.get(provider):
                 continue
             clients.append(
                 OpenAICompatibleClient(
