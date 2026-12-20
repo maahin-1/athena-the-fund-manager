@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from athena.llm import envelope
+from athena.llm.families import UNKNOWN, family_of
 
 CACHE_PATH = Path(".athena") / "llm_cache.sqlite"
 TTL_DAYS = 7
@@ -73,10 +74,11 @@ class ReplyCache:
 
 class CachedLLM:
     """Answers from the cache when it can, else asks the client and keeps the reply. Passes `names`, `last_source` and `last_usage` through; after a hit `last_source` is
-    "cache (<model>)" and `last_usage` is empty, so a hit adds nothing to the metered usage."""
+    "cache (<model>)" and `last_usage` is empty, so a hit adds nothing to the metered usage. With `avoid` (a model family), a reply first made by that family, or by one that cannot be told, is not
+    used: the key holds only the tier and the prompts, so it may have been kept by a client that avoided nothing, or by a fallback."""
 
-    def __init__(self, inner: Any, tier: str, cache: ReplyCache):
-        self._inner, self._tier, self._cache = inner, tier, cache
+    def __init__(self, inner: Any, tier: str, cache: ReplyCache, avoid: str = ""):
+        self._inner, self._tier, self._cache, self._avoid = inner, tier, cache, avoid
         self._source, self._usage = "", {}
         self._last_key = ""
 
@@ -95,6 +97,8 @@ class CachedLLM:
     def complete(self, system: str, user: str) -> str:
         k = self._last_key = key(self._tier, system, user)
         hit = self._cache.get(k)
+        if hit is not None and self._avoid and family_of(hit[1]) in (self._avoid, UNKNOWN):
+            hit = None
         if hit is not None:
             self._source, self._usage = f"cache ({hit[1]})", {}
             envelope.note_call(tier=self._tier, origin="cache", cache_key=k[:16], cache_origin_model=hit[1] or envelope.UNKNOWN, responding_model=f"cache ({hit[1] or envelope.UNKNOWN})", attempts=[],

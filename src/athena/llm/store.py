@@ -125,14 +125,21 @@ def _load_keys(path: Path) -> dict[str, str]:
     return data
 
 
+def _is_one_word(value: str) -> bool:
+    return " " not in value and value.isprintable()  # `isprintable` is false for every other space and control character
+
+
 def read_stored_keys(path: Path = KEYS_PATH) -> dict[str, str]:
-    """The stored keys by name, stripped, without the blank ones. A file that cannot be used is logged and holds none."""
+    """The stored keys by name, stripped, without the blank ones or those holding white space or a control character
+    (a hand-edited file; an HTTP library may quote such a value in an error). A file that cannot be used is logged and
+    holds none."""
     try:
         keys = _load_keys(Path(path))
     except ValueError as error:
         _log.warning("%s; no stored key is used. Fix or delete the file.", error)
         return {}
-    return {name: value.strip() for name, value in keys.items() if value.strip()}
+    stripped = {name: value.strip() for name, value in keys.items()}
+    return {name: value for name, value in stripped.items() if value and _is_one_word(value)}
 
 
 def read_stored_key(name: str, path: Path = KEYS_PATH) -> str:
@@ -158,7 +165,7 @@ def set_key(name: str, value: str, path: Path = KEYS_PATH) -> None:
     value = value.strip()
     if not value:
         raise ValueError(f"the value for {name} is empty")
-    if " " in value or not value.isprintable():  # `isprintable` is false for every other space and control character
+    if not _is_one_word(value):
         raise ValueError(f"the value for {name} holds white space or a control character")
     path = Path(path)
     _write_object(path, {**_load_keys(path), name: value})

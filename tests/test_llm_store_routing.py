@@ -119,7 +119,7 @@ def test_order_moves_providers_within_each_tier_and_keeps_their_models_in_order(
         "openrouter:nvidia/nemotron-3-super-120b-a12b:free",
         "openrouter:nvidia/nemotron-3-ultra-550b-a55b:free",
     ]
-    assert providers(router)["judge"] == ["openai", "nvidia", "openrouter"]
+    assert providers(router)["judge"] == ["openai", "nvidia", "openrouter", "openrouter"]
 
 
 def test_a_chosen_agent_is_first_in_every_tier(build, settings_path, installed):

@@ -404,3 +404,13 @@ def test_the_fake_runs_under_this_interpreter(tmp_path):
     runner = Recorder()
     client(script, runner=runner).complete("s", "u")
     assert runner.seen["argv"][:2] == [sys.executable, script]
+
+
+def test_a_mention_after_cjk_or_full_width_punctuation_is_broken_too(tmp_path):
+    exe = tmp_path / "claude.exe"
+    exe.write_bytes(b"")
+    runner = Recorder()
+
+    ac.AgentClient("claude-code", path=str(exe), runner=runner).complete("s", "a\u3002@x b\u3001@y c\uff1f@z d\uff01@w")
+
+    assert runner.seen["stdin"].decode("utf-8") == "a\u3002\u2060@x b\u3001\u2060@y c\uff1f\u2060@z d\uff01\u2060@w"

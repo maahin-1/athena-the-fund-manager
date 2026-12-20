@@ -204,6 +204,16 @@ def test_the_provider_names_are_those_of_the_router():
     assert set(store.PROVIDER_NAMES) == set(PROVIDERS)
 
 
+@pytest.mark.parametrize("bad", [" ", "\n", "\t", "\x00", "\x1b", "\u200b"])
+def test_a_stored_key_with_inner_white_space_or_a_control_character_is_unset(keys_path, tmp_path, caplog, bad):
+    keys_path.parent.mkdir()
+    keys_path.write_text(json.dumps({"OPENAI_API_KEY": f"{SECRET}{bad}tail"}), encoding="utf-8")
+
+    assert store.read_stored_key("OPENAI_API_KEY", keys_path) == ""
+    assert store.key_status(tmp_path / "no-settings-file", {}, keys_path)["OPENAI_API_KEY"] is False
+    assert SECRET not in caplog.text
+
+
 def test_key_status_reads_the_key_file_once(keys_path, tmp_path, monkeypatch):
     store.set_key("OPENAI_API_KEY", SECRET, keys_path)
     read, seen = store._read_object, []

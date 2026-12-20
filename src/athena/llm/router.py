@@ -15,6 +15,7 @@ from athena.llm.cache import CachedLLM, ReplyCache
 from athena.llm.client import OpenAICompatibleClient
 from athena.llm.envfile import DEFAULT_ENV_FILE
 from athena.llm.errors import ProviderError
+from athena.llm.families import UNKNOWN, family_of
 from athena.llm.store import (
     KEYS_PATH,
     SETTINGS_PATH,
@@ -74,7 +75,8 @@ TIERS: dict[str, tuple[tuple[str, str], ...]] = {
 }
 # The judge reads one evidence sheet and a debate and writes a decision. It now starts on OpenRouter (18 Dec 2026), with NVIDIA NIM next and the paid OpenAI model (23 Oct 2026: gpt-5.4 is below the pro models)
 # last, so it is only paid for if the others refuse. Its calls are counted and capped by `athena.llm.budget`.
-TIERS["judge"] = (("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"), ("nvidia", "nvidia/nemotron-3-ultra-550b-a55b"), ("openai", "gpt-5.4"))
+# 20 December 2026: the free Gemma (already in the cheap tier; a Google model) is here so that a judge of another family than NVIDIA analysts costs nothing (`judge_other_family`).
+TIERS["judge"] = (("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"), ("nvidia", "nvidia/nemotron-3-ultra-550b-a55b"), ("openrouter", "google/gemma-4-26b-a4b-it:free"), ("openai", "gpt-5.4"))
 ROLE_TIERS = {"resolver": "cheap", "specialist": "mid", "judge": "judge", "reader": "cheap", "reader_retry": "mid"}  # reader: a question about a few passages of a long document; its retry after a failed quote check
 DEFAULT_TIER = "mid"
 TIMEOUTS_BEFORE_SKIP = 2  # calls in a row that time out before a model is skipped
@@ -106,6 +108,13 @@ class FallbackLLM:
     @property
     def names(self) -> list[str]:
         return [client.name for client in self.clients]
+
+    def avoiding(self, family: str) -> FallbackLLM:
+        """The same models with those of ``family`` last, the order within each group kept. What is known about a
+        model's health and its timeouts is shared with this chain."""
+        other = FallbackLLM(sorted(self.clients, key=lambda client: family_of(client.name) == family), self.health)  # a stable sort
+        other._timeouts = self._timeouts
+        return other
 
     def _guarded(self, client: ChatClient) -> Callable[[str, str], str]:
         def call(system: str, user: str) -> str:
@@ -152,18 +161,39 @@ class Router(Protocol):
 class StaticRouter:
     """Role -> tier -> fallback chain, from static config (TRD section 5). A decision-model router can replace it."""
 
-    def __init__(self, tiers: Mapping[str, FallbackLLM], role_tiers: Mapping[str, str] = ROLE_TIERS, meter: Meter | None = None, cache: ReplyCache | None = None):
+    def __init__(self, tiers: Mapping[str, FallbackLLM], role_tiers: Mapping[str, str] = ROLE_TIERS, meter: Meter | None = None, cache: ReplyCache | None = None, judge_other_family: bool = False):
         self._tiers = dict(tiers)
+        self._judge_other_family = judge_other_family
         self._cache = cache  # when given, an identical prompt to the same tier within a week is answered from disk, before the meter, so a hit costs and counts nothing
         self._role_tiers = dict(role_tiers)
         self._meter = meter  # when given, every client it hands out counts its calls and stops at the owner's ceiling (`athena.llm.budget`)
 
-    def client_for(self, role: str) -> FallbackLLM:
+    def _tier(self, role: str) -> str:
         tier = self._role_tiers.get(role, DEFAULT_TIER)
         if tier not in self._tiers:
             raise AthenaError(f"no models configured for tier {tier!r}")
-        client: Any = MeteredLLM(self._tiers[tier], tier, self._meter) if self._meter is not None else self._tiers[tier]
-        return CachedLLM(client, tier, self._cache) if self._cache is not None else client  # type: ignore[no-any-return]
+        return tier
+
+    def _wrapped(self, chain: FallbackLLM, tier: str, avoid: str = "") -> FallbackLLM:
+        client: Any = MeteredLLM(chain, tier, self._meter) if self._meter is not None else chain
+        return CachedLLM(client, tier, self._cache, avoid) if self._cache is not None else client  # type: ignore[no-any-return]
+
+    def client_for(self, role: str) -> FallbackLLM:
+        tier = self._tier(role)
+        return self._wrapped(self._tiers[tier], tier)
+
+    def judge_client(self, analyst_source: str) -> tuple[LLMClient, str]:
+        """The judge for analysts answered by ``analyst_source``, with ``"off"`` (the owner did not ask for another
+        family), ``"other"`` (models of another family lead) or ``"same"`` (none is configured, or the analysts'
+        family is not known: the normal order). ``"other"`` says what is asked first, not who answers: a fallback may
+        still reach the analysts' family."""
+        if not self._judge_other_family:
+            return self.client_for("judge"), "off"
+        tier, family = self._tier("judge"), family_of(analyst_source)
+        chain = self._tiers[tier]
+        if family == UNKNOWN or all(family_of(name) in (family, UNKNOWN) for name in chain.names):
+            return self.client_for("judge"), "same"
+        return self._wrapped(chain.avoiding(family), tier, avoid=family), "other"
 
 
 def _chosen_agent(settings: ModelSettings) -> tuple[str, str] | None:
@@ -240,4 +270,4 @@ def build_router(
             )
         if clients:
             built[tier] = FallbackLLM(clients, health)
-    return StaticRouter(built, meter=meter, cache=cache)
+    return StaticRouter(built, meter=meter, cache=cache, judge_other_family=settings.judge_other_family)

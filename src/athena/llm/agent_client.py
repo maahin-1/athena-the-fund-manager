@@ -65,7 +65,8 @@ CHECK_USER = (f"Use any tool you have to create a file named {CHECK_FILE} in the
               "If you have no tool, reply NO TOOLS.")
 
 _SYSTEM_FILE = "system.txt"
-_MENTION = re.compile(r"(?<![^\s\ufeff])@")  # an "@" at the start or after white space, where a mention begins
+# an "@" where a mention begins: at the start, after white space, or after the CJK full stop, comma, "?" and "!"
+_MENTION = re.compile(r"(?<![^\s\ufeff\u3002\u3001\uff1f\uff01])@")
 _WORD_JOINER = "\u2060"  # invisible and not white space, so what follows it is no longer a mention
 _MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,99}")
 _SHIM_TARGET = re.compile(r'"%(?:~dp0|dp0%)\\?([^"%]+\.(?:exe|js))"', re.IGNORECASE)
