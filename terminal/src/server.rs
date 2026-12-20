@@ -65,6 +65,8 @@ pub struct AppState {
     pub live_derivs: bool,
     /// The portfolio column's funds and holdings, read through a warm helper and kept 30 s.
     pub portfolio: Arc<crate::portfolio::PortfolioCache>,
+    /// Model settings and provider keys, through a helper of their own.
+    pub models: Arc<crate::models::ModelsAdmin>,
     /// Made at this start; private routes need it back.
     pub token: Arc<LaunchToken>,
 }
@@ -952,6 +954,59 @@ async fn api_portfolio(State(state): State<AppState>) -> Response {
     }
 }
 
+/// The longest body a key is taken from.
+const KEY_BODY_MAX: usize = 4 * 1024;
+
+fn models_unavailable(reason: &str) -> Response {
+    (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error": "model settings could not be read now", "reason": reason}))).into_response()
+}
+
+fn models_bad_request(error: serde_json::Value) -> Response {
+    (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": error}))).into_response()
+}
+
+/// How models are reached: which keys are set (never their values), the coding agents and the judge.
+async fn api_models_status(State(state): State<AppState>) -> Response {
+    use crate::models::Fault;
+    match state.models.status().await {
+        Ok(data) => Json(data).into_response(),
+        Err(Fault::Refused { error, hint }) => (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": error, "hint": hint}))).into_response(),
+        Err(Fault::Unavailable(reason)) => models_unavailable(reason),
+    }
+}
+
+/// Store one provider key. The body is read by hand: a JSON extractor's refusal quotes what it could not take, which here is a key.
+async fn models_key_put(State(state): State<AppState>, Path(provider): Path<String>, body: Bytes) -> Response {
+    use crate::models::{key_shape_ok, provider_ok, Fault};
+    if !provider_ok(&provider) {
+        return models_bad_request("unknown provider".into());
+    }
+    let body = serde_json::from_slice::<serde_json::Value>(&body).ok();
+    let Some(value) = body.as_ref().and_then(|b| b["value"].as_str()) else {
+        return models_bad_request("the body must be JSON with the key as the text field value".into());
+    };
+    if !key_shape_ok(value) {
+        return models_bad_request("a key is one word of 1 to 256 ASCII characters".into());
+    }
+    match state.models.set_key(provider, value.to_string()).await {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(Fault::Refused { error, .. }) => models_bad_request(error),
+        Err(Fault::Unavailable(reason)) => models_unavailable(reason),
+    }
+}
+
+async fn models_key_delete(State(state): State<AppState>, Path(provider): Path<String>) -> Response {
+    use crate::models::{provider_ok, Fault};
+    if !provider_ok(&provider) {
+        return models_bad_request("unknown provider".into());
+    }
+    match state.models.delete_key(provider).await {
+        Ok(data) => Json(data).into_response(),
+        Err(Fault::Refused { error, .. }) => models_bad_request(error),
+        Err(Fault::Unavailable(reason)) => models_unavailable(reason),
+    }
+}
+
 async fn ws_upgrade(State(state): State<AppState>, upgrade: WebSocketUpgrade) -> Response {
     upgrade.on_upgrade(move |socket| client_loop(socket, state))
 }
@@ -1067,6 +1122,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/valuation/:symbol", get(api_valuation))
         .route("/api/flow/board", get(api_flow_board))
         .route("/api/portfolio", get(api_portfolio))
+        .route("/api/models/status", get(api_models_status))
+        .route("/api/models/keys/:provider", axum::routing::put(models_key_put).delete(models_key_delete).layer(axum::extract::DefaultBodyLimit::max(KEY_BODY_MAX)))
         .route("/api/chart/explain", axum::routing::post(api_chart_explain))
         .route("/api/sentiment/:symbol", get(api_sentiment))
         .route("/api/ipo", get(api_ipo))
@@ -1159,16 +1216,21 @@ mod tests {
     async fn start_full(warehouse: PathBuf, live_derivs: bool, adjust: crate::bars::AdjustFetcher, analyse: Arc<crate::analyse_worker::AnalyseWorker>) -> (u16, AppState, CancellationToken) {
         // the portfolio's helper is one that cannot start, unless a test says otherwise (`start_portfolio`)
         let portfolio = crate::portfolio::PortfolioCache::new(Arc::new(|| Box::pin(async { crate::helper::HelperResult::Failed("start_failed") })));
-        start_all(warehouse, live_derivs, adjust, analyse, portfolio).await
+        start_all(warehouse, live_derivs, adjust, analyse, portfolio, no_models()).await
+    }
+
+    /// Model settings whose helper cannot start, for the tests that do not ask for them.
+    fn no_models() -> Arc<crate::models::ModelsAdmin> {
+        crate::models::ModelsAdmin::new(Arc::new(|_op, _args| Box::pin(async { HelperResult::Failed("start_failed") })))
     }
 
     /// As `start`, with the function that stands in for the portfolio helper (its answer, and how often it is asked, are the test's to see).
     async fn start_portfolio(source: crate::portfolio::PortfolioSource) -> (u16, AppState, CancellationToken) {
         let adjust: crate::bars::AdjustFetcher = Arc::new(|_s| Box::pin(async { None }));
-        start_all(PathBuf::from("no/such.duckdb"), false, adjust, Arc::new(crate::analyse_worker::AnalyseWorker::new(vec!["no-such-program-xyz".into()])), crate::portfolio::PortfolioCache::new(source)).await
+        start_all(PathBuf::from("no/such.duckdb"), false, adjust, Arc::new(crate::analyse_worker::AnalyseWorker::new(vec!["no-such-program-xyz".into()])), crate::portfolio::PortfolioCache::new(source), no_models()).await
     }
 
-    async fn start_all(warehouse: PathBuf, live_derivs: bool, adjust: crate::bars::AdjustFetcher, analyse: Arc<crate::analyse_worker::AnalyseWorker>, portfolio: Arc<crate::portfolio::PortfolioCache>) -> (u16, AppState, CancellationToken) {
+    async fn start_all(warehouse: PathBuf, live_derivs: bool, adjust: crate::bars::AdjustFetcher, analyse: Arc<crate::analyse_worker::AnalyseWorker>, portfolio: Arc<crate::portfolio::PortfolioCache>, models: Arc<crate::models::ModelsAdmin>) -> (u16, AppState, CancellationToken) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (status, _rx) = watch::channel(FeedStatus::On);
@@ -1182,7 +1244,7 @@ mod tests {
         let web_dir = std::env::temp_dir().join(format!("athena-srv-web-{port}"));
         std::fs::create_dir_all(&web_dir).unwrap();
         std::fs::write(web_dir.join("index.html"), PAGE).unwrap();
-        let state = AppState { hub: Hub::new(), status, port, web_dir, bars, layouts, verdicts, analyse, work, fundamentals, flow_board: Arc::new(crate::flow_board::FlowBoard::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such-derivs.duckdb"))), chart_explain: Arc::new(crate::chart_explain::ChartExplain::new(vec!["no-such-program-xyz".into()])), sentiment: Arc::new(crate::sentiment::SentimentJobs::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such.duckdb"))), ipo: Arc::new(crate::ipo::IpoJobs::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such.duckdb"))), forensic: crate::forensic_job::ForensicJobs::new(Arc::new(|_u, _c, _k| tokio::process::Command::new("no-such-program-xyz"))), indices: crate::indices::IndexStore::new(), search: Arc::new(crate::search::SearchCache::new(PathBuf::from("no/such.duckdb"))), fund_fetch: crate::fund_fetch::FundFetch::new(Arc::new(|_m, _s| tokio::process::Command::new("no-such-program-xyz"))), lists: Arc::new(LayoutStore::new(std::env::temp_dir().join(format!("athena-srv-lists-{port}")))), pyind: crate::pyind::PyInd::new("no-such-python", std::path::Path::new("no/such/runner.py"), &std::env::temp_dir().join(format!("athena-srv-ind-{port}"))), derivs: crate::derivs::DerivsStore::new(), deriv_quotes: crate::deriv_quotes::DerivQuotes::new(), live_derivs, portfolio, token: Arc::new(LaunchToken::fixed(TEST_TOKEN)) };
+        let state = AppState { hub: Hub::new(), status, port, web_dir, bars, layouts, verdicts, analyse, work, fundamentals, flow_board: Arc::new(crate::flow_board::FlowBoard::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such-derivs.duckdb"))), chart_explain: Arc::new(crate::chart_explain::ChartExplain::new(vec!["no-such-program-xyz".into()])), sentiment: Arc::new(crate::sentiment::SentimentJobs::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such.duckdb"))), ipo: Arc::new(crate::ipo::IpoJobs::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such.duckdb"))), forensic: crate::forensic_job::ForensicJobs::new(Arc::new(|_u, _c, _k| tokio::process::Command::new("no-such-program-xyz"))), indices: crate::indices::IndexStore::new(), search: Arc::new(crate::search::SearchCache::new(PathBuf::from("no/such.duckdb"))), fund_fetch: crate::fund_fetch::FundFetch::new(Arc::new(|_m, _s| tokio::process::Command::new("no-such-program-xyz"))), lists: Arc::new(LayoutStore::new(std::env::temp_dir().join(format!("athena-srv-lists-{port}")))), pyind: crate::pyind::PyInd::new("no-such-python", std::path::Path::new("no/such/runner.py"), &std::env::temp_dir().join(format!("athena-srv-ind-{port}"))), derivs: crate::derivs::DerivsStore::new(), deriv_quotes: crate::deriv_quotes::DerivQuotes::new(), live_derivs, portfolio, models, token: Arc::new(LaunchToken::fixed(TEST_TOKEN)) };
         let stop = CancellationToken::new();
         tokio::spawn(run_fake(state.hub.clone(), stop.clone()));
         let app = router(state.clone());
@@ -2191,6 +2253,8 @@ for line in sys.stdin:
         ("/api/valuation/:symbol", "/api/valuation/SBIN", false),
         ("/api/flow/board", "/api/flow/board", false),
         ("/api/portfolio", "/api/portfolio", false),
+        ("/api/models/status", "/api/models/status", false),
+        ("/api/models/keys/:provider", "/api/models/keys/openai", false),
         ("/api/chart/explain", "/api/chart/explain", false),
         ("/api/sentiment/:symbol", "/api/sentiment/SBIN", false),
         ("/api/ipo", "/api/ipo", false),
@@ -2566,6 +2630,161 @@ for line in sys.stdin:
             assert_eq!(r.await.unwrap().status(), 503);
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1, "the waiting requests share the one answer, a refusal as well");
+        stop.cancel();
+    }
+
+    // ---- model settings: status, store a key, delete a key. A key goes to the helper and never comes back ----
+    use crate::helper::HelperOp;
+
+    const KEY: &str = "sk-test-1234567890abcdef";
+
+    type Asked = Arc<std::sync::Mutex<Vec<(HelperOp, Vec<String>)>>>;
+
+    /// A server whose settings helper records what it is asked and answers each operation with `reply`.
+    async fn start_models(reply: fn(HelperOp) -> HelperResult) -> (u16, AppState, CancellationToken, Asked) {
+        let asked: Asked = Arc::default();
+        let seen = asked.clone();
+        let models = crate::models::ModelsAdmin::new(Arc::new(move |op, args| {
+            seen.lock().unwrap().push((op, args));
+            Box::pin(async move { reply(op) })
+        }));
+        let adjust: crate::bars::AdjustFetcher = Arc::new(|_s| Box::pin(async { None }));
+        let portfolio = crate::portfolio::PortfolioCache::new(Arc::new(|| Box::pin(async { HelperResult::Failed("start_failed") })));
+        let analyse = Arc::new(crate::analyse_worker::AnalyseWorker::new(vec!["no-such-program-xyz".into()]));
+        let (port, state, stop) = start_all(PathBuf::from("no/such.duckdb"), false, adjust, analyse, portfolio, models).await;
+        (port, state, stop, asked)
+    }
+
+    fn envelope(body: &str) -> HelperResult {
+        HelperResult::Output(body.as_bytes().to_vec())
+    }
+
+    fn good_models(op: HelperOp) -> HelperResult {
+        envelope(match op {
+            HelperOp::ModelsStatus => r#"{"ok":true,"data":{"order":["openai"]},"as_of":"2026-12-21"}"#,
+            HelperOp::ModelsKeySet => r#"{"ok":true,"data":{"provider":"openai","key":"set"}}"#,
+            _ => r#"{"ok":true,"data":{"provider":"openai","key":"not set","still_set_in_environment":true}}"#,
+        })
+    }
+
+    fn page_request(port: u16, method: Method, path: &str) -> reqwest::RequestBuilder {
+        client().request(method, format!("http://127.0.0.1:{port}{path}")).header("Origin", format!("http://127.0.0.1:{port}"))
+    }
+
+    #[tokio::test]
+    async fn models_status_route_serves_the_helper_data_and_needs_the_token() {
+        let (port, _state, stop, asked) = start_models(good_models).await;
+        let plain = reqwest::get(format!("http://127.0.0.1:{port}/api/models/status")).await.unwrap();
+        assert_eq!(plain.status(), 403);
+        assert_eq!(asked.lock().unwrap().len(), 0);
+        let r = page_request(port, Method::GET, "/api/models/status").send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.json::<serde_json::Value>().await.unwrap(), serde_json::json!({"order": ["openai"]}));
+        page_request(port, Method::GET, "/api/models/status").send().await.unwrap();
+        assert_eq!(*asked.lock().unwrap(), vec![(HelperOp::ModelsStatus, vec![]); 2], "nothing is kept: each request asks");
+        stop.cancel();
+
+        let (port, _state, stop, _asked) = start_models(|_| envelope(r#"{"ok":false,"error":"no such tool","hint":"list them"}"#)).await;
+        let r = page_request(port, Method::GET, "/api/models/status").send().await.unwrap();
+        assert_eq!(r.status(), 502);
+        assert_eq!(r.json::<serde_json::Value>().await.unwrap(), serde_json::json!({"error": "no such tool", "hint": "list them"}));
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_key_reaches_the_helper_and_never_comes_back() {
+        let (port, _state, stop, asked) = start_models(good_models).await;
+        let r = page_request(port, Method::PUT, "/api/models/keys/openai").json(&serde_json::json!({"value": KEY})).send().await.unwrap();
+        assert_eq!(r.status(), 204);
+        assert!(!format!("{:?}", r.headers()).contains(KEY));
+        assert_eq!(r.text().await.unwrap(), "");
+        assert_eq!(*asked.lock().unwrap(), vec![(HelperOp::ModelsKeySet, vec!["openai".to_string(), KEY.to_string()])]);
+        for path in ["/api/models/status", "/api/work"] {
+            let r = page_request(port, Method::GET, path).send().await.unwrap();
+            assert_eq!(r.status(), 200, "{path}");
+            assert!(!r.text().await.unwrap().contains(KEY), "{path}");
+        }
+        stop.cancel();
+
+        // the helper's own refusal is passed on; an unusable reply is not
+        let (port, _state, stop, _asked) = start_models(|_| envelope(r#"{"ok":false,"error":"the value holds white space","hint":"one word"}"#)).await;
+        let r = page_request(port, Method::PUT, "/api/models/keys/openai").json(&serde_json::json!({"value": KEY})).send().await.unwrap();
+        assert_eq!(r.status(), 400);
+        assert_eq!(r.json::<serde_json::Value>().await.unwrap(), serde_json::json!({"error": "the value holds white space"}));
+        stop.cancel();
+        let (port, _state, stop, _asked) = start_models(|_| envelope("Traceback sk-test-1234567890abcdef")).await;
+        let r = page_request(port, Method::PUT, "/api/models/keys/openai").json(&serde_json::json!({"value": KEY})).send().await.unwrap();
+        assert_eq!(r.status(), 503);
+        assert_eq!(r.json::<serde_json::Value>().await.unwrap(), serde_json::json!({"error": "model settings could not be read now", "reason": "bad_reply"}));
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_bad_provider_or_a_badly_shaped_key_is_refused_before_the_helper() {
+        let (port, _state, stop, asked) = start_models(good_models).await;
+        let long = "a".repeat(300);
+        for (provider, body) in [
+            ("azure", serde_json::json!({"value": KEY}).to_string()),
+            ("openai", serde_json::json!({"value": "sk-bad 1234567890"}).to_string()),
+            ("openai", serde_json::json!({"value": long}).to_string()),
+            ("openai", serde_json::json!({"value": "sk-bad-\u{20b9}-1234567890"}).to_string()),
+            ("openai", serde_json::json!({"value": ""}).to_string()),
+            ("openai", serde_json::json!({"value": 1234567890}).to_string()),
+            ("openai", serde_json::json!(KEY).to_string()),
+            ("openai", "not json sk-bad".to_string()),
+        ] {
+            let r = page_request(port, Method::PUT, &format!("/api/models/keys/{provider}")).header("content-type", "application/json").body(body.clone()).send().await.unwrap();
+            assert_eq!(r.status(), 400, "{provider} {body}");
+            let text = r.text().await.unwrap();
+            assert!(!text.contains("sk-") && !text.contains("aaaa") && !text.contains("1234567890"), "{text}");
+            assert!(serde_json::from_str::<serde_json::Value>(&text).unwrap()["error"].is_string(), "{text}");
+        }
+        let r = page_request(port, Method::DELETE, "/api/models/keys/azure").send().await.unwrap();
+        assert_eq!(r.status(), 400);
+        assert_eq!(asked.lock().unwrap().len(), 0);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_key_body_over_four_kilobytes_is_refused() {
+        let (port, _state, stop, asked) = start_models(good_models).await;
+        let body = serde_json::json!({"value": KEY, "pad": "x".repeat(4096)});
+        let r = page_request(port, Method::PUT, "/api/models/keys/openai").json(&body).send().await.unwrap();
+        assert_eq!(r.status(), 413);
+        assert!(!r.text().await.unwrap().contains(KEY));
+        assert_eq!(asked.lock().unwrap().len(), 0);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn delete_key_route_answers_with_the_state() {
+        let (port, _state, stop, asked) = start_models(good_models).await;
+        let r = page_request(port, Method::DELETE, "/api/models/keys/openai").send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.json::<serde_json::Value>().await.unwrap(), serde_json::json!({"provider": "openai", "key": "not set", "still_set_in_environment": true}));
+        assert_eq!(*asked.lock().unwrap(), vec![(HelperOp::ModelsKeyDelete, vec!["openai".to_string()])]);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn models_routes_report_a_busy_helper_as_503() {
+        let (port, _state, stop, _asked) = start_models(|_| HelperResult::Refused(crate::bounded::Refusal::QueueFull { capacity: 8 })).await;
+        for (method, path) in [(Method::GET, "/api/models/status"), (Method::PUT, "/api/models/keys/openai"), (Method::DELETE, "/api/models/keys/openai")] {
+            let r = page_request(port, method.clone(), path).json(&serde_json::json!({"value": KEY})).send().await.unwrap();
+            assert_eq!(r.status(), 503, "{method} {path}");
+            assert_eq!(r.json::<serde_json::Value>().await.unwrap(), serde_json::json!({"error": "model settings could not be read now", "reason": "queue_full"}), "{method} {path}");
+        }
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn models_routes_refuse_a_foreign_origin_even_with_the_token() {
+        let (port, _state, stop, asked) = start_models(good_models).await;
+        for (method, path) in [(Method::GET, "/api/models/status"), (Method::PUT, "/api/models/keys/openai"), (Method::DELETE, "/api/models/keys/openai")] {
+            let r = client().request(method.clone(), format!("http://127.0.0.1:{port}{path}")).header("Origin", "http://evil.test").json(&serde_json::json!({"value": KEY})).send().await.unwrap();
+            assert_eq!(r.status(), 403, "{method} {path}");
+        }
+        assert_eq!(asked.lock().unwrap().len(), 0);
         stop.cancel();
     }
 }

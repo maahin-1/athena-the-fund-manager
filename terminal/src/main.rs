@@ -23,6 +23,7 @@ mod portfolio;
 mod launch_token;
 mod layouts;
 mod live_bars;
+mod models;
 mod search;
 mod sentiment;
 mod poll;
@@ -308,6 +309,10 @@ async fn main() {
     let portfolio_helper = Arc::new(helper::Helpers::named("portfolio_helper", vec![args.fund_python.as_deref().unwrap_or(&args.python).to_string(), "-m".into(), "athena.terminal_helper".into(), "--no-warm".into()], 1, journal("portfolio_helper")));
     let portfolio_helper_view = portfolio_helper.pool_view();
     let portfolio = portfolio::PortfolioCache::standard(portfolio_helper);
+    // model settings and provider keys: a helper of their own, so saving a key never waits behind a page or a broker read. It never serves a page, so `--no-warm`
+    let settings_helper = Arc::new(helper::Helpers::named("settings_helper", vec![args.fund_python.as_deref().unwrap_or(&args.python).to_string(), "-m".into(), "athena.terminal_helper".into(), "--no-warm".into()], 1, journal("settings_helper")));
+    let settings_helper_view = settings_helper.pool_view();
+    let models = models::ModelsAdmin::standard(settings_helper);
     let chart_explain = Arc::new(chart_explain::ChartExplain::standard(args.fund_python.as_deref().unwrap_or(&args.python)));
     let ipo = Arc::new(ipo::IpoJobs::standard(args.fund_python.as_deref().unwrap_or(&args.python), bars.warehouse.clone()));
     let forensic = forensic_job::ForensicJobs::standard(args.fund_python.as_deref().unwrap_or(&args.python), bars.warehouse.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from(".athena")));
@@ -321,11 +326,12 @@ async fn main() {
     work.register(helpers.pool_view());
     work.register(board_helper_view);
     work.register(portfolio_helper_view);
+    work.register(settings_helper_view);
     work.register(fundamentals.admission_view());
     work.register(flow_board.admission_view());
     work.register(adjusted_admission.view());
     let work_for_shutdown = work.clone();
-    let state = AppState { hub, status, port, web_dir: args.web_dir, bars, layouts, verdicts, analyse, work, fundamentals, flow_board, chart_explain, sentiment, ipo, forensic, indices: index_store, lists, search, fund_fetch, pyind, derivs, deriv_quotes, live_derivs: !args.fake_feed, portfolio, token };
+    let state = AppState { hub, status, port, web_dir: args.web_dir, bars, layouts, verdicts, analyse, work, fundamentals, flow_board, chart_explain, sentiment, ipo, forensic, indices: index_store, lists, search, fund_fetch, pyind, derivs, deriv_quotes, live_derivs: !args.fake_feed, portfolio, models, token };
     println!("athena-terminal on http://127.0.0.1:{port}{}", if args.fake_feed { " (fake feed)" } else { "" });
     let stop = shutdown.clone();
     let result = axum::serve(listener, router(state))

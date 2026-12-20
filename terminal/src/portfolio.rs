@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
-use crate::helper::{HelperOp, HelperResult, Helpers, Next, Why};
+use crate::helper::{HelperOp, HelperResult, Helpers, Next};
 
 /// How long the answer to a call that reached the helper is kept, good or not.
 pub const KEEP_FOR: Duration = Duration::from_secs(30);
@@ -138,14 +138,7 @@ fn reply_from(result: HelperResult) -> Reply {
         Next::Output(out) => reply_from_envelope(&out),
         // for a page the command may be run now; here it is not (a second broker login beside the first, from a route that only reads)
         Next::RunCommand => Reply::Unavailable("helper_failed"),
-        Next::Stop(why) => Reply::Unavailable(match why {
-            Why::Overloaded => "queue_full",
-            Why::TimedOut => "deadline",
-            Why::Held => "held",
-            Why::ShuttingDown => "shutting_down",
-            Why::Unconfirmed => "cancel_unconfirmed",
-            Why::MayHaveRun => "may_have_run",
-        }),
+        Next::Stop(why) => Reply::Unavailable(why.reason()),
     }
 }
 
