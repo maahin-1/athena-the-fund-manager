@@ -46,12 +46,14 @@ def test_each_request_gets_what_the_command_prints_and_failures_are_replies_not_
 
 def test_the_real_operations_are_the_commands_the_server_ran():
     ops = terminal_helper.operations()
+    from athena import terminal_models
     from athena.flow import board
     from athena.fundamentals import page
     from athena.valuation import page as valuation
     from athena.warehouse import chart_bars
 
-    assert ops == {"page": page.main, "valuation": valuation.main, "chart_bars": chart_bars.main, "flow_board": board.main, "portfolio": terminal_helper.portfolio}
+    assert ops == {"page": page.main, "valuation": valuation.main, "chart_bars": chart_bars.main, "flow_board": board.main, "portfolio": terminal_helper.portfolio,
+                   "models_status": terminal_models.models_status, "models_key_set": terminal_models.key_set, "models_key_delete": terminal_models.key_delete}
 
 
 def test_warming_runs_a_page_and_a_valuation_and_ignores_their_failure():

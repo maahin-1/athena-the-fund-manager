@@ -446,3 +446,31 @@ def test_redact_hides_a_key_stored_from_the_dashboard_and_reads_it_again(monkeyp
     now[0] += tools.SECRET_CACHE_SECONDS
 
     assert tools.redact(text) == "refused for <redacted> and short12"  # under 8 characters: kept
+
+
+def test_a_key_stored_while_running_is_redacted_at_once(monkeypatch, tmp_path):
+    """The dashboard stores a key in one process; every other warm process must hide it before the next cache read is due."""
+    keys = tmp_path / ".athena" / "keys.json"
+    monkeypatch.setattr(tools, "_now", lambda: 1000.0)
+    monkeypatch.setattr(tools, "KEYS_PATH", keys)
+    monkeypatch.setattr(tools, "_secret_cache", None)
+    text = "refused for stored-value-1234567890 and other-value-1234567890"
+    assert tools.redact(text) == text  # no key file yet
+
+    store.set_key("OPENAI_API_KEY", "stored-value-1234567890", keys)
+    assert tools.redact(text) == "refused for <redacted> and other-value-1234567890"
+    store.set_key("NVIDIA_API_KEY", "other-value-1234567890", keys)
+    assert tools.redact(text) == "refused for <redacted> and <redacted>"
+
+
+def test_reset_secret_cache_reads_the_keys_again(monkeypatch):
+    settings = {"OPENAI_API_KEY": ""}
+    monkeypatch.setattr(tools, "_now", lambda: 1000.0)
+    monkeypatch.setattr(tools, "read_setting", lambda name, *a, **k: settings.get(name, ""))
+    monkeypatch.setattr(tools, "_secret_cache", None)
+    text = "refused for sk-late-1234567890"
+    assert tools.redact(text) == text
+    settings["OPENAI_API_KEY"] = "sk-late-1234567890"
+    assert tools.redact(text) == text  # cached
+    tools.reset_secret_cache()
+    assert tools.redact(text) == "refused for <redacted>"

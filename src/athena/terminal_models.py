@@ -1,0 +1,63 @@
+"""The dashboard's model settings operations, run by the terminal helper: how models are reached, store a provider key,
+delete one. A key arrives as an argument of one request on the helper's stdin, is written to the key store and is never
+printed, logged or put in a message."""
+from __future__ import annotations
+
+import contextlib
+import sys
+from collections.abc import Sequence
+
+from athena.agent import tools
+from athena.agent.envelope import dumps, fail, ok
+from athena.llm import store
+from athena.llm.envfile import DEFAULT_ENV_FILE as ENV_FILE
+from athena.llm.router import PROVIDERS
+
+PROVIDER_KEYS: dict[str, str] = {name: PROVIDERS[name].key_name for name in ("openrouter", "nvidia", "openai")}
+KEYS_PATH = store.KEYS_PATH  # a seam the tests replace
+_EXPECTED = f"one of {', '.join(PROVIDER_KEYS)}"
+
+
+def _print(result: dict) -> int:
+    print(dumps(result))
+    return 0  # a refusal is an answer: the server shows its message
+
+
+def models_status(argv: Sequence[str]) -> int:
+    """The ``models_status`` tool's envelope. Whatever a library prints goes to stderr, not into the reply."""
+    with contextlib.redirect_stdout(sys.stderr):
+        tools.load_all()
+        result = tools.call("models_status", {})
+    return _print(result)
+
+
+def key_set(argv: Sequence[str]) -> int:
+    """``[provider, value]``: store the key. No answer repeats an argument, which may be the key in the wrong place."""
+    if len(argv) != 2 or argv[0] not in PROVIDER_KEYS:
+        return _print(fail("expected a provider and a key", _EXPECTED))
+    provider, value = argv
+    try:
+        store.set_key(PROVIDER_KEYS[provider], value, KEYS_PATH)
+    except ValueError as error:  # the store's messages never hold the value
+        return _print(fail(str(error), "paste the key as one word, without spaces or line breaks"))
+    except OSError as error:
+        return _print(fail(f"the key store could not be written: {type(error).__name__}", "check that .athena can be written"))
+    tools.reset_secret_cache()
+    return _print(ok({"provider": provider, "key": "set"}))
+
+
+def key_delete(argv: Sequence[str]) -> int:
+    """``[provider]``: forget the stored key, and say whether the environment settings still set one."""
+    if len(argv) != 1 or argv[0] not in PROVIDER_KEYS:
+        return _print(fail("expected a provider", _EXPECTED))
+    provider = argv[0]
+    name = PROVIDER_KEYS[provider]
+    try:
+        store.delete_key(name, KEYS_PATH)
+    except ValueError as error:
+        return _print(fail(str(error), "fix or delete the key store"))
+    except OSError as error:
+        return _print(fail(f"the key store could not be written: {type(error).__name__}", "check that .athena can be written"))
+    tools.reset_secret_cache()
+    still = bool(store.environment_key(name, ENV_FILE))
+    return _print(ok({"provider": provider, "key": "not set", "still_set_in_environment": still}))

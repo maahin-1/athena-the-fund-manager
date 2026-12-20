@@ -1,0 +1,144 @@
+"""The helper's model operations: status, store a key, delete a key. No reply and no error holds a key value."""
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from athena import terminal_helper, terminal_models
+from athena.agent import t_status, tools
+from athena.llm import router as routing
+from athena.llm import store
+
+KEY = "sk-test-1234567890abcdef"
+NAME = "OPENAI_API_KEY"
+
+
+@pytest.fixture
+def keys(monkeypatch, tmp_path):
+    """A key store and settings in a temporary folder; the environment holds no provider key."""
+    path = tmp_path / ".athena" / "keys.json"
+    monkeypatch.setattr(terminal_models, "KEYS_PATH", path)
+    monkeypatch.setattr(terminal_models, "ENV_FILE", tmp_path / "no-settings-file")
+    monkeypatch.setattr(tools, "KEYS_PATH", path)
+    for name in store.KEY_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    return path
+
+
+def run(capsys, op, *args):
+    """The envelope an operation prints, and everything it wrote."""
+    assert op(list(args)) == 0
+    captured = capsys.readouterr()
+    return json.loads(captured.out), captured.out + captured.err
+
+
+def test_the_provider_keys_are_the_routers():
+    assert terminal_models.PROVIDER_KEYS == {name: routing.PROVIDERS[name].key_name for name in ("openrouter", "nvidia", "openai")}
+
+
+def test_key_set_stores_the_key_and_answers_without_it(keys, capsys):
+    reply, written = run(capsys, terminal_models.key_set, "openai", KEY)
+    assert reply["ok"] is True and reply["data"] == {"provider": "openai", "key": "set"}
+    assert KEY not in written
+    assert store.read_stored_key(NAME, keys) == KEY
+
+
+def test_key_set_has_the_new_key_hidden_at_once(keys, capsys):
+    assert tools.redact(KEY) == KEY
+    run(capsys, terminal_models.key_set, "openai", KEY)
+    assert tools.redact(f"refused: {KEY}") == "refused: <redacted>"
+
+
+@pytest.mark.parametrize("value", ["sk-bad 1234567890", "sk-bad-\u20b9-1234567890", "", "   "], ids=["space", "not-ascii", "empty", "blank"])
+def test_key_set_refuses_a_bad_value_without_quoting_it(keys, capsys, value):
+    reply, written = run(capsys, terminal_models.key_set, "openai", value)
+    assert reply["ok"] is False and reply["error"] and reply["hint"]
+    assert "sk-bad" not in written and "\u20b9" not in written
+    assert not keys.exists()
+
+
+@pytest.mark.parametrize(
+    "args",
+    [(KEY, "openai"), ("azure", KEY), (), ("openai",), ("openai", KEY, KEY)],
+    ids=["swapped", "unknown", "none", "one", "three"],
+)
+def test_key_set_refuses_an_unknown_provider_and_a_wrong_argument_count(keys, capsys, args):
+    reply, written = run(capsys, terminal_models.key_set, *args)
+    assert reply["ok"] is False
+    assert KEY not in written
+    assert not keys.exists()
+
+
+def test_key_set_does_not_replace_a_store_it_cannot_read(keys, capsys):
+    keys.parent.mkdir(parents=True)
+    keys.write_text("not json " + KEY, encoding="utf-8")
+    reply, written = run(capsys, terminal_models.key_set, "openai", "sk-new-1234567890")
+    assert reply["ok"] is False and "sk-new" not in written and KEY not in written
+    assert keys.read_text(encoding="utf-8") == "not json " + KEY
+
+
+def test_key_set_reports_a_store_that_cannot_be_written_without_the_value(keys, capsys, monkeypatch):
+    def locked(name, value, path):
+        raise PermissionError(f"locked while writing {value}")
+
+    monkeypatch.setattr(store, "set_key", locked)
+    reply, written = run(capsys, terminal_models.key_set, "openai", KEY)
+    assert reply["ok"] is False and KEY not in written
+
+
+def test_key_delete_forgets_the_key_and_says_when_the_environment_still_sets_it(keys, capsys, monkeypatch):
+    store.set_key(NAME, KEY, keys)
+    reply, written = run(capsys, terminal_models.key_delete, "openai")
+    assert reply["data"] == {"provider": "openai", "key": "not set", "still_set_in_environment": False}
+    assert KEY not in written and store.read_stored_key(NAME, keys) == ""
+
+    monkeypatch.setenv(NAME, KEY)
+    reply, written = run(capsys, terminal_models.key_delete, "openai")  # nothing stored: not an error
+    assert reply["data"] == {"provider": "openai", "key": "not set", "still_set_in_environment": True}
+    assert KEY not in written
+
+
+@pytest.mark.parametrize("args", [("azure",), (), ("openai", "nvidia")], ids=["unknown", "none", "two"])
+def test_key_delete_refuses_an_unknown_provider_and_a_wrong_argument_count(keys, capsys, args):
+    reply, _ = run(capsys, terminal_models.key_delete, *args)
+    assert reply["ok"] is False
+
+
+def test_models_status_op_prints_one_envelope_with_no_key_value(keys, capsys, monkeypatch, tmp_path):
+    for attribute, value in (
+        ("KEYS_PATH", keys),
+        ("SETTINGS_PATH", tmp_path / ".athena" / "models.json"),
+        ("CHECKS_PATH", tmp_path / ".athena" / "agent_checks.json"),
+        ("USAGE_PATH", tmp_path / "usage.jsonl"),
+        ("ENV_FILE", tmp_path / "no-settings-file"),
+    ):
+        monkeypatch.setattr(t_status, attribute, value)
+    monkeypatch.setattr(t_status, "find_agent", lambda name, path=None: None)
+    store.set_key(NAME, KEY, keys)
+    real_call = tools.call
+
+    def noisy_call(name, args):
+        print("library noise on stdout")  # must not reach the reply
+        return real_call(name, args)
+
+    monkeypatch.setattr(tools, "call", noisy_call)
+    reply, written = run(capsys, terminal_models.models_status)
+    assert reply["ok"] is True, reply
+    assert {row["name"]: row["key"] for row in reply["data"]["providers"]} == {"openrouter": "not set", "nvidia": "not set", "openai": "set"}
+    assert KEY not in written
+
+
+def test_the_helper_lists_the_three_operations():
+    ops = terminal_helper.operations()
+    assert ops["models_status"] is terminal_models.models_status
+    assert ops["models_key_set"] is terminal_models.key_set
+    assert ops["models_key_delete"] is terminal_models.key_delete
+
+
+def test_a_failing_key_operation_reaches_the_server_only_as_its_class_name():
+    def boom(argv):
+        raise ValueError(f"bad value {argv[1]}")
+
+    reply = terminal_helper.handle({"models_key_set": boom}, {"id": 3, "op": "models_key_set", "args": ["openai", KEY]})
+    assert reply == {"id": 3, "ok": False, "error": "ValueError"}

@@ -56,6 +56,7 @@ REDACT_MAX_CHARS = 20000  # error text longer than this is cut, so the patterns 
 _TRUNCATED = " ...[truncated]"
 SECRET_CACHE_SECONDS = 300  # a key set or changed while the process runs is hidden from the next read after this long
 _secret_cache: tuple[tuple[str, ...], float] | None = None  # the values, and when they were read
+_secret_stamp: tuple[int, int] | None = None  # the key store as it was at that read
 
 # Tool modules ``load_all`` imports. Each module registers its tools on import.
 _TOOL_MODULES = ("t_status", "t_research", "t_backtest", "t_jobs", "t_dashboard", "t_trade", "t_agents")
@@ -110,14 +111,31 @@ def _now() -> float:
     return time.monotonic()
 
 
+def _keys_stamp() -> tuple[int, int] | None:
+    """When the key store last changed and how long it is; None when there is none."""
+    try:
+        info = KEYS_PATH.stat()
+    except OSError:
+        return None
+    return info.st_mtime_ns, info.st_size
+
+
+def reset_secret_cache() -> None:
+    """Read the configured values again at the next use."""
+    global _secret_cache
+    _secret_cache = None
+
+
 def _configured_secrets() -> tuple[str, ...]:
-    """The values of the configured key settings and of the keys stored from the dashboard, longest first. Read again after ``SECRET_CACHE_SECONDS``, never shown.
+    """The values of the configured key settings and of the keys stored from the dashboard, longest first. Read again after ``SECRET_CACHE_SECONDS``, or at once when the key store changes, never shown.
 
     A server that runs for days would otherwise keep hiding only the keys it saw at start: a key added later to the settings
     file would show in error text.
     """
-    global _secret_cache
-    if _secret_cache is None or _now() - _secret_cache[1] >= SECRET_CACHE_SECONDS:
+    global _secret_cache, _secret_stamp
+    stamp = _keys_stamp()  # taken before the read: a change during it is seen next time
+    if _secret_cache is None or stamp != _secret_stamp or _now() - _secret_cache[1] >= SECRET_CACHE_SECONDS:
+        _secret_stamp = stamp
         values: list[object] = []
         for name in SECRET_SETTINGS:
             try:
