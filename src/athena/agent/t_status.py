@@ -1,4 +1,5 @@
-"""The ``status`` tool: is the dashboard up, how are the jobs, is the data fresh, which keys are set."""
+"""The ``status`` tool (is the dashboard up, how are the jobs, is the data fresh, which keys are set) and the
+``models_status`` tool (how models are reached). Both only read; keys are entered in the dashboard."""
 from __future__ import annotations
 
 import json
@@ -7,7 +8,13 @@ from datetime import datetime, timezone
 
 from athena.agent.envelope import ok
 from athena.agent.tools import Param, Tool, redact, register
+from athena.contracts import AthenaError
+from athena.llm.agent_client import AGENTS, find_agent
+from athena.llm.budget import USAGE_PATH, Meter
+from athena.llm.envfile import DEFAULT_ENV_FILE as ENV_FILE
 from athena.llm.envfile import read_setting
+from athena.llm.router import PROVIDERS, TIERS, build_router
+from athena.llm.store import KEYS_PATH, SETTINGS_PATH, ModelSettings, key_status, load_settings
 from athena.ops import gates
 from athena.ops.cli import assess_job
 from athena.ops.jobs import all_status
@@ -102,6 +109,69 @@ def _run(args: dict) -> dict:
             "keys": _keys(),
         }
     )
+
+
+def _judge_note() -> str | None:
+    """Why a judge of another family than the analysts cannot be had; None when it can. It builds the router, which
+    reads the settings and keys and asks no model. The analysts' family is taken from the model they are asked first."""
+    try:
+        router = build_router(env_file=ENV_FILE, settings_path=SETTINGS_PATH, keys_path=KEYS_PATH, health_path=None)
+        analyst = router.client_for("specialist").names[0]
+        if router.judge_client(analyst)[1] == "other":
+            return None
+    except AthenaError:
+        return "no model is set up, so there is no judge"
+    return "no judge model of another family than the analysts' is set up; the judge runs in the normal order"
+
+
+def _last_answer() -> dict[str, str] | None:
+    """The model of the last answered call in the usage log (a reply from the cache is not logged)."""
+    for row in reversed(Meter(usage_path=USAGE_PATH).rows()):
+        if not row.get("failed") and row.get("model"):
+            return {key: redact(str(row.get(key, ""))) for key in ("model", "tier", "at")}
+    return None
+
+
+def _models(args: dict) -> dict:
+    settings = load_settings(SETTINGS_PATH) or ModelSettings({}, (), None, False)
+    keys = key_status(ENV_FILE, path=KEYS_PATH)
+    configured = (*settings.order, *(provider for provider, _ in TIERS["mid"]))  # ranked ones first, the rest as in a tier
+    order = [name for name in dict.fromkeys(configured) if name in PROVIDERS]
+    return ok(
+        {
+            "providers": [
+                {"name": name, "key": "set" if keys[PROVIDERS[name].key_name] else "not set", "enabled": settings.enabled.get(name, True)}
+                for name in order
+            ],
+            "order": order,
+            "agents": [
+                {
+                    "name": name,
+                    "found": find_agent(name) is not None,
+                    "supported": spec.supported,
+                    "reason": spec.reason,
+                    "enabled": settings.enabled.get(name) is True,
+                    "chosen": settings.agent == name,
+                }
+                for name, spec in AGENTS.items()
+            ],
+            "judge_other_family": settings.judge_other_family,
+            "judge_note": _judge_note() if settings.judge_other_family else None,
+            "last_answer": _last_answer(),
+            "settings_problem": settings.problem or None,
+        }
+    )
+
+
+register(
+    Tool(
+        name="models_status",
+        summary="How models are reached: which provider keys are set (never their values), the coding agents, the judge setting and the last model that answered",
+        params=(),
+        run=_models,
+        read_only=True,
+    )
+)
 
 
 register(

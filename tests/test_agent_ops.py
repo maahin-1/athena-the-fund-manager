@@ -18,6 +18,10 @@ from pathlib import Path
 import pytest
 
 from athena.agent import cli, paths, t_dashboard, t_jobs, t_status, tools
+from athena.llm import router as routing
+from athena.llm import store
+from athena.llm.agent_client import AGENTS
+from athena.llm.store import ModelSettings
 from athena.strategies.presets import PRESETS
 
 tools.load_all()
@@ -593,3 +597,113 @@ def test_the_athena_command_reaches_the_new_tools(dash, tmp_path, monkeypatch, c
     out = json.loads(capsys.readouterr().out)
     assert out["data"]["port"] == 8705
     assert "--fake-feed" in FakePopen.started[0].command
+
+
+# ---- models status -----------------------------------------------------------------------------
+
+ENV_SECRET = "sk-env-do-not-show-1234567890"
+STORED_SECRET = "sk-stored-do-not-show-0987654321"
+
+
+@pytest.fixture
+def models(monkeypatch, tmp_path):
+    """Model settings, key store, environment file and usage log in the temporary folder; only claude is installed."""
+    for name in store.KEY_NAMES:
+        monkeypatch.delenv(name, raising=False)
+
+    class Paths:
+        settings = tmp_path / ".athena" / "models.json"
+        keys = tmp_path / ".athena" / "keys.json"
+        usage = tmp_path / ".athena" / "llm_usage.jsonl"
+
+    def found(name, path=None):
+        return str(tmp_path / "claude") if name == "claude-code" else None
+
+    monkeypatch.setattr(t_status, "SETTINGS_PATH", Paths.settings)
+    monkeypatch.setattr(t_status, "KEYS_PATH", Paths.keys)
+    monkeypatch.setattr(t_status, "USAGE_PATH", Paths.usage)
+    monkeypatch.setattr(t_status, "ENV_FILE", tmp_path / "no-settings-file")
+    monkeypatch.setattr(t_status, "find_agent", found)
+    monkeypatch.setattr(routing, "find_agent", found)
+    return Paths
+
+
+def _models() -> dict:
+    got = tools.call("models_status", {})
+    assert got["ok"] is True, got
+    return got["data"]
+
+
+def test_models_status_is_a_read_only_command():
+    tool = tools.REGISTRY["models_status"]
+    assert tool.read_only and not tool.calls_model and tool.params == ()
+    assert tool.cli_path == ["models", "status"]
+
+
+def test_models_status_without_any_settings(models):
+    data = _models()
+    assert data["providers"] == [{"name": n, "key": "not set", "enabled": True} for n in ("openrouter", "nvidia", "openai")]
+    assert data["order"] == ["openrouter", "nvidia", "openai"]
+    agents = {row["name"]: row for row in data["agents"]}
+    assert set(agents) == set(AGENTS)
+    assert agents["claude-code"] == {"name": "claude-code", "found": True, "supported": True, "reason": "", "enabled": False, "chosen": False}
+    assert agents["codex"]["supported"] is False and agents["codex"]["found"] is False and "apply_patch" in agents["codex"]["reason"]
+    assert data["judge_other_family"] is False and data["judge_note"] is None
+    assert data["last_answer"] is None and data["settings_problem"] is None
+    assert not models.settings.parent.exists()  # reading creates nothing
+
+
+def test_models_status_shows_the_settings_and_no_key(models, monkeypatch):
+    monkeypatch.setenv("NVIDIA_API_KEY", ENV_SECRET)
+    store.set_key("OPENAI_API_KEY", STORED_SECRET, models.keys)
+    store.save_settings(ModelSettings({"openrouter": False, "claude-code": True}, ("openai",), "claude-code", True), models.settings)
+
+    data = _models()
+
+    assert data["providers"] == [
+        {"name": "openai", "key": "set", "enabled": True},
+        {"name": "openrouter", "key": "not set", "enabled": False},
+        {"name": "nvidia", "key": "set", "enabled": True},
+    ]
+    assert data["order"] == ["openai", "openrouter", "nvidia"]
+    claude = next(row for row in data["agents"] if row["name"] == "claude-code")
+    assert claude["enabled"] is True and claude["chosen"] is True
+    assert data["judge_other_family"] is True
+    text = json.dumps(tools.call("models_status", {}))
+    assert ENV_SECRET not in text and STORED_SECRET not in text
+
+
+@pytest.mark.parametrize(
+    "keys,said",
+    [(("NVIDIA_API_KEY",), True), (("NVIDIA_API_KEY", "OPENAI_API_KEY"), False), ((), True)],
+    ids=["one-family", "another-family", "no-model"],
+)
+def test_models_status_says_when_no_judge_of_another_family_is_set_up(models, keys, said):
+    for name in keys:
+        store.set_key(name, STORED_SECRET, models.keys)
+    store.save_settings(ModelSettings({}, (), None, True), models.settings)
+
+    note = _models()["judge_note"]
+
+    assert bool(note) is said
+
+
+def test_models_status_names_the_model_that_answered_last(models):
+    models.usage.parent.mkdir()
+    rows = [
+        {"at": "2026-12-19T10:00:00+00:00", "tier": "mid", "model": "nvidia:old"},
+        {"at": "2026-12-20T10:00:00+00:00", "tier": "judge", "model": "openai:gpt-5.4"},
+        {"at": "2026-12-20T11:00:00+00:00", "tier": "mid", "failed": True, "error": "down"},
+    ]
+    models.usage.write_text("".join(json.dumps(row) + "\n" for row in rows) + "not json\n", encoding="utf-8")
+
+    assert _models()["last_answer"] == {"model": "openai:gpt-5.4", "tier": "judge", "at": "2026-12-20T10:00:00+00:00"}
+
+
+def test_models_status_with_an_unusable_settings_file_says_so_without_its_content(models):
+    models.settings.parent.mkdir()
+    models.settings.write_text("{" + STORED_SECRET, encoding="utf-8")
+
+    got = tools.call("models_status", {})
+
+    assert "models.json" in got["data"]["settings_problem"] and STORED_SECRET not in json.dumps(got)

@@ -16,7 +16,7 @@ from athena.contracts import AthenaError
 from athena.llm.envfile import read_setting
 
 # Tool names that start with one of these become ``athena <group> <rest>``.
-GROUPED = ("jobs", "dashboard", "trade", "strategies", "brokers", "agents")
+GROUPED = ("jobs", "dashboard", "trade", "strategies", "brokers", "agents", "models")
 
 _SYMBOL = re.compile(r"[A-Z0-9][A-Z0-9&.-]{0,19}")
 

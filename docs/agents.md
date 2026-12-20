@@ -29,6 +29,7 @@ Every answer is one JSON object: `{ok, data, as_of}` when it worked (with a `dis
 | `dashboard_stop` | Stop the dashboard that `dashboard start` started; it never stops one started anywhere else | changes state |
 | `fundamentals` | Key figures, quarters, annual statements, ratios and growth for one company, from the stored filings | read-only |
 | `jobs_list` | How the background data jobs are doing, and which the supervisor runs, how often, and which are switched off | read-only |
+| `models_status` | How models are reached: which provider keys are set (never their values), the coding agents, the judge setting and the last model that answered | read-only |
 | `research` | Fundamentals, valuation and the stored verdict for one company in one answer; a part that fails is reported, not hidden | read-only |
 | `screen` | The stored screen rows for every stock, or only the given kinds (stock, etf, ...) | read-only |
 | `search` | Find a ticker from part of a name, a ticker or an ISIN (up to 10 candidates) | read-only |
@@ -49,7 +50,11 @@ Every answer is one JSON object: `{ok, data, as_of}` when it worked (with a `dis
 
 `trade_preview` checks the limit price against a live price, and the only live price Athena has is the dashboard's own stream on port 8700. With the dashboard not running it answers `ok: false`, "no live price: the dashboard on port 8700 is not running", with the hint `athena dashboard start`; with it running but no price for the symbol it says so, and for a symbol that is not in the universe it points at `athena search SYMBOL`. `dashboard_start` starts the dashboard without its background data jobs (they use the network and some call a model); add `jobs` (`athena dashboard start --jobs`) to start them too.
 
-The command names follow the tool names: `trade_preview` is `athena trade preview`, `jobs_list` is `athena jobs list`, `agents_setup` is `athena agents setup`; a tool with no underscore is `athena <name>`.
+The command names follow the tool names: `trade_preview` is `athena trade preview`, `jobs_list` is `athena jobs list`, `models_status` is `athena models status`, `agents_setup` is `athena agents setup`; a tool with no underscore is `athena <name>`.
+
+## How models are reached
+
+`athena models status` shows it. No tool writes a key or a model setting: keys are entered in the dashboard only, and are stored in `.athena/keys.json`; a key in the environment settings wins over a stored one. `last_answer` comes from the usage log, so a reply served from the cache does not change it.
 
 ## The portfolio in the dashboard
 
