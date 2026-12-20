@@ -24,6 +24,8 @@ pub type SettingsSource = Arc<dyn Fn(HelperOp, Vec<String>) -> Pin<Box<dyn Futur
 pub enum Fault {
     /// The envelope said it failed; its messages never hold a key.
     Refused { error: Value, hint: Value },
+    /// The envelope said the key store itself could not be read or written: nothing the caller sent is at fault.
+    Store { error: Value, hint: Value },
     /// The helper gave no answer (the reason says why).
     Unavailable(&'static str),
 }
@@ -76,7 +78,10 @@ impl ModelsAdmin {
         let Ok(mut envelope) = serde_json::from_slice::<Value>(&out) else { return Err(Fault::Unavailable("bad_reply")) };
         match envelope["ok"] {
             Value::Bool(true) if envelope["data"].is_object() => Ok(envelope["data"].take()),
-            Value::Bool(false) => Err(Fault::Refused { error: envelope["error"].take(), hint: envelope["hint"].take() }),
+            Value::Bool(false) => {
+                let (error, hint) = (envelope["error"].take(), envelope["hint"].take());
+                Err(if envelope["fault"] == "store" { Fault::Store { error, hint } } else { Fault::Refused { error, hint } })
+            }
             _ => Err(Fault::Unavailable("bad_reply")),
         }
     }

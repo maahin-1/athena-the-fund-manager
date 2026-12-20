@@ -133,7 +133,8 @@ async fn guard(State(state): State<AppState>, request: Request, next: Next) -> R
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "launch token missing or wrong", "code": "token", "hint": "reload the page"}))).into_response();
     }
     let mut response = next.run(request).await;
-    response.headers_mut().insert("content-security-policy", axum::http::HeaderValue::from_static("frame-ancestors 'none'"));
+    // the page sets its own, stricter policy
+    response.headers_mut().entry("content-security-policy").or_insert(axum::http::HeaderValue::from_static("frame-ancestors 'none'"));
     response.headers_mut().insert("x-content-type-options", axum::http::HeaderValue::from_static("nosniff"));
     response
 }
@@ -144,13 +145,42 @@ pub fn inject_token(html: &str, token: &LaunchToken) -> Option<String> {
     Some(format!("{}<meta name=\"{TOKEN_META}\" content=\"{}\">{}", &html[..at], token.as_str(), &html[at..]))
 }
 
+/// The one `<style>` element made by a script: the chart library's rule for its attribution logo. `terminal/web/test/csp.test.ts` works the hash out from the installed library.
+const CHART_LOGO_STYLE: &str = "'sha256-3pRED1tOXas1FXFoPb9TGCjmYe9XQsmO9OV23khV2nY='";
+
+/// What the page may load and talk to. Its own files; its own socket; and any http or https address, because a price alert posts to the webhook the person typed. No script but the
+/// built one: no inline script, no `eval`; no inline style but the one named. `data:` images are the empty favicon.
+pub fn page_policy(port: u16) -> String {
+    format!("default-src 'self'; style-src 'self' {CHART_LOGO_STYLE}; script-src 'self'; connect-src 'self' ws://127.0.0.1:{port} ws://localhost:{port} http: https:; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+}
+
+/// Whether the page, which carries the token, may be given out: to a navigation, to a tool that is not a browser, and to this page's own requests. Another site's `fetch`, image or script
+/// tag says what it is in `Sec-Fetch-Mode`.
+pub fn page_request_ok(mode: Option<&str>, site: Option<&str>) -> bool {
+    matches!(mode, None | Some("navigate")) || matches!(site, Some("same-origin") | Some("none"))
+}
+
 /// `/` and `/index.html`: the built page, read on each request (so a rebuild shows), with this launch's token in it. Never cached: the next launch has another token.
-async fn index_page(State(state): State<AppState>) -> Response {
+async fn index_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !page_request_ok(header(&headers, "sec-fetch-mode"), header(&headers, "sec-fetch-site")) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let Ok(html) = tokio::fs::read_to_string(state.web_dir.join("index.html")).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
     match inject_token(&html, &state.token) {
-        Some(page) => ([("content-type", "text/html; charset=utf-8"), ("cache-control", "no-store"), ("referrer-policy", "no-referrer")], page).into_response(),
+        Some(page) => (
+            [
+                ("content-type", "text/html; charset=utf-8".to_string()),
+                ("cache-control", "no-store".to_string()),
+                ("referrer-policy", "no-referrer".to_string()),
+                ("content-security-policy", page_policy(state.port)),
+                ("cross-origin-resource-policy", "same-origin".to_string()),
+                ("cross-origin-opener-policy", "same-origin".to_string()),
+            ],
+            page,
+        )
+            .into_response(),
         None => (StatusCode::INTERNAL_SERVER_ERROR, "the page has no head element; rebuild it with npm --prefix terminal/web run build").into_response(),
     }
 }
@@ -442,10 +472,11 @@ struct QuotesQuery {
     tokens: Option<String>,
 }
 
-/// Live quotes for the contracts asked about (`tokens=NFO:123,MCX:45`). It marks them as wanted, so the stream subscribes them, and answers with what the stream has
+/// Live quotes for the contracts asked about (`tokens=NFO:123,MCX:45`). For a caller with the launch token it marks them as wanted, so the stream subscribes them; without it
+/// (the route is public) it only answers what is already held and changes nothing. It answers with what the stream has
 /// said so far (a contract it has not yet spoken about is simply absent: ask again in a moment). `live` says whether there is a stream at all; with none (the
 /// fake feed, or the broker not connected) it answers `live: false` and the page keeps its synthetic prices.
-async fn api_derivs_quotes(State(state): State<AppState>, Query(q): Query<QuotesQuery>) -> Response {
+async fn api_derivs_quotes(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<QuotesQuery>) -> Response {
     let keys = match crate::deriv_quotes::parse_keys(q.tokens.as_deref().unwrap_or("")) {
         Ok(k) => k,
         Err(why) => return (StatusCode::BAD_REQUEST, why).into_response(),
@@ -454,7 +485,10 @@ async fn api_derivs_quotes(State(state): State<AppState>, Query(q): Query<Quotes
     if !live {
         return Json(serde_json::json!({ "live": false, "quotes": [], "now": unix_ms() })).into_response();
     }
-    state.deriv_quotes.want(&keys, std::time::Instant::now());
+    // a subscription takes a place on the broker's stream, which any local program or page image could otherwise fill
+    if state.token.matches(header(&headers, TOKEN_HEADER)) {
+        state.deriv_quotes.want(&keys, std::time::Instant::now());
+    }
     // `now` is the server's own clock: the receipt times on the quotes are in it, so the page measures ages against it and not against a clock that may disagree
     Json(serde_json::json!({ "live": true, "quotes": state.deriv_quotes.get(&keys), "now": unix_ms() })).into_response()
 }
@@ -961,6 +995,10 @@ fn models_unavailable(reason: &str) -> Response {
     (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error": "model settings could not be read now", "reason": reason}))).into_response()
 }
 
+fn models_store_fault(error: serde_json::Value, hint: serde_json::Value) -> Response {
+    (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": error, "hint": hint}))).into_response()
+}
+
 fn models_bad_request(error: serde_json::Value) -> Response {
     (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": error}))).into_response()
 }
@@ -971,6 +1009,7 @@ async fn api_models_status(State(state): State<AppState>) -> Response {
     match state.models.status().await {
         Ok(data) => Json(data).into_response(),
         Err(Fault::Refused { error, hint }) => (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": error, "hint": hint}))).into_response(),
+        Err(Fault::Store { error, hint }) => models_store_fault(error, hint),
         Err(Fault::Unavailable(reason)) => models_unavailable(reason),
     }
 }
@@ -991,6 +1030,7 @@ async fn models_key_put(State(state): State<AppState>, Path(provider): Path<Stri
     match state.models.set_key(provider, value.to_string()).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(Fault::Refused { error, .. }) => models_bad_request(error),
+        Err(Fault::Store { error, hint }) => models_store_fault(error, hint),
         Err(Fault::Unavailable(reason)) => models_unavailable(reason),
     }
 }
@@ -1003,6 +1043,7 @@ async fn models_key_delete(State(state): State<AppState>, Path(provider): Path<S
     match state.models.delete_key(provider).await {
         Ok(data) => Json(data).into_response(),
         Err(Fault::Refused { error, .. }) => models_bad_request(error),
+        Err(Fault::Store { error, hint }) => models_store_fault(error, hint),
         Err(Fault::Unavailable(reason)) => models_unavailable(reason),
     }
 }
@@ -1893,6 +1934,80 @@ mod tests {
         stop.cancel();
     }
 
+    #[tokio::test]
+    async fn the_derivative_quotes_route_without_the_token_answers_what_is_held_and_marks_nothing() {
+        let (port, state, stop) = start_with(true).await;
+        let url = format!("http://127.0.0.1:{port}/api/derivs/quotes?tokens=NFO:780,MCX:5");
+        let tick = crate::angel::decode::decode(&crate::angel::decode::test_packet_on(2, "780", 1_760_000_000_000, 12_345, 9_000, &[(1, 650, 12_340), (0, 130, 12_350)], 1_000, 0.0)).unwrap();
+        let held = (2u8, "780".to_string());
+        // some page asked for this one nearly `WANTED_FOR` ago, and the stream answered
+        let asked = std::time::Instant::now();
+        state.deriv_quotes.want(std::slice::from_ref(&held), asked);
+        state.deriv_quotes.update(2, crate::deriv_quotes::DerivQuote::from_tick("NFO", 2, &tick));
+        let plain = reqwest::Client::new();
+        for request in [plain.get(&url), plain.get(&url).header(TOKEN_HEADER, "wrong"), plain.head(&url)] {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert_eq!(request.send().await.unwrap().status(), 200);
+        }
+        // judged just past the first ask's end: a contract added or renewed since would still be there
+        assert_eq!(state.deriv_quotes.wanted(asked), std::collections::HashSet::from([held]), "nothing is added for a caller without the token");
+        let body: serde_json::Value = plain.get(&url).send().await.unwrap().json().await.unwrap();
+        assert_eq!((body["live"].as_bool(), body["quotes"].as_array().map(Vec::len), body["quotes"][0]["token"].as_str()), (Some(true), Some(1), Some("780")), "what is held is still answered: {body}");
+        let renewed = asked + crate::deriv_quotes::WANTED_FOR + Duration::from_millis(10);
+        assert!(state.deriv_quotes.wanted(renewed).is_empty(), "nor renewed");
+        with_token(plain.get(&url)).send().await.unwrap();
+        assert_eq!(state.deriv_quotes.wanted(std::time::Instant::now()).len(), 2);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn the_page_is_refused_to_a_fetch_or_an_embed_that_is_not_the_pages_own() {
+        let (port, state, stop) = start().await;
+        for path in ["/", "/index.html"] {
+            let ask = |mode: Option<&'static str>, site: Option<&'static str>| {
+                let mut r = reqwest::Client::new().get(format!("http://127.0.0.1:{port}{path}"));
+                for (name, value) in [("sec-fetch-mode", mode), ("sec-fetch-site", site)] {
+                    if let Some(v) = value {
+                        r = r.header(name, v);
+                    }
+                }
+                r.send()
+            };
+            for (mode, site) in [(Some("no-cors"), Some("cross-site")), (Some("cors"), Some("same-site")), (Some("no-cors"), None), (Some("websocket"), Some("cross-site"))] {
+                let r = ask(mode, site).await.unwrap();
+                assert_eq!(r.status(), 403, "{path} {mode:?} {site:?}");
+                assert!(!r.text().await.unwrap().contains(state.token.as_str()), "{path} {mode:?} {site:?}");
+            }
+            for (mode, site) in [(None, None), (Some("navigate"), Some("cross-site")), (Some("navigate"), Some("none")), (Some("cors"), Some("same-origin")), (Some("no-cors"), Some("none")), (None, Some("cross-site"))] {
+                assert_eq!(ask(mode, site).await.unwrap().status(), 200, "{path} {mode:?} {site:?}");
+            }
+        }
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn the_page_has_a_strict_content_security_policy_and_keeps_to_its_own_origin() {
+        let (port, _state, stop) = start().await;
+        for path in ["/", "/index.html"] {
+            let r = reqwest::get(format!("http://127.0.0.1:{port}{path}")).await.unwrap();
+            let header = |n: &str| r.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
+            assert_eq!(header("cross-origin-resource-policy").as_deref(), Some("same-origin"), "{path}");
+            assert_eq!(header("cross-origin-opener-policy").as_deref(), Some("same-origin"), "{path}");
+            let policy = header("content-security-policy").unwrap();
+            let directives: Vec<&str> = policy.split("; ").collect();
+            let connect = format!("connect-src 'self' ws://127.0.0.1:{port} ws://localhost:{port} http: https:");
+            assert!(!policy.contains("unsafe-inline"), "{path}: {policy}");
+            for wanted in ["default-src 'self'", "script-src 'self'", connect.as_str(), "object-src 'none'", "base-uri 'none'", "frame-ancestors 'none'"] {
+                assert!(directives.contains(&wanted), "{path}: {wanted} is missing from {policy}");
+            }
+            assert!(!policy.contains("unsafe-eval") && !policy.contains("script-src 'self' "), "{path}: {policy}");
+        }
+        // every other reply still cannot be framed
+        let r = reqwest::get(format!("http://127.0.0.1:{port}/api/status")).await.unwrap();
+        assert_eq!(r.headers()["content-security-policy"], "frame-ancestors 'none'");
+        stop.cancel();
+    }
+
     #[test]
     fn the_calendar_defaults_to_the_india_date_and_thirty_days_and_keeps_what_was_asked_for() {
         let today = chrono::NaiveDate::from_ymd_opt(2026, 10, 19).unwrap();
@@ -2393,7 +2508,6 @@ for line in sys.stdin:
             assert_eq!(header("cache-control").as_deref(), Some("no-store"), "{path}");
             assert_eq!(header("referrer-policy").as_deref(), Some("no-referrer"), "{path}");
             assert!(header("content-type").unwrap().starts_with("text/html"), "{path}");
-            assert_eq!(header("content-security-policy").as_deref(), Some("frame-ancestors 'none'"), "{path}");
             let body = r.text().await.unwrap();
             let meta = format!(r#"<meta name="athena-token" content="{}"></head>"#, state.token.as_str());
             assert_eq!(body.matches(&meta).count(), 1, "{path}: {body}");
@@ -2774,6 +2888,43 @@ for line in sys.stdin:
             assert_eq!(r.status(), 503, "{method} {path}");
             assert_eq!(r.json::<serde_json::Value>().await.unwrap(), serde_json::json!({"error": "model settings could not be read now", "reason": "queue_full"}), "{method} {path}");
         }
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_key_store_fault_is_the_servers_error_and_not_the_callers() {
+        let (port, _state, stop, _asked) = start_models(|_| envelope(r#"{"ok":false,"error":"keys.json cannot be read as a JSON object","hint":"fix or delete the key store","fault":"store"}"#)).await;
+        let put = page_request(port, Method::PUT, "/api/models/keys/openai").json(&serde_json::json!({"value": KEY})).send().await.unwrap();
+        let delete = page_request(port, Method::DELETE, "/api/models/keys/openai").send().await.unwrap();
+        for r in [put, delete] {
+            assert_eq!(r.status(), 500);
+            assert_eq!(r.json::<serde_json::Value>().await.unwrap(), serde_json::json!({"error": "keys.json cannot be read as a JSON object", "hint": "fix or delete the key store"}));
+        }
+        stop.cancel();
+
+        // the same words without the mark are the caller's to put right
+        let (port, _state, stop, _asked) = start_models(|_| envelope(r#"{"ok":false,"error":"expected a provider","hint":""}"#)).await;
+        assert_eq!(page_request(port, Method::DELETE, "/api/models/keys/openai").send().await.unwrap().status(), 400);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_key_change_that_may_have_happened_is_reported_and_not_called_a_failure_of_the_command() {
+        let (port, _state, stop, _asked) = start_models(|_| HelperResult::Failed("no_answer")).await;
+        for (method, body) in [(Method::PUT, Some(serde_json::json!({"value": KEY}))), (Method::DELETE, None)] {
+            let request = page_request(port, method, "/api/models/keys/openai");
+            let r = match &body {
+                Some(b) => request.json(b),
+                None => request,
+            }
+            .send()
+            .await
+            .unwrap();
+            assert_eq!(r.status(), 503);
+            assert_eq!(r.json::<serde_json::Value>().await.unwrap()["reason"], "may_have_run");
+        }
+        let r = page_request(port, Method::GET, "/api/models/status").send().await.unwrap();
+        assert_eq!(r.json::<serde_json::Value>().await.unwrap()["reason"], "helper_failed", "reading again does no harm");
         stop.cancel();
     }
 

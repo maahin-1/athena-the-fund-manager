@@ -37,15 +37,32 @@ def portfolio(argv: Sequence[str]) -> int:
     return 0
 
 
-def operations() -> dict[str, Callable[[Sequence[str]], int]]:
+def models_status(argv: Sequence[str]) -> int:
     from athena import terminal_models
+
+    return terminal_models.models_status(argv)
+
+
+def models_key_set(argv: Sequence[str]) -> int:
+    from athena import terminal_models
+
+    return terminal_models.key_set(argv)
+
+
+def models_key_delete(argv: Sequence[str]) -> int:
+    from athena import terminal_models
+
+    return terminal_models.key_delete(argv)
+
+
+def operations() -> dict[str, Callable[[Sequence[str]], int]]:
     from athena.flow import board
     from athena.fundamentals import page
     from athena.valuation import page as valuation
     from athena.warehouse import chart_bars
 
     return {"page": page.main, "valuation": valuation.main, "chart_bars": chart_bars.main, "flow_board": board.main, "portfolio": portfolio,
-            "models_status": terminal_models.models_status, "models_key_set": terminal_models.key_set, "models_key_delete": terminal_models.key_delete}
+            "models_status": models_status, "models_key_set": models_key_set, "models_key_delete": models_key_delete}
 
 
 def handle(ops: dict[str, Callable[[Sequence[str]], int]], request: dict[str, Any]) -> dict[str, Any]:

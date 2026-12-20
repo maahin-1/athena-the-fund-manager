@@ -135,14 +135,19 @@ def _is_key_text(value: str) -> bool:
 
 
 def read_stored_keys(path: Path = KEYS_PATH) -> dict[str, str]:
-    """The stored keys by name, stripped, without the blank ones or those holding white space, a control character or a
-    character that is not ASCII (a hand-edited file; an HTTP library may quote such a value in an error). A file that
-    cannot be used is logged and holds none."""
+    """``load_stored_keys``, with a file that cannot be used logged and holding none."""
     try:
-        keys = _load_keys(Path(path))
+        return load_stored_keys(path)
     except ValueError as error:
         _log.warning("%s; no stored key is used. Fix or delete the file.", error)
         return {}
+
+
+def load_stored_keys(path: Path = KEYS_PATH) -> dict[str, str]:
+    """The stored keys by name, stripped, without the blank ones or those holding white space, a control character or a
+    character that is not ASCII (a hand-edited file; an HTTP library may quote such a value in an error). Raises
+    ``ValueError``, without the content, for a file that cannot be used."""
+    keys = _load_keys(Path(path))
     stripped = {name: value.strip() for name, value in keys.items()}
     return {name: value for name, value in stripped.items() if value and _is_key_text(value)}
 
@@ -166,16 +171,22 @@ def environment_key(
         return ""
 
 
-def set_key(name: str, value: str, path: Path = KEYS_PATH) -> None:
-    """Store a key. Raises ``ValueError``, never with the value, for a value that is empty or holds white space, a
-    control character or a character that is not ASCII, and rather than replace a file that cannot be read, which would
-    lose its keys."""
-    _check_name(name)
+def key_value(name: str, value: str) -> str:
+    """``value`` as it would be stored. Raises ``ValueError``, never with the value, for one that cannot be a key."""
     value = value.strip()
     if not value:
         raise ValueError(f"the value for {name} is empty")
     if not _is_key_text(value):
         raise ValueError(f"the value for {name} holds white space or a control character, or is not ASCII")
+    return value
+
+
+def set_key(name: str, value: str, path: Path = KEYS_PATH) -> None:
+    """Store a key. Raises ``ValueError``, never with the value, for a value that is empty or holds white space, a
+    control character or a character that is not ASCII, and rather than replace a file that cannot be read, which would
+    lose its keys."""
+    _check_name(name)
+    value = key_value(name, value)
     path = Path(path)
     _write_object(path, {**_load_keys(path), name: value})
 

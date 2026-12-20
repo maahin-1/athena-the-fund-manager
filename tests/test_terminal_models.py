@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 
 import pytest
 
@@ -54,6 +56,7 @@ def test_key_set_has_the_new_key_hidden_at_once(keys, capsys):
 def test_key_set_refuses_a_bad_value_without_quoting_it(keys, capsys, value):
     reply, written = run(capsys, terminal_models.key_set, "openai", value)
     assert reply["ok"] is False and reply["error"] and reply["hint"]
+    assert "fault" not in reply  # the caller's mistake, not the store's
     assert "sk-bad" not in written and "\u20b9" not in written
     assert not keys.exists()
 
@@ -74,7 +77,7 @@ def test_key_set_does_not_replace_a_store_it_cannot_read(keys, capsys):
     keys.parent.mkdir(parents=True)
     keys.write_text("not json " + KEY, encoding="utf-8")
     reply, written = run(capsys, terminal_models.key_set, "openai", "sk-new-1234567890")
-    assert reply["ok"] is False and "sk-new" not in written and KEY not in written
+    assert reply["ok"] is False and reply["fault"] == "store" and "sk-new" not in written and KEY not in written
     assert keys.read_text(encoding="utf-8") == "not json " + KEY
 
 
@@ -84,7 +87,7 @@ def test_key_set_reports_a_store_that_cannot_be_written_without_the_value(keys, 
 
     monkeypatch.setattr(store, "set_key", locked)
     reply, written = run(capsys, terminal_models.key_set, "openai", KEY)
-    assert reply["ok"] is False and KEY not in written
+    assert reply["ok"] is False and reply["fault"] == "store" and KEY not in written
 
 
 def test_key_delete_forgets_the_key_and_says_when_the_environment_still_sets_it(keys, capsys, monkeypatch):
@@ -97,6 +100,26 @@ def test_key_delete_forgets_the_key_and_says_when_the_environment_still_sets_it(
     reply, written = run(capsys, terminal_models.key_delete, "openai")  # nothing stored: not an error
     assert reply["data"] == {"provider": "openai", "key": "not set", "still_set_in_environment": True}
     assert KEY not in written
+
+
+def test_key_delete_reports_a_store_it_cannot_read_as_the_stores_fault(keys, capsys):
+    keys.parent.mkdir(parents=True)
+    keys.write_text("not json " + KEY, encoding="utf-8")
+    reply, written = run(capsys, terminal_models.key_delete, "openai")
+    assert reply["ok"] is False and reply["fault"] == "store" and KEY not in written
+
+
+def test_key_delete_stays_a_success_when_the_environment_settings_cannot_be_read(keys, capsys, monkeypatch):
+    store.set_key(NAME, KEY, keys)
+
+    def locked(name, env_file):
+        raise PermissionError("locked")
+
+    monkeypatch.setattr(store, "environment_key", locked)
+    reply, _ = run(capsys, terminal_models.key_delete, "openai")
+    assert reply["ok"] is True
+    assert reply["data"] == {"provider": "openai", "key": "not set", "still_set_in_environment": None}
+    assert store.read_stored_key(NAME, keys) == ""
 
 
 @pytest.mark.parametrize("args", [("azure",), (), ("openai", "nvidia")], ids=["unknown", "none", "two"])
@@ -129,11 +152,22 @@ def test_models_status_op_prints_one_envelope_with_no_key_value(keys, capsys, mo
     assert KEY not in written
 
 
-def test_the_helper_lists_the_three_operations():
-    ops = terminal_helper.operations()
-    assert ops["models_status"] is terminal_models.models_status
-    assert ops["models_key_set"] is terminal_models.key_set
-    assert ops["models_key_delete"] is terminal_models.key_delete
+@pytest.mark.parametrize(
+    ("op", "function"),
+    [("models_status", "models_status"), ("models_key_set", "key_set"), ("models_key_delete", "key_delete")],
+)
+def test_the_helper_runs_the_three_operations(monkeypatch, op, function):
+    seen = []
+    monkeypatch.setattr(terminal_models, function, lambda argv: seen.append(list(argv)) or 0)
+    assert terminal_helper.operations()[op](["a", "b"]) == 0
+    assert seen == [["a", "b"]]
+
+
+def test_listing_the_operations_does_not_load_the_model_settings_module():
+    """Every warm process lists the operations; only one that is asked about models pays for the module."""
+    code = "import sys; from athena import terminal_helper; terminal_helper.operations(); print('athena.terminal_models' in sys.modules)"
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120, check=True)
+    assert done.stdout.strip().splitlines()[-1] == "False"
 
 
 def test_a_failing_key_operation_reaches_the_server_only_as_its_class_name():

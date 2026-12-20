@@ -309,9 +309,14 @@ async fn main() {
     let portfolio_helper = Arc::new(helper::Helpers::named("portfolio_helper", vec![args.fund_python.as_deref().unwrap_or(&args.python).to_string(), "-m".into(), "athena.terminal_helper".into(), "--no-warm".into()], 1, journal("portfolio_helper")));
     let portfolio_helper_view = portfolio_helper.pool_view();
     let portfolio = portfolio::PortfolioCache::standard(portfolio_helper);
-    // model settings and provider keys: a helper of their own, so saving a key never waits behind a page or a broker read. It never serves a page, so `--no-warm`
+    // model settings and provider keys: a helper of their own, so saving a key never waits behind a page or a broker read. It never serves a page, so `--no-warm`; the process is started
+    // now, so the first settings request does not pay for Python's start out of its own time limit
     let settings_helper = Arc::new(helper::Helpers::named("settings_helper", vec![args.fund_python.as_deref().unwrap_or(&args.python).to_string(), "-m".into(), "athena.terminal_helper".into(), "--no-warm".into()], 1, journal("settings_helper")));
     let settings_helper_view = settings_helper.pool_view();
+    {
+        let h = settings_helper.clone();
+        tokio::spawn(async move { h.warm().await });
+    }
     let models = models::ModelsAdmin::standard(settings_helper);
     let chart_explain = Arc::new(chart_explain::ChartExplain::standard(args.fund_python.as_deref().unwrap_or(&args.python)));
     let ipo = Arc::new(ipo::IpoJobs::standard(args.fund_python.as_deref().unwrap_or(&args.python), bars.warehouse.clone()));

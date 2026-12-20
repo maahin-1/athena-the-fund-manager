@@ -85,17 +85,17 @@ The column has two tabs. Broker is the configured broker's funds and holdings (r
 
 ## Dashboard safety
 
-Each start of the terminal makes a new random launch token. It is kept in memory only and is put in the page the server hands out (`/` and `/index.html`); the page sends it back with every call to `/api/`. Every `/api/` route needs it, whatever the method, except `GET` and `HEAD` of three public reads: `/api/status`, `/api/derivs/*` and `/api/fund/:symbol/export`. A request without it gets 403 with `code` `token`; reload the page, for instance after the terminal was restarted. The Host header is checked on every path, and the Origin on `/api/` and `/ws`. The token stops other web pages; it does not stop another program on this computer, which can read the page itself.
+Each start of the terminal makes a new random launch token. It is kept in memory only and is put in the page the server hands out (`/` and `/index.html`); the page sends it back with every call to `/api/`. Every `/api/` route needs it, whatever the method, except `GET` and `HEAD` of three public reads: `/api/status`, `/api/derivs/*` and `/api/fund/:symbol/export`. A request without it gets 403 with `code` `token`; reload the page, for instance after the terminal was restarted. `GET /api/derivs/quotes` without the token answers only the quotes already held: it subscribes nothing on the broker's stream (`scripts/derivs-market-check.py` takes the token from the page). The page itself is given to a navigation, to a program that is not a browser and to the page's own requests, not to another site's `fetch`, image or script tag; its Content-Security-Policy allows only the terminal's own scripts and socket, the chart library's one stylesheet, and `http`/`https` requests, which a price alert's webhook needs. The Host header is checked on every path, and the Origin on `/api/` and `/ws`. The token stops other web pages; it does not stop another program on this computer, which can read the page itself.
 
 The terminal has three routes for models, each needing the token. A warm helper of its own does the work.
 
 | Route | Does | Answers |
 |---|---|---|
 | `GET /api/models/status` | what `models_status` reports | 200 with the data; 502 with `error` and `hint`; 503 with `reason` |
-| `PUT /api/models/keys/:provider` with `{"value": "..."}` | stores the key of `openrouter`, `nvidia` or `openai` | 204; 400 with `error` (unknown provider, or a value that is not one word of 1 to 256 ASCII characters); 413 for a body over 4 KiB; 503 with `reason` |
-| `DELETE /api/models/keys/:provider` | forgets the stored key | 200 with `provider`, `key` and `still_set_in_environment`; 400; 503 with `reason` |
+| `PUT /api/models/keys/:provider` with `{"value": "..."}` | stores the key of `openrouter`, `nvidia` or `openai` | 204; 400 with `error` (unknown provider, or a value that is not one word of 1 to 256 ASCII characters); 413 for a body over 4 KiB; 500 with `error` and `hint` (the key store could not be read or written); 503 with `reason` |
+| `DELETE /api/models/keys/:provider` | forgets the stored key | 200 with `provider`, `key` and `still_set_in_environment` (`null` when the environment settings could not be read); 400 (unknown provider); 500 with `error` and `hint` (the key store could not be read or written); 503 with `reason` |
 
-A key is never shown back: no route returns it, the work status records only the name of the operation, and it is not put on a command line or in a log. A stored key is hidden from error text in every running helper as soon as the key file changes. Deleting a stored key does not remove one set in the environment settings, which wins over a stored one.
+A 503 with `reason` `may_have_run` on a store or a delete means the change may have happened: it is not run a second time, so read the status. A key is never shown back: no route returns it, the work status records only the name of the operation, and it is not put on a command line or in a log. A stored key is hidden from error text in every running helper as soon as the key file changes. Deleting a stored key does not remove one set in the environment settings, which wins over a stored one.
 
 ## Set up an agent
 

@@ -14,7 +14,7 @@ from typing import Any, Callable
 from athena.agent.envelope import fail
 from athena.contracts import AthenaError
 from athena.llm.envfile import read_setting
-from athena.llm.store import KEYS_PATH, read_stored_keys
+from athena.llm.store import KEYS_PATH, load_stored_keys
 
 # Tool names that start with one of these become ``athena <group> <rest>``.
 GROUPED = ("jobs", "dashboard", "trade", "strategies", "brokers", "agents", "models")
@@ -56,7 +56,8 @@ REDACT_MAX_CHARS = 20000  # error text longer than this is cut, so the patterns 
 _TRUNCATED = " ...[truncated]"
 SECRET_CACHE_SECONDS = 300  # a key set or changed while the process runs is hidden from the next read after this long
 _secret_cache: tuple[tuple[str, ...], float] | None = None  # the values, and when they were read
-_secret_stamp: tuple[int, int] | None = None  # the key store as it was at that read
+_UNREAD = (-1, -1, -1)  # no file has this stamp: the key store is read at the next use
+_secret_stamp: tuple[int, int, int] | None = _UNREAD  # the key store as it was at the last read that worked
 
 # Tool modules ``load_all`` imports. Each module registers its tools on import.
 _TOOL_MODULES = ("t_status", "t_research", "t_backtest", "t_jobs", "t_dashboard", "t_trade", "t_agents")
@@ -111,31 +112,31 @@ def _now() -> float:
     return time.monotonic()
 
 
-def _keys_stamp() -> tuple[int, int] | None:
-    """When the key store last changed and how long it is; None when there is none."""
+def _keys_stamp() -> tuple[int, int, int] | None:
+    """When the key store last changed, how long it is and which file it is (a store is replaced, not rewritten); None when there is none."""
     try:
         info = KEYS_PATH.stat()
     except OSError:
         return None
-    return info.st_mtime_ns, info.st_size
+    return info.st_mtime_ns, info.st_size, info.st_ino
 
 
 def reset_secret_cache() -> None:
-    """Read the configured values again at the next use."""
-    global _secret_cache
-    _secret_cache = None
+    """Read the configured values again at the next use. The ones already read are kept until that read works."""
+    global _secret_stamp
+    _secret_stamp = _UNREAD
 
 
 def _configured_secrets() -> tuple[str, ...]:
     """The values of the configured key settings and of the keys stored from the dashboard, longest first. Read again after ``SECRET_CACHE_SECONDS``, or at once when the key store changes, never shown.
 
     A server that runs for days would otherwise keep hiding only the keys it saw at start: a key added later to the settings
-    file would show in error text.
+    file would show in error text. A key store that cannot be read leaves the values already hidden in place and is
+    read again at the next use.
     """
     global _secret_cache, _secret_stamp
     stamp = _keys_stamp()  # taken before the read: a change during it is seen next time
     if _secret_cache is None or stamp != _secret_stamp or _now() - _secret_cache[1] >= SECRET_CACHE_SECONDS:
-        _secret_stamp = stamp
         values: list[object] = []
         for name in SECRET_SETTINGS:
             try:
@@ -143,9 +144,11 @@ def _configured_secrets() -> tuple[str, ...]:
             except Exception:  # noqa: BLE001 - an unreadable settings file must not break error text
                 continue
         try:
-            values.extend(read_stored_keys(KEYS_PATH).values())
+            values.extend(load_stored_keys(KEYS_PATH).values())
+            _secret_stamp = stamp
         except Exception:  # noqa: BLE001 - nor an unreadable key store
-            pass
+            values.extend(_secret_cache[0] if _secret_cache else ())
+            _secret_stamp = _UNREAD
         found = {value for value in values if isinstance(value, str) and len(value) >= _SECRET_MIN_LENGTH}
         _secret_cache = (tuple(sorted(found, key=len, reverse=True)), _now())
     return _secret_cache[0]

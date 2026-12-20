@@ -11,19 +11,31 @@ that has both, through the same /api/derivs routes the Options page uses, and fo
   - the table to compare with the exchange's own option chain: strike, call and put open interest in lots, the change in open interest the page would show,
     and the stream's change in percent, with last price, bid and ask.
 
-It reads no setting and prints no secret. It only reads; the server must already be running."""
+It reads no setting and prints no secret. It only reads; the server must already be running. The quotes route marks contracts wanted only for a caller with
+the server's launch token, so the script takes it from the page the server serves and sends it with the quote requests."""
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import statistics
 import time
 import urllib.parse
 import urllib.request
 
 
-def get(port: int, path: str):
-    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/derivs/{path}", timeout=30) as r:
+def launch_token(port: int) -> str:
+    """The token in the served page; it changes each time the server starts."""
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=30) as r:
+        found = re.search(r'<meta name="athena-token" content="([0-9a-f]+)">', r.read().decode("utf-8", "replace"))
+    if not found:
+        raise SystemExit("the page the server serves carries no launch token: rebuild it and restart the terminal")
+    return found.group(1)
+
+
+def get(port: int, path: str, token: str = ""):
+    request = urllib.request.Request(f"http://127.0.0.1:{port}/api/derivs/{path}", headers={"X-Athena-Token": token} if token else {})
+    with urllib.request.urlopen(request, timeout=30) as r:
         return json.load(r)
 
 
@@ -45,9 +57,9 @@ def pick(port: int, name: str, around: int = 3):
     return expiries[0]["date"], chain
 
 
-def ask(port: int, refs: list[str]) -> dict:
+def ask(port: int, refs: list[str], token: str) -> dict:
     q = urllib.parse.quote(",".join(refs), safe=":,")
-    return get(port, f"quotes?tokens={q}")
+    return get(port, f"quotes?tokens={q}", token)
 
 
 def main() -> int:
@@ -58,7 +70,8 @@ def main() -> int:
     parser.add_argument("underlying", nargs="*")
     args = parser.parse_args()
     names = [n.upper() for n in args.underlying] or ["NIFTY", "BANKNIFTY", "GOLD"]
-    first = ask(args.port, [])
+    token = launch_token(args.port)
+    first = ask(args.port, [], token)
     if not first.get("live"):
         print("The server has no broker stream (fake feed, or the broker is not connected): nothing to measure.")
         return 1
@@ -78,7 +91,7 @@ def main() -> int:
         spot = None
         if fut:
             for _ in range(40):
-                got = ask(args.port, [f"{seg}:{fut['token']}"])["quotes"]
+                got = ask(args.port, [f"{seg}:{fut['token']}"], token)["quotes"]
                 if got and got[0]["last"]:
                     spot = got[0]["last"]
                     break
@@ -102,7 +115,7 @@ def main() -> int:
         end = time.time() + args.seconds
         while time.time() < end:
             now = time.time()
-            for q in ask(args.port, list(refs))["quotes"]:
+            for q in ask(args.port, list(refs), token)["quotes"]:
                 ref = f"{q['seg']}:{q['token']}"
                 latest[ref] = q
                 state = (q["last"], q["bid"], q["ask"], q["volume"], q["oi"], q["t"])

@@ -23,6 +23,11 @@ def _print(result: dict) -> int:
     return 0  # a refusal is an answer: the server shows its message
 
 
+def _store_fault(error: str, hint: str) -> int:
+    """A failure that is the key store's, not the caller's: the server answers it as its own error."""
+    return _print({**fail(error, hint), "fault": "store"})
+
+
 def models_status(argv: Sequence[str]) -> int:
     """The ``models_status`` tool's envelope. Whatever a library prints goes to stderr, not into the reply."""
     with contextlib.redirect_stdout(sys.stderr):
@@ -37,11 +42,15 @@ def key_set(argv: Sequence[str]) -> int:
         return _print(fail("expected a provider and a key", _EXPECTED))
     provider, value = argv
     try:
-        store.set_key(PROVIDER_KEYS[provider], value, KEYS_PATH)
+        store.key_value(PROVIDER_KEYS[provider], value)
     except ValueError as error:  # the store's messages never hold the value
         return _print(fail(str(error), "paste the key as one word, without spaces or line breaks"))
+    try:
+        store.set_key(PROVIDER_KEYS[provider], value, KEYS_PATH)
+    except ValueError as error:  # the value passed, so this is the store
+        return _store_fault(str(error), "fix or delete the key store")
     except OSError as error:
-        return _print(fail(f"the key store could not be written: {type(error).__name__}", "check that .athena can be written"))
+        return _store_fault(f"the key store could not be written: {type(error).__name__}", "check that .athena can be written")
     tools.reset_secret_cache()
     return _print(ok({"provider": provider, "key": "set"}))
 
@@ -55,9 +64,12 @@ def key_delete(argv: Sequence[str]) -> int:
     try:
         store.delete_key(name, KEYS_PATH)
     except ValueError as error:
-        return _print(fail(str(error), "fix or delete the key store"))
+        return _store_fault(str(error), "fix or delete the key store")
     except OSError as error:
-        return _print(fail(f"the key store could not be written: {type(error).__name__}", "check that .athena can be written"))
+        return _store_fault(f"the key store could not be written: {type(error).__name__}", "check that .athena can be written")
     tools.reset_secret_cache()
-    still = bool(store.environment_key(name, ENV_FILE))
+    try:
+        still = bool(store.environment_key(name, ENV_FILE))
+    except OSError:  # the key is deleted; only what the environment settings say is unknown
+        still = None
     return _print(ok({"provider": provider, "key": "not set", "still_set_in_environment": still}))

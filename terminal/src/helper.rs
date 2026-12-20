@@ -132,13 +132,13 @@ pub enum HelperOp {
 }
 
 impl HelperOp {
-    /// Whether running it again after it may already have run does no harm. Every operation here only reads (a page, a valuation, adjusted bars, the board) or, for a model key, leaves the same store when done twice; a new operation must say so on purpose.
+    /// Whether running it again after it may already have run does no harm. The reads do not; a change of the key store is not run again, and a failure after it was sent says it may have happened. A new operation must say so on purpose.
     pub fn idempotent(self) -> bool {
         match self {
             // the portfolio reads the funds and the holdings and logs in to the broker at most once per call; it places and changes nothing
-            HelperOp::Page | HelperOp::Valuation | HelperOp::ChartBars | HelperOp::FlowBoard | HelperOp::Portfolio => true,
-            // storing the same key again, or deleting one that is gone, ends in the same store
-            HelperOp::ModelsStatus | HelperOp::ModelsKeySet | HelperOp::ModelsKeyDelete => true,
+            HelperOp::Page | HelperOp::Valuation | HelperOp::ChartBars | HelperOp::FlowBoard | HelperOp::Portfolio | HelperOp::ModelsStatus => true,
+            // another request may have changed the store since: repeating a store or a delete could undo it
+            HelperOp::ModelsKeySet | HelperOp::ModelsKeyDelete => false,
         }
     }
 
@@ -398,8 +398,12 @@ for line in sys.stdin:
         }
         assert_eq!(HelperResult::Failed("start_failed").next(false), Next::RunCommand, "nothing was sent to a child that never started");
         assert_eq!(HelperResult::Refused(Refusal::Unrecovered).next(true), Next::Stop(Why::Held));
-        for op in [HelperOp::Page, HelperOp::Valuation, HelperOp::ChartBars, HelperOp::FlowBoard, HelperOp::Portfolio, HelperOp::ModelsStatus, HelperOp::ModelsKeySet, HelperOp::ModelsKeyDelete] {
+        for op in [HelperOp::Page, HelperOp::Valuation, HelperOp::ChartBars, HelperOp::FlowBoard, HelperOp::Portfolio, HelperOp::ModelsStatus] {
             assert_eq!(op.idempotent(), true, "{op:?} is safe to repeat");
+        }
+        // a change of the key store that may have happened is reported as such, never as "it failed"
+        for op in [HelperOp::ModelsKeySet, HelperOp::ModelsKeyDelete] {
+            assert_eq!(op.idempotent(), false, "{op:?}");
         }
         assert_eq!(HelperOp::Portfolio.kind(), "portfolio");
         assert_eq!([HelperOp::ModelsStatus, HelperOp::ModelsKeySet, HelperOp::ModelsKeyDelete].map(HelperOp::kind), ["models_status", "models_key_set", "models_key_delete"]);

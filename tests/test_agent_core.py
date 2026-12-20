@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime
 
 import pytest
@@ -463,7 +464,8 @@ def test_a_key_stored_while_running_is_redacted_at_once(monkeypatch, tmp_path):
     assert tools.redact(text) == "refused for <redacted> and <redacted>"
 
 
-def test_reset_secret_cache_reads_the_keys_again(monkeypatch):
+def test_reset_secret_cache_reads_the_keys_again(monkeypatch, tmp_path):
+    monkeypatch.setattr(tools, "KEYS_PATH", tmp_path / ".athena" / "keys.json")
     settings = {"OPENAI_API_KEY": ""}
     monkeypatch.setattr(tools, "_now", lambda: 1000.0)
     monkeypatch.setattr(tools, "read_setting", lambda name, *a, **k: settings.get(name, ""))
@@ -474,3 +476,55 @@ def test_reset_secret_cache_reads_the_keys_again(monkeypatch):
     assert tools.redact(text) == text  # cached
     tools.reset_secret_cache()
     assert tools.redact(text) == "refused for <redacted>"
+
+
+@pytest.fixture
+def stored_keys(monkeypatch, tmp_path):
+    """A key store in a temporary folder, a clock that stands still and no key in the settings."""
+    keys = tmp_path / ".athena" / "keys.json"
+    monkeypatch.setattr(tools, "_now", lambda: 1000.0)
+    monkeypatch.setattr(tools, "KEYS_PATH", keys)
+    monkeypatch.setattr(tools, "read_setting", lambda name, *a, **k: "")
+    monkeypatch.setattr(tools, "_secret_cache", None)
+    return keys
+
+
+def test_a_key_store_that_cannot_be_read_keeps_the_values_already_hidden(stored_keys):
+    store.set_key("OPENAI_API_KEY", "stored-value-1234567890", stored_keys)
+    text = "refused for stored-value-1234567890"
+    assert tools.redact(text) == "refused for <redacted>"
+
+    stored_keys.write_text("not json", encoding="utf-8")
+    assert tools.redact(text) == "refused for <redacted>"
+    tools.reset_secret_cache()  # asking for a fresh read does not drop them either
+    assert tools.redact(text) == "refused for <redacted>"
+
+
+def test_a_failed_key_read_is_tried_again_at_the_next_use(stored_keys, monkeypatch):
+    store.set_key("OPENAI_API_KEY", "stored-value-1234567890", stored_keys)
+    real = tools.load_stored_keys
+    failures = [OSError("locked for a moment")]
+
+    def locked_once(path):
+        if failures:
+            raise failures.pop()
+        return real(path)
+
+    monkeypatch.setattr(tools, "load_stored_keys", locked_once)
+    text = "refused for stored-value-1234567890"
+    assert tools.redact(text) == text  # nothing known yet, and the read failed
+    assert tools.redact(text) == "refused for <redacted>"  # the file is unchanged and the clock stands: still read again
+
+
+def test_a_key_store_replaced_with_one_of_the_same_size_and_time_is_read_again(stored_keys):
+    store.set_key("OPENAI_API_KEY", "first-value-1234567890", stored_keys)
+    text = "refused for first-value-1234567890 and other-value-1234567890"
+    assert tools.redact(text) == "refused for <redacted> and other-value-1234567890"
+    before = stored_keys.stat()
+
+    store.set_key("OPENAI_API_KEY", "other-value-1234567890", stored_keys)  # written as a new file and moved into place
+    os.utime(stored_keys, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = stored_keys.stat()
+    assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+
+    assert "other-value-1234567890" not in tools.redact(text)
