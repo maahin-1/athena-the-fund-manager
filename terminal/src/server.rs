@@ -21,7 +21,7 @@ use crate::verdict_job::{symbol_ok as verdict_symbol_ok, StartError, VerdictJobs
 use crate::bars::{yahoo_params, Bars, DEFAULT_LIMIT};
 use crate::fundamentals::{FundError, FundamentalsJobs};
 use crate::hub::Hub;
-use crate::launch_token::LaunchToken;
+use crate::launch_token::{LaunchToken, TOKEN_META};
 use crate::layouts::{LayoutError, LayoutStore};
 
 pub const FRAME_INTERVAL: Duration = Duration::from_millis(16);
@@ -87,19 +87,22 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|v| v.to_str().ok())
 }
 
-/// `/ws` needs a good Origin (browsers always send one for a WebSocket); `/api/*` accepts a good Origin or none (a same-origin GET carries
-/// none). Both need a good Host.
+/// Every path needs a good Host: the page holds the launch token, and a host name rebound to 127.0.0.1 must not read it. `/ws` also needs a good Origin (browsers always send one for a
+/// WebSocket); `/api/*` accepts a good Origin or none (a same-origin GET carries none).
 async fn guard(State(state): State<AppState>, request: Request, next: Next) -> Response {
     let path = request.uri().path().to_string();
+    let headers = request.headers();
+    if !host_ok(header(headers, "host"), state.port) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     if path == "/ws" || path.starts_with("/api/") {
-        let headers = request.headers();
         let origin = header(headers, "origin");
         let origin_fine = match origin {
             Some(_) => origin_ok(origin, state.port),
             // a same-origin GET carries no Origin; a request a web page makes to us from another site says so in Sec-Fetch-Site (a blind `<img src>` to a route that costs model credits)
             None => path != "/ws" && fetch_site_ok(header(headers, "sec-fetch-site")),
         };
-        if !origin_fine || !host_ok(header(headers, "host"), state.port) {
+        if !origin_fine {
             return StatusCode::FORBIDDEN.into_response();
         }
     }
@@ -107,6 +110,23 @@ async fn guard(State(state): State<AppState>, request: Request, next: Next) -> R
     response.headers_mut().insert("content-security-policy", axum::http::HeaderValue::from_static("frame-ancestors 'none'"));
     response.headers_mut().insert("x-content-type-options", axum::http::HeaderValue::from_static("nosniff"));
     response
+}
+
+/// The page with the launch token in one `<meta>` tag before the first `</head>`; `None` when it has no head to put it in.
+pub fn inject_token(html: &str, token: &LaunchToken) -> Option<String> {
+    let at = html.to_ascii_lowercase().find("</head>")?; // ASCII lowering keeps every byte where it was
+    Some(format!("{}<meta name=\"{TOKEN_META}\" content=\"{}\">{}", &html[..at], token.as_str(), &html[at..]))
+}
+
+/// `/` and `/index.html`: the built page, read on each request (so a rebuild shows), with this launch's token in it. Never cached: the next launch has another token.
+async fn index_page(State(state): State<AppState>) -> Response {
+    let Ok(html) = tokio::fs::read_to_string(state.web_dir.join("index.html")).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match inject_token(&html, &state.token) {
+        Some(page) => ([("content-type", "text/html; charset=utf-8"), ("cache-control", "no-store"), ("referrer-policy", "no-referrer")], page).into_response(),
+        None => (StatusCode::INTERNAL_SERVER_ERROR, "the page has no head element; rebuild it with npm --prefix terminal/web run build").into_response(),
+    }
 }
 
 fn status_json(status: &FeedStatus) -> serde_json::Value {
@@ -984,6 +1004,8 @@ async fn client_loop(mut socket: WebSocket, state: AppState) {
 
 pub fn router(state: AppState) -> Router {
     Router::new()
+        .route("/", get(index_page))
+        .route("/index.html", get(index_page))
         .route("/ws", get(ws_upgrade))
         .route("/api/status", get(api_status))
         .route("/api/jobs", get(api_jobs))
@@ -1040,6 +1062,7 @@ pub fn router(state: AppState) -> Router {
 mod tests {
     use super::*;
     use crate::fake::run_fake;
+    use crate::launch_token::TOKEN_HEADER;
     use futures_util::{SinkExt, StreamExt};
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -1076,6 +1099,12 @@ mod tests {
     }
 
     const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    const PAGE: &str = "<!doctype html><html><head><title>t</title></head><body>page</body></html>";
+
+    fn with_token(r: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        r.header(TOKEN_HEADER, TEST_TOKEN)
+    }
 
     async fn start() -> (u16, AppState, CancellationToken) {
         start_with(false).await
@@ -1118,7 +1147,10 @@ mod tests {
         let work = Arc::new(crate::bounded::WorkRegistry::new());
         work.register(analyse.pool_view());
         let fundamentals = Arc::new(FundamentalsJobs::new(vec!["no-such-program-xyz".into()], vec!["no-such-program-xyz".into()], PathBuf::from("no/such.duckdb"), PathBuf::from("no/such-f.duckdb")));
-        let state = AppState { hub: Hub::new(), status, port, web_dir: std::env::temp_dir(), bars, layouts, verdicts, analyse, work, fundamentals, flow_board: Arc::new(crate::flow_board::FlowBoard::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such-derivs.duckdb"))), chart_explain: Arc::new(crate::chart_explain::ChartExplain::new(vec!["no-such-program-xyz".into()])), sentiment: Arc::new(crate::sentiment::SentimentJobs::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such.duckdb"))), ipo: Arc::new(crate::ipo::IpoJobs::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such.duckdb"))), forensic: crate::forensic_job::ForensicJobs::new(Arc::new(|_u, _c, _k| tokio::process::Command::new("no-such-program-xyz"))), indices: crate::indices::IndexStore::new(), search: Arc::new(crate::search::SearchCache::new(PathBuf::from("no/such.duckdb"))), fund_fetch: crate::fund_fetch::FundFetch::new(Arc::new(|_m, _s| tokio::process::Command::new("no-such-program-xyz"))), lists: Arc::new(LayoutStore::new(std::env::temp_dir().join(format!("athena-srv-lists-{port}")))), pyind: crate::pyind::PyInd::new("no-such-python", std::path::Path::new("no/such/runner.py"), &std::env::temp_dir().join(format!("athena-srv-ind-{port}"))), derivs: crate::derivs::DerivsStore::new(), deriv_quotes: crate::deriv_quotes::DerivQuotes::new(), live_derivs, portfolio, token: Arc::new(LaunchToken::fixed(TEST_TOKEN)) };
+        let web_dir = std::env::temp_dir().join(format!("athena-srv-web-{port}"));
+        std::fs::create_dir_all(&web_dir).unwrap();
+        std::fs::write(web_dir.join("index.html"), PAGE).unwrap();
+        let state = AppState { hub: Hub::new(), status, port, web_dir, bars, layouts, verdicts, analyse, work, fundamentals, flow_board: Arc::new(crate::flow_board::FlowBoard::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such-derivs.duckdb"))), chart_explain: Arc::new(crate::chart_explain::ChartExplain::new(vec!["no-such-program-xyz".into()])), sentiment: Arc::new(crate::sentiment::SentimentJobs::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such.duckdb"))), ipo: Arc::new(crate::ipo::IpoJobs::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such.duckdb"))), forensic: crate::forensic_job::ForensicJobs::new(Arc::new(|_u, _c, _k| tokio::process::Command::new("no-such-program-xyz"))), indices: crate::indices::IndexStore::new(), search: Arc::new(crate::search::SearchCache::new(PathBuf::from("no/such.duckdb"))), fund_fetch: crate::fund_fetch::FundFetch::new(Arc::new(|_m, _s| tokio::process::Command::new("no-such-program-xyz"))), lists: Arc::new(LayoutStore::new(std::env::temp_dir().join(format!("athena-srv-lists-{port}")))), pyind: crate::pyind::PyInd::new("no-such-python", std::path::Path::new("no/such/runner.py"), &std::env::temp_dir().join(format!("athena-srv-ind-{port}"))), derivs: crate::derivs::DerivsStore::new(), deriv_quotes: crate::deriv_quotes::DerivQuotes::new(), live_derivs, portfolio, token: Arc::new(LaunchToken::fixed(TEST_TOKEN)) };
         let stop = CancellationToken::new();
         tokio::spawn(run_fake(state.hub.clone(), stop.clone()));
         let app = router(state.clone());
@@ -2084,6 +2116,86 @@ for line in sys.stdin:
         let body: serde_json::Value = reply.json().await.unwrap();
         assert_eq!(body["reason"], "not_blocked", "it is refused as nothing being blocked (a retry of a held worker would say it holds none): {body}");
         assert_eq!(post(serde_json::json!({"pool": "analyse", "job": 0, "action": "forget", "operator": "asha", "reason": "looked"})).await, 400);
+        stop.cancel();
+    }
+
+    // ---- the page carries the launch token, and only a request that names this server gets it ----
+    #[test]
+    fn inject_token_puts_one_meta_tag_before_the_head_end() {
+        let token = LaunchToken::fixed("abc");
+        let meta = r#"<meta name="athena-token" content="abc">"#;
+        assert_eq!(inject_token("<head><t></head><body></head>", &token), Some(format!("<head><t>{meta}</head><body></head>")));
+        assert_eq!(inject_token("<HEAD>\u{20b9}</HEAD>", &token), Some(format!("<HEAD>\u{20b9}{meta}</HEAD>")));
+        assert_eq!(inject_token("<body>no head</body>", &token), None);
+    }
+
+    #[tokio::test]
+    async fn the_page_carries_the_launch_token_and_is_not_cached() {
+        let (port, state, stop) = start().await;
+        for path in ["/", "/index.html"] {
+            let r = reqwest::get(format!("http://127.0.0.1:{port}{path}")).await.unwrap();
+            assert_eq!(r.status(), 200, "{path}");
+            let header = |n: &str| r.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
+            assert_eq!(header("cache-control").as_deref(), Some("no-store"), "{path}");
+            assert_eq!(header("referrer-policy").as_deref(), Some("no-referrer"), "{path}");
+            assert!(header("content-type").unwrap().starts_with("text/html"), "{path}");
+            assert_eq!(header("content-security-policy").as_deref(), Some("frame-ancestors 'none'"), "{path}");
+            let body = r.text().await.unwrap();
+            let meta = format!(r#"<meta name="athena-token" content="{}"></head>"#, state.token.as_str());
+            assert_eq!(body.matches(&meta).count(), 1, "{path}: {body}");
+        }
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_page_that_cannot_carry_the_token_says_why() {
+        let (port, state, stop) = start().await;
+        std::fs::write(state.web_dir.join("index.html"), "<body>old</body>").unwrap();
+        let r = reqwest::get(format!("http://127.0.0.1:{port}/")).await.unwrap();
+        assert_eq!(r.status(), 500);
+        assert_eq!(r.text().await.unwrap(), "the page has no head element; rebuild it with npm --prefix terminal/web run build");
+        std::fs::remove_file(state.web_dir.join("index.html")).unwrap();
+        assert_eq!(reqwest::get(format!("http://127.0.0.1:{port}/")).await.unwrap().status(), 404);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn the_page_is_refused_to_a_foreign_host_and_never_carries_the_token() {
+        let (port, state, stop) = start().await;
+        for path in ["/", "/index.html"] {
+            let r = reqwest::Client::new().get(format!("http://127.0.0.1:{port}{path}")).header("Host", format!("evil.test:{port}")).send().await.unwrap();
+            assert_eq!(r.status(), 403, "{path}");
+            assert!(!r.text().await.unwrap().contains(state.token.as_str()), "{path}");
+        }
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_foreign_host_is_refused_on_every_path() {
+        let (port, state, stop) = start().await;
+        std::fs::create_dir_all(state.web_dir.join("assets")).unwrap();
+        std::fs::write(state.web_dir.join("assets/x.js"), "1").unwrap();
+        for path in ["/", "/assets/x.js", "/api/status", "/ws"] {
+            let url = format!("http://127.0.0.1:{port}{path}");
+            let r = with_token(reqwest::Client::new().get(&url)).header("Host", format!("evil.test:{port}")).send().await.unwrap();
+            assert_eq!(r.status(), 403, "{path}");
+        }
+        assert_eq!(reqwest::get(format!("http://127.0.0.1:{port}/assets/x.js")).await.unwrap().status(), 200, "a good Host still gets static files");
+        let mut ws = ws_request(port, &format!("http://127.0.0.1:{port}"));
+        ws.headers_mut().insert("Host", format!("evil.test:{port}").parse().unwrap());
+        assert!(tokio_tungstenite::connect_async(ws).await.is_err());
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn no_api_reply_contains_the_token() {
+        let (port, state, stop) = start().await;
+        for path in ["/api/status", "/api/work"] {
+            let r = with_token(reqwest::Client::new().get(format!("http://127.0.0.1:{port}{path}"))).send().await.unwrap();
+            assert_eq!(r.status(), 200, "{path}");
+            assert!(!format!("{:?}", r.headers()).contains(state.token.as_str()), "{path}");
+            assert!(!r.text().await.unwrap().contains(state.token.as_str()), "{path}");
+        }
         stop.cancel();
     }
 
