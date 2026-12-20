@@ -83,6 +83,20 @@ What the route answers: 200 with the funds, holdings, closes and `fetched_at` (t
 
 The column has two tabs. Broker is the configured broker's funds and holdings (read in paper mode too, since you may hold real shares); Paper is the paper book. Each holding is priced in one of three ways, and the label beside the price says which: a live quote (at most a minute old) is labelled `live`; with none, the stored daily close, labelled with its day (`close 2026-12-18`); with no stored close, the last quote that did arrive, labelled with its age (`5m old`), and never `live`. A holding with none of the three shows no profit or loss. A broker symbol with a cash-market series suffix (`SBIN-EQ`, `-BE`, `-BZ`, `-SM`, `-ST`) is priced under its plain name (`SBIN`); names such as `BAJAJ-AUTO` are left as they are. The age shown after a failed refresh counts from the time the broker was last read. When the broker cannot be read, for example a failed login, the Broker tab says `not connected: <reason>` instead of showing an empty book, and the Paper tab still works. The column shrinks to a strip that keeps the profit or loss of the open tab in view.
 
+## Dashboard safety
+
+Each start of the terminal makes a new random launch token. It is kept in memory only and is put in the page the server hands out (`/` and `/index.html`); the page sends it back with every call to `/api/`. Every `/api/` route needs it, whatever the method, except `GET` and `HEAD` of three public reads: `/api/status`, `/api/derivs/*` and `/api/fund/:symbol/export`. A request without it gets 403 with `code` `token`; reload the page, for instance after the terminal was restarted. The Host header is checked on every path, and the Origin on `/api/` and `/ws`. The token stops other web pages; it does not stop another program on this computer, which can read the page itself.
+
+The terminal has three routes for models, each needing the token. A warm helper of its own does the work.
+
+| Route | Does | Answers |
+|---|---|---|
+| `GET /api/models/status` | what `models_status` reports | 200 with the data; 502 with `error` and `hint`; 503 with `reason` |
+| `PUT /api/models/keys/:provider` with `{"value": "..."}` | stores the key of `openrouter`, `nvidia` or `openai` | 204; 400 with `error` (unknown provider, or a value that is not one word of 1 to 256 ASCII characters); 413 for a body over 4 KiB; 503 with `reason` |
+| `DELETE /api/models/keys/:provider` | forgets the stored key | 200 with `provider`, `key` and `still_set_in_environment`; 400; 503 with `reason` |
+
+A key is never shown back: no route returns it, the work status records only the name of the operation, and it is not put on a command line or in a log. A stored key is hidden from error text in every running helper as soon as the key file changes. Deleting a stored key does not remove one set in the environment settings, which wins over a stored one.
+
 ## Set up an agent
 
 `athena agents setup <agent>` prints the MCP configuration for one agent and where it goes. It writes nothing: you copy the snippet. Every snippet runs `python -m athena.agent.mcp` with the repository root as the working directory. `python` must be the interpreter where `pip install -e .` was run.

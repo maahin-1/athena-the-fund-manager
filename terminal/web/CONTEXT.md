@@ -8,7 +8,7 @@ TypeScript and Vite page served by the Rust server: docked panels (dockview), ch
 |---|---|
 | Start-up, layout, panel wiring | `terminal/web/src/main.ts`, `terminal/web/src/layout.ts` |
 | Typed commands and suggestions | `terminal/web/src/command.ts`, `terminal/web/src/suggest.ts` |
-| The launch token on `/api/` calls (the server injects it into the page it serves; the Vite dev server's page has none, so private routes refuse it) | `terminal/web/src/apitoken.ts`; checked in `terminal/src/server.rs` |
+| The launch token on API calls (the server injects it into the page it serves; the Vite dev server's page has none, so private routes refuse it) | `terminal/web/src/apitoken.ts`; checked in `terminal/src/server.rs` |
 | Live quotes from the server | `terminal/web/src/feed.ts`, `terminal/web/src/live.ts` |
 | Panels | `terminal/web/src/panels/` |
 | Portfolio column (broker and paper tabs, live P&L, strip) | `terminal/web/src/panels/portfolio.ts`, `terminal/web/src/portfolio.ts`; served by `GET /api/portfolio` in `terminal/src/portfolio.rs` |
