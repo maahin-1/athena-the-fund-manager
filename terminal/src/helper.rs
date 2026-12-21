@@ -19,6 +19,9 @@ use crate::bounded::{Limits, Outcome, Pool, PoolView, ProcessLauncher, Refusal};
 const START_LIMIT: Duration = Duration::from_secs(60);
 /// How many helpers run side by side: the page and its valuation are asked for together.
 pub const COUNT: usize = 2;
+/// The most arguments one request may carry (the Python helper's `MAX_ARGS`).
+#[cfg(test)]
+pub const MAX_ARGS_IN_HELPER: usize = 16;
 /// How many requests may wait for a free helper (the page and its valuation are two; this leaves room for the bars and a second page).
 const WAITING: usize = 8;
 
@@ -129,6 +132,13 @@ pub enum HelperOp {
     ModelsStatus,
     ModelsKeySet,
     ModelsKeyDelete,
+    /// Today's chat as the page shows it.
+    ChatHistory,
+    ChatClear,
+    ChatSettingsGet,
+    ChatSettingsSet,
+    ModelsSettingsSave,
+    SetupStatus,
 }
 
 impl HelperOp {
@@ -136,9 +146,11 @@ impl HelperOp {
     pub fn idempotent(self) -> bool {
         match self {
             // the portfolio reads the funds and the holdings and logs in to the broker at most once per call; it places and changes nothing
-            HelperOp::Page | HelperOp::Valuation | HelperOp::ChartBars | HelperOp::FlowBoard | HelperOp::Portfolio | HelperOp::ModelsStatus => true,
+            HelperOp::Page | HelperOp::Valuation | HelperOp::ChartBars | HelperOp::FlowBoard | HelperOp::Portfolio | HelperOp::ModelsStatus | HelperOp::ChatHistory | HelperOp::ChatSettingsGet | HelperOp::SetupStatus => true,
             // another request may have changed the store since: repeating a store or a delete could undo it
             HelperOp::ModelsKeySet | HelperOp::ModelsKeyDelete => false,
+            // clearing deletes whatever is there by then, so a repeat could delete a turn that began since; a setting that may have been changed since is not set again
+            HelperOp::ChatClear | HelperOp::ChatSettingsSet | HelperOp::ModelsSettingsSave => false,
         }
     }
 
@@ -153,6 +165,12 @@ impl HelperOp {
             HelperOp::ModelsStatus => "models_status",
             HelperOp::ModelsKeySet => "models_key_set",
             HelperOp::ModelsKeyDelete => "models_key_delete",
+            HelperOp::ChatHistory => "chat_history",
+            HelperOp::ChatClear => "chat_clear",
+            HelperOp::ChatSettingsGet => "chat_settings_get",
+            HelperOp::ChatSettingsSet => "chat_settings_set",
+            HelperOp::ModelsSettingsSave => "models_settings_save",
+            HelperOp::SetupStatus => "setup_status",
         }
     }
 }
@@ -405,6 +423,16 @@ for line in sys.stdin:
         for op in [HelperOp::ModelsKeySet, HelperOp::ModelsKeyDelete] {
             assert_eq!(op.idempotent(), false, "{op:?}");
         }
+        for op in [HelperOp::ChatHistory, HelperOp::ChatSettingsGet, HelperOp::SetupStatus] {
+            assert_eq!(op.idempotent(), true, "{op:?} only reads");
+        }
+        for op in [HelperOp::ChatClear, HelperOp::ChatSettingsSet, HelperOp::ModelsSettingsSave] {
+            assert_eq!(op.idempotent(), false, "{op:?} changes something");
+        }
+        assert_eq!(
+            [HelperOp::ChatHistory, HelperOp::ChatClear, HelperOp::ChatSettingsGet, HelperOp::ChatSettingsSet, HelperOp::ModelsSettingsSave, HelperOp::SetupStatus].map(HelperOp::kind),
+            ["chat_history", "chat_clear", "chat_settings_get", "chat_settings_set", "models_settings_save", "setup_status"]
+        );
         assert_eq!(HelperOp::Portfolio.kind(), "portfolio");
         assert_eq!([HelperOp::ModelsStatus, HelperOp::ModelsKeySet, HelperOp::ModelsKeyDelete].map(HelperOp::kind), ["models_status", "models_key_set", "models_key_delete"]);
     }

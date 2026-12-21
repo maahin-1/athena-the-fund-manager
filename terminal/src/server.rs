@@ -21,6 +21,7 @@ use crate::analysis::analysis;
 use crate::verdict_job::{symbol_ok as verdict_symbol_ok, StartError, VerdictJobs};
 use crate::bars::{yahoo_params, Bars, DEFAULT_LIMIT};
 use crate::fundamentals::{FundError, FundamentalsJobs};
+use crate::helper::HelperOp;
 use crate::hub::Hub;
 use crate::launch_token::{LaunchToken, TOKEN_HEADER, TOKEN_META};
 use crate::layouts::{LayoutError, LayoutStore};
@@ -67,6 +68,10 @@ pub struct AppState {
     pub portfolio: Arc<crate::portfolio::PortfolioCache>,
     /// Model settings and provider keys, through a helper of their own.
     pub models: Arc<crate::models::ModelsAdmin>,
+    /// The chat's turns, one at a time.
+    pub chat: Arc<crate::chat_job::ChatJobs>,
+    /// The Check button of a coding agent.
+    pub models_check: Arc<crate::models::ModelsCheck>,
     /// Made at this start; private routes need it back.
     pub token: Arc<LaunchToken>,
 }
@@ -1048,6 +1053,174 @@ async fn models_key_delete(State(state): State<AppState>, Path(provider): Path<S
     }
 }
 
+/// The longest body the chat and settings routes take (a message is at most 4000 characters, six bytes each as JSON escapes).
+const CHAT_BODY_MAX: usize = 64 * 1024;
+const SETTINGS_BODY_MAX: usize = 8 * 1024;
+
+fn chat_error(status: StatusCode, error: &str) -> Response {
+    (status, Json(serde_json::json!({"error": error}))).into_response()
+}
+
+/// The answer to a refused or unavailable helper operation of the chat. `bad` is the status for the helper's own refusal: 502 for a read, 400 for a change the caller asked for.
+fn chat_fault(fault: crate::models::Fault, bad: StatusCode) -> Response {
+    use crate::models::Fault;
+    match fault {
+        Fault::Refused { error, hint } => (bad, Json(serde_json::json!({"error": error, "hint": hint}))).into_response(),
+        Fault::Store { error, hint } => models_store_fault(error, hint),
+        Fault::Unavailable(reason) => (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error": "the chat could not be reached now", "reason": reason}))).into_response(),
+    }
+}
+
+/// A JSON object from a body read by hand: the refusal of a JSON extractor quotes what it could not take.
+fn json_object(body: &[u8]) -> Option<serde_json::Map<String, serde_json::Value>> {
+    match serde_json::from_slice::<serde_json::Value>(body).ok()? {
+        serde_json::Value::Object(map) => Some(map),
+        _ => None,
+    }
+}
+
+async fn chat_started(state: &AppState, request: crate::chat_job::ChatRequest) -> Response {
+    use crate::chat_job::StartError;
+    match state.chat.start(request) {
+        Ok(job) => (StatusCode::ACCEPTED, Json(serde_json::json!({"job": job}))).into_response(),
+        Err(StartError::BadRequest) => chat_error(StatusCode::BAD_REQUEST, "that is not a request the chat can take"),
+        Err(StartError::Busy(job)) => (StatusCode::CONFLICT, Json(serde_json::json!({"error": "a turn is running", "job": job}))).into_response(),
+    }
+}
+
+async fn chat_post(State(state): State<AppState>, body: Bytes) -> Response {
+    let Some(text) = json_object(&body).and_then(|m| m.get("text").and_then(|t| t.as_str().map(str::to_string))) else {
+        return chat_error(StatusCode::BAD_REQUEST, "the body must be JSON with the message as the text field");
+    };
+    chat_started(&state, crate::chat_job::ChatRequest::Message(text)).await
+}
+
+async fn chat_confirm(State(state): State<AppState>, body: Bytes) -> Response {
+    let map = json_object(&body);
+    let field = |name: &str| map.as_ref().and_then(|m| m.get(name)).and_then(|v| v.as_str()).map(str::to_string);
+    let (Some(action), Some(decision)) = (field("action"), field("decision")) else { return chat_error(StatusCode::BAD_REQUEST, "the body must be JSON with action and decision") };
+    if !crate::chat_job::action_ok(&action) || !matches!(decision.as_str(), "run" | "dismiss") {
+        return chat_error(StatusCode::BAD_REQUEST, "an action is 16 lowercase hex characters and a decision is run or dismiss");
+    }
+    chat_started(&state, crate::chat_job::ChatRequest::Confirm { action, run: decision == "run" }).await
+}
+
+async fn chat_job_status(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(state.chat.status())
+}
+
+async fn chat_history_get(State(state): State<AppState>) -> Response {
+    match state.models.ask(HelperOp::ChatHistory, Vec::new()).await {
+        Ok(data) => Json(data).into_response(),
+        Err(fault) => chat_fault(fault, StatusCode::BAD_GATEWAY),
+    }
+}
+
+async fn chat_history_delete(State(state): State<AppState>) -> Response {
+    if let Some(job) = state.chat.is_running() {
+        return (StatusCode::CONFLICT, Json(serde_json::json!({"error": "a turn is running; clear the chat when it has finished", "job": job}))).into_response();
+    }
+    match state.models.ask(HelperOp::ChatClear, Vec::new()).await {
+        Ok(data) => Json(data).into_response(),
+        Err(fault) => chat_fault(fault, StatusCode::BAD_REQUEST),
+    }
+}
+
+async fn chat_settings_get(State(state): State<AppState>) -> Response {
+    match state.models.ask(HelperOp::ChatSettingsGet, Vec::new()).await {
+        Ok(data) => Json(data).into_response(),
+        Err(fault) => chat_fault(fault, StatusCode::BAD_GATEWAY),
+    }
+}
+
+async fn chat_settings_put(State(state): State<AppState>, body: Bytes) -> Response {
+    let map = json_object(&body);
+    let flag = |name: &str| map.as_ref().and_then(|m| m.get(name)).map(|v| v.as_bool());
+    let word = |b: bool| if b { "true" } else { "false" };
+    let Some(Some(broker)) = flag("broker_tools") else { return chat_error(StatusCode::BAD_REQUEST, "broker_tools must be true or false") };
+    let mut args = vec![format!("broker_tools={}", word(broker))];
+    match flag("allow_free_private") {
+        None => {}
+        Some(Some(free)) => args.push(format!("allow_free_private={}", word(free))),
+        Some(None) => return chat_error(StatusCode::BAD_REQUEST, "allow_free_private must be true or false"),
+    }
+    match state.models.ask(HelperOp::ChatSettingsSet, args).await {
+        Ok(data) => Json(data).into_response(),
+        Err(fault) => chat_fault(fault, StatusCode::BAD_REQUEST),
+    }
+}
+
+/// The helper's `name=value` words for a model settings body, or why the body is refused. Every name is checked against the fixed lists here, so nothing else reaches the helper.
+fn models_settings_args(body: &[u8]) -> Result<Vec<String>, &'static str> {
+    use crate::models::{agent_ok, provider_ok};
+    const SHAPE: &str = "the body must be JSON with enabled (names to true or false), order (provider names), agent (a name or null) and judge_other_family";
+    let map = json_object(body).ok_or(SHAPE)?;
+    let enabled = map.get("enabled").and_then(|v| v.as_object()).ok_or(SHAPE)?;
+    let order = map.get("order").and_then(|v| v.as_array()).ok_or(SHAPE)?;
+    let judge = map.get("judge_other_family").and_then(|v| v.as_bool()).ok_or(SHAPE)?;
+    let acknowledged = match map.get("acknowledged") {
+        None => false,
+        Some(v) => v.as_bool().ok_or(SHAPE)?,
+    };
+    let mut args = Vec::new();
+    for (name, on) in enabled {
+        if !(provider_ok(name) || agent_ok(name)) {
+            return Err("unknown provider or agent");
+        }
+        args.push(format!("{}={name}", if on.as_bool().ok_or(SHAPE)? { "enable" } else { "disable" }));
+    }
+    let mut ranked: Vec<&str> = Vec::new();
+    for name in order {
+        match name.as_str() {
+            Some(n) if provider_ok(n) && !ranked.contains(&n) => ranked.push(n),
+            _ => return Err("unknown provider or agent"),
+        }
+    }
+    args.push(format!("order={}", ranked.join(",")));
+    args.push(match map.get("agent") {
+        Some(serde_json::Value::Null) => "agent=none".to_string(),
+        Some(serde_json::Value::String(n)) if agent_ok(n) => format!("agent={n}"),
+        _ => return Err("unknown provider or agent"),
+    });
+    args.push(format!("judge_other_family={judge}"));
+    if acknowledged {
+        args.push("acknowledged=true".into());
+    }
+    Ok(args)
+}
+
+async fn models_settings_put(State(state): State<AppState>, body: Bytes) -> Response {
+    let args = match models_settings_args(&body) {
+        Ok(args) => args,
+        Err(error) => return models_bad_request(error.into()),
+    };
+    match state.models.ask(HelperOp::ModelsSettingsSave, args).await {
+        Ok(data) => Json(data).into_response(),
+        Err(fault) => chat_fault(fault, StatusCode::BAD_REQUEST),
+    }
+}
+
+async fn models_check_post(State(state): State<AppState>, body: Bytes) -> Response {
+    use crate::models::CheckStart;
+    let Some(agent) = json_object(&body).and_then(|m| m.get("agent").and_then(|a| a.as_str().map(str::to_string))) else { return models_bad_request("the body must be JSON with the agent".into()) };
+    match state.models_check.start(&agent) {
+        Ok(()) => (StatusCode::ACCEPTED, Json(state.models_check.status())).into_response(),
+        Err(CheckStart::BadRequest) => models_bad_request("unknown agent".into()),
+        Err(CheckStart::Busy(running)) => (StatusCode::CONFLICT, Json(serde_json::json!({"error": "a check is running", "agent": running}))).into_response(),
+    }
+}
+
+async fn models_check_get(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(state.models_check.status())
+}
+
+async fn api_setup(State(state): State<AppState>) -> Response {
+    match state.models.ask(HelperOp::SetupStatus, Vec::new()).await {
+        Ok(data) => Json(data).into_response(),
+        Err(fault) => chat_fault(fault, StatusCode::BAD_GATEWAY),
+    }
+}
+
 async fn ws_upgrade(State(state): State<AppState>, upgrade: WebSocketUpgrade) -> Response {
     upgrade.on_upgrade(move |socket| client_loop(socket, state))
 }
@@ -1165,6 +1338,14 @@ pub fn router(state: AppState) -> Router {
         .route("/api/portfolio", get(api_portfolio))
         .route("/api/models/status", get(api_models_status))
         .route("/api/models/keys/:provider", axum::routing::put(models_key_put).delete(models_key_delete).layer(axum::extract::DefaultBodyLimit::max(KEY_BODY_MAX)))
+        .route("/api/models/settings", axum::routing::put(models_settings_put).layer(axum::extract::DefaultBodyLimit::max(SETTINGS_BODY_MAX)))
+        .route("/api/models/check", get(models_check_get).post(models_check_post).layer(axum::extract::DefaultBodyLimit::max(SETTINGS_BODY_MAX)))
+        .route("/api/setup", get(api_setup))
+        .route("/api/chat", axum::routing::post(chat_post).layer(axum::extract::DefaultBodyLimit::max(CHAT_BODY_MAX)))
+        .route("/api/chat/job", get(chat_job_status))
+        .route("/api/chat/confirm", axum::routing::post(chat_confirm).layer(axum::extract::DefaultBodyLimit::max(SETTINGS_BODY_MAX)))
+        .route("/api/chat/history", get(chat_history_get).delete(chat_history_delete))
+        .route("/api/chat/settings", get(chat_settings_get).put(chat_settings_put).layer(axum::extract::DefaultBodyLimit::max(SETTINGS_BODY_MAX)))
         .route("/api/chart/explain", axum::routing::post(api_chart_explain))
         .route("/api/sentiment/:symbol", get(api_sentiment))
         .route("/api/ipo", get(api_ipo))
@@ -1272,6 +1453,11 @@ mod tests {
     }
 
     async fn start_all(warehouse: PathBuf, live_derivs: bool, adjust: crate::bars::AdjustFetcher, analyse: Arc<crate::analyse_worker::AnalyseWorker>, portfolio: Arc<crate::portfolio::PortfolioCache>, models: Arc<crate::models::ModelsAdmin>) -> (u16, AppState, CancellationToken) {
+        start_parts(warehouse, live_derivs, adjust, analyse, portfolio, models, None, None).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_parts(warehouse: PathBuf, live_derivs: bool, adjust: crate::bars::AdjustFetcher, analyse: Arc<crate::analyse_worker::AnalyseWorker>, portfolio: Arc<crate::portfolio::PortfolioCache>, models: Arc<crate::models::ModelsAdmin>, chat: Option<Arc<crate::chat_job::ChatJobs>>, check: Option<Arc<crate::models::ModelsCheck>>) -> (u16, AppState, CancellationToken) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (status, _rx) = watch::channel(FeedStatus::On);
@@ -1285,7 +1471,7 @@ mod tests {
         let web_dir = std::env::temp_dir().join(format!("athena-srv-web-{port}"));
         std::fs::create_dir_all(&web_dir).unwrap();
         std::fs::write(web_dir.join("index.html"), PAGE).unwrap();
-        let state = AppState { hub: Hub::new(), status, port, web_dir, bars, layouts, verdicts, analyse, work, fundamentals, flow_board: Arc::new(crate::flow_board::FlowBoard::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such-derivs.duckdb"))), chart_explain: Arc::new(crate::chart_explain::ChartExplain::new(vec!["no-such-program-xyz".into()])), sentiment: Arc::new(crate::sentiment::SentimentJobs::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such.duckdb"))), ipo: Arc::new(crate::ipo::IpoJobs::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such.duckdb"))), forensic: crate::forensic_job::ForensicJobs::new(Arc::new(|_u, _c, _k| tokio::process::Command::new("no-such-program-xyz"))), indices: crate::indices::IndexStore::new(), search: Arc::new(crate::search::SearchCache::new(PathBuf::from("no/such.duckdb"))), fund_fetch: crate::fund_fetch::FundFetch::new(Arc::new(|_m, _s| tokio::process::Command::new("no-such-program-xyz"))), lists: Arc::new(LayoutStore::new(std::env::temp_dir().join(format!("athena-srv-lists-{port}")))), pyind: crate::pyind::PyInd::new("no-such-python", std::path::Path::new("no/such/runner.py"), &std::env::temp_dir().join(format!("athena-srv-ind-{port}"))), derivs: crate::derivs::DerivsStore::new(), deriv_quotes: crate::deriv_quotes::DerivQuotes::new(), live_derivs, portfolio, models, token: Arc::new(LaunchToken::fixed(TEST_TOKEN)) };
+        let state = AppState { hub: Hub::new(), status, port, web_dir, bars, layouts, verdicts, analyse, work, fundamentals, flow_board: Arc::new(crate::flow_board::FlowBoard::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such-derivs.duckdb"))), chart_explain: Arc::new(crate::chart_explain::ChartExplain::new(vec!["no-such-program-xyz".into()])), sentiment: Arc::new(crate::sentiment::SentimentJobs::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such.duckdb"))), ipo: Arc::new(crate::ipo::IpoJobs::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such.duckdb"))), forensic: crate::forensic_job::ForensicJobs::new(Arc::new(|_u, _c, _k| tokio::process::Command::new("no-such-program-xyz"))), indices: crate::indices::IndexStore::new(), search: Arc::new(crate::search::SearchCache::new(PathBuf::from("no/such.duckdb"))), fund_fetch: crate::fund_fetch::FundFetch::new(Arc::new(|_m, _s| tokio::process::Command::new("no-such-program-xyz"))), lists: Arc::new(LayoutStore::new(std::env::temp_dir().join(format!("athena-srv-lists-{port}")))), pyind: crate::pyind::PyInd::new("no-such-python", std::path::Path::new("no/such/runner.py"), &std::env::temp_dir().join(format!("athena-srv-ind-{port}"))), derivs: crate::derivs::DerivsStore::new(), deriv_quotes: crate::deriv_quotes::DerivQuotes::new(), live_derivs, portfolio, models, chat: chat.unwrap_or_else(|| crate::chat_job::ChatJobs::new(Arc::new(|| tokio::process::Command::new("no-such-program-xyz")))), models_check: check.unwrap_or_else(|| crate::models::ModelsCheck::new(Arc::new(|_| tokio::process::Command::new("no-such-program-xyz")))), token: Arc::new(LaunchToken::fixed(TEST_TOKEN)) };
         let stop = CancellationToken::new();
         tokio::spawn(run_fake(state.hub.clone(), stop.clone()));
         let app = router(state.clone());
@@ -2370,6 +2556,14 @@ for line in sys.stdin:
         ("/api/portfolio", "/api/portfolio", false),
         ("/api/models/status", "/api/models/status", false),
         ("/api/models/keys/:provider", "/api/models/keys/openai", false),
+        ("/api/models/settings", "/api/models/settings", false),
+        ("/api/models/check", "/api/models/check", false),
+        ("/api/setup", "/api/setup", false),
+        ("/api/chat", "/api/chat", false),
+        ("/api/chat/job", "/api/chat/job", false),
+        ("/api/chat/confirm", "/api/chat/confirm", false),
+        ("/api/chat/history", "/api/chat/history", false),
+        ("/api/chat/settings", "/api/chat/settings", false),
         ("/api/chart/explain", "/api/chart/explain", false),
         ("/api/sentiment/:symbol", "/api/sentiment/SBIN", false),
         ("/api/ipo", "/api/ipo", false),
@@ -2936,6 +3130,303 @@ for line in sys.stdin:
             assert_eq!(r.status(), 403, "{method} {path}");
         }
         assert_eq!(asked.lock().unwrap().len(), 0);
+        stop.cancel();
+    }
+
+    // ---- the chat and the settings routes ----
+
+    fn py() -> Option<&'static str> {
+        ["../.venv/Scripts/python.exe", "../.venv/bin/python"].into_iter().find(|p| std::path::Path::new(p).exists())
+    }
+
+    /// A chat whose program is the Python `code`, counting how often it is started.
+    fn chat_running(code: &'static str) -> Option<(Arc<crate::chat_job::ChatJobs>, Arc<std::sync::atomic::AtomicUsize>)> {
+        let python = py()?;
+        let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = started.clone();
+        let chat = crate::chat_job::ChatJobs::new(Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            let mut c = tokio::process::Command::new(python);
+            c.args(["-c", code]);
+            c
+        }));
+        Some((chat, started))
+    }
+
+    const SLEEPS: &str = "import sys, time\nsys.stdin.read()\ntime.sleep(30)";
+    const ANSWERS: &str = "import json, sys\nsys.stdin.read()\nprint(json.dumps({'event': 'done', 'reply': 'ok', 'card': None, 'disclaimer': False, 'steps': 1}))";
+
+    async fn start_chat(chat: Option<Arc<crate::chat_job::ChatJobs>>, check: Option<Arc<crate::models::ModelsCheck>>, reply: fn(HelperOp) -> HelperResult) -> (u16, AppState, CancellationToken, Asked) {
+        let asked: Asked = Arc::default();
+        let seen = asked.clone();
+        let models = crate::models::ModelsAdmin::new(Arc::new(move |op, args| {
+            seen.lock().unwrap().push((op, args));
+            Box::pin(async move { reply(op) })
+        }));
+        let adjust: crate::bars::AdjustFetcher = Arc::new(|_s| Box::pin(async { None }));
+        let portfolio = crate::portfolio::PortfolioCache::new(Arc::new(|| Box::pin(async { HelperResult::Failed("start_failed") })));
+        let analyse = Arc::new(crate::analyse_worker::AnalyseWorker::new(vec!["no-such-program-xyz".into()]));
+        let (port, state, stop) = start_parts(PathBuf::from("no/such.duckdb"), false, adjust, analyse, portfolio, models, chat, check).await;
+        (port, state, stop, asked)
+    }
+
+    fn chat_ops(op: HelperOp) -> HelperResult {
+        envelope(match op {
+            HelperOp::ChatHistory => r#"{"ok":true,"data":{"entries":[],"problem":""}}"#,
+            HelperOp::ChatClear => r#"{"ok":true,"data":{"deleted":2}}"#,
+            HelperOp::ChatSettingsGet => r#"{"ok":true,"data":{"broker_tools":false,"allow_free_private":false,"problem":""}}"#,
+            HelperOp::ChatSettingsSet => r#"{"ok":true,"data":{"broker_tools":true,"allow_free_private":false}}"#,
+            HelperOp::ModelsSettingsSave => r#"{"ok":true,"data":{"enabled":{},"order":[],"agent":null,"judge_other_family":false}}"#,
+            _ => r#"{"ok":true,"data":{"model_ready":true,"broker":null,"mode":"paper"}}"#,
+        })
+    }
+
+    async fn job_settles(port: u16) -> serde_json::Value {
+        for _ in 0..200 {
+            let v = page_request(port, Method::GET, "/api/chat/job").send().await.unwrap().json::<serde_json::Value>().await.unwrap();
+            if v["state"] != "running" {
+                return v;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("the turn did not finish");
+    }
+
+    const NEW_ROUTES: [(&str, &str); 11] = [
+        ("POST", "/api/chat"),
+        ("GET", "/api/chat/job"),
+        ("POST", "/api/chat/confirm"),
+        ("GET", "/api/chat/history"),
+        ("DELETE", "/api/chat/history"),
+        ("GET", "/api/chat/settings"),
+        ("PUT", "/api/chat/settings"),
+        ("PUT", "/api/models/settings"),
+        ("POST", "/api/models/check"),
+        ("GET", "/api/models/check"),
+        ("GET", "/api/setup"),
+    ];
+
+    #[tokio::test]
+    async fn chat_and_settings_routes_need_the_launch_token() {
+        let Some((chat, started)) = chat_running(ANSWERS) else { return };
+        let (port, _state, stop, asked) = start_chat(Some(chat), None, chat_ops).await;
+        let plain = reqwest::Client::new();
+        for (method, path) in NEW_ROUTES {
+            let method = Method::from_bytes(method.as_bytes()).unwrap();
+            let body = r#"{"text":"hello","action":"0123456789abcdef","decision":"run","agent":"codex","broker_tools":true}"#;
+            let none = plain.request(method.clone(), format!("http://127.0.0.1:{port}{path}")).header("content-type", "application/json").body(body).send().await.unwrap();
+            assert_eq!(none.status(), 403, "{method} {path}");
+            assert_eq!(none.json::<serde_json::Value>().await.unwrap()["code"], "token", "{method} {path}");
+            let wrong = plain.request(method.clone(), format!("http://127.0.0.1:{port}{path}")).header(TOKEN_HEADER, "f".repeat(64)).body(body).send().await.unwrap();
+            assert_eq!(wrong.status(), 403, "{method} {path}");
+            let foreign = client().request(method.clone(), format!("http://127.0.0.1:{port}{path}")).header("Origin", "http://evil.test").body(body).send().await.unwrap();
+            assert_eq!(foreign.status(), 403, "{method} {path}");
+        }
+        assert_eq!(started.load(Ordering::SeqCst), 0, "nothing was started");
+        assert_eq!(asked.lock().unwrap().len(), 0, "the helper was not asked");
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_message_starts_a_turn_and_its_text_is_in_no_reply_and_no_work_status() {
+        let Some((chat, started)) = chat_running(ANSWERS) else { return };
+        let (port, _state, stop, _asked) = start_chat(Some(chat), None, chat_ops).await;
+        let r = page_request(port, Method::POST, "/api/chat").json(&serde_json::json!({"text": "TOPSECRETTEXT"})).send().await.unwrap();
+        assert_eq!(r.status(), 202);
+        assert_eq!(r.json::<serde_json::Value>().await.unwrap(), serde_json::json!({"job": 1}));
+        let job = job_settles(port).await;
+        assert_eq!((job["state"].as_str(), job["reply"].as_str(), job["id"].as_u64()), (Some("done"), Some("ok"), Some(1)));
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+        for path in ["/api/chat/job", "/api/work", "/api/models/status"] {
+            let text = page_request(port, Method::GET, path).send().await.unwrap().text().await.unwrap();
+            assert!(!text.contains("TOPSECRETTEXT"), "{path}");
+        }
+        for bad in [serde_json::json!({}), serde_json::json!({"text": 5}), serde_json::json!({"text": ""}), serde_json::json!({"text": "  \n"}), serde_json::json!({"text": "a\u{0}b"}), serde_json::json!({"text": "x".repeat(4001)})] {
+            let r = page_request(port, Method::POST, "/api/chat").json(&bad).send().await.unwrap();
+            assert_eq!(r.status(), 400, "{bad}");
+        }
+        let r = page_request(port, Method::POST, "/api/chat").header("content-type", "application/json").body("not json TOPSECRETTEXT").send().await.unwrap();
+        assert_eq!(r.status(), 400);
+        assert!(!r.text().await.unwrap().contains("TOPSECRET"));
+        let r = page_request(port, Method::POST, "/api/chat").json(&serde_json::json!({"text": "x".repeat(70_000)})).send().await.unwrap();
+        assert_eq!(r.status(), 413);
+        assert_eq!(started.load(Ordering::SeqCst), 1, "a refused request starts nothing");
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_second_message_while_a_turn_runs_is_409_with_the_running_job() {
+        let Some((chat, started)) = chat_running(SLEEPS) else { return };
+        let (port, _state, stop, _asked) = start_chat(Some(chat), None, chat_ops).await;
+        let first = page_request(port, Method::POST, "/api/chat").json(&serde_json::json!({"text": "one"})).send().await.unwrap();
+        assert_eq!(first.status(), 202);
+        let job = first.json::<serde_json::Value>().await.unwrap()["job"].as_u64().unwrap();
+        let second = page_request(port, Method::POST, "/api/chat").json(&serde_json::json!({"text": "two"})).send().await.unwrap();
+        assert_eq!(second.status(), 409);
+        assert_eq!(second.json::<serde_json::Value>().await.unwrap()["job"], job);
+        let click = page_request(port, Method::POST, "/api/chat/confirm").json(&serde_json::json!({"action": "0123456789abcdef", "decision": "run"})).send().await.unwrap();
+        assert_eq!(click.status(), 409, "a click waits for the turn too");
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+        let running = page_request(port, Method::GET, "/api/chat/job").send().await.unwrap().json::<serde_json::Value>().await.unwrap();
+        assert_eq!((running["state"].as_str(), running["id"].as_u64()), (Some("running"), Some(job)));
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn confirm_route_checks_the_action_id_shape() {
+        let Some((chat, started)) = chat_running(ANSWERS) else { return };
+        let (port, _state, stop, _asked) = start_chat(Some(chat), None, chat_ops).await;
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!({"action": "0123456789abcdef"}),
+            serde_json::json!({"action": "0123456789ABCDEF", "decision": "run"}),
+            serde_json::json!({"action": "0123456789abcde", "decision": "run"}),
+            serde_json::json!({"action": "../../../etc/passwd", "decision": "run"}),
+            serde_json::json!({"action": "0123456789abcdef", "decision": "yes"}),
+            serde_json::json!({"action": "0123456789abcdef", "decision": true}),
+            serde_json::json!({"action": 5, "decision": "run"}),
+        ] {
+            let r = page_request(port, Method::POST, "/api/chat/confirm").json(&bad).send().await.unwrap();
+            assert_eq!(r.status(), 400, "{bad}");
+        }
+        assert_eq!(started.load(Ordering::SeqCst), 0);
+        for decision in ["run", "dismiss"] {
+            let r = page_request(port, Method::POST, "/api/chat/confirm").json(&serde_json::json!({"action": "0123456789abcdef", "decision": decision})).send().await.unwrap();
+            assert_eq!(r.status(), 202, "{decision}");
+            job_settles(port).await;
+        }
+        assert_eq!(started.load(Ordering::SeqCst), 2);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn clearing_history_while_a_turn_runs_is_refused() {
+        let Some((chat, _started)) = chat_running(SLEEPS) else { return };
+        let (port, _state, stop, asked) = start_chat(Some(chat), None, chat_ops).await;
+        let idle = page_request(port, Method::DELETE, "/api/chat/history").send().await.unwrap();
+        assert_eq!(idle.status(), 200);
+        assert_eq!(idle.json::<serde_json::Value>().await.unwrap(), serde_json::json!({"deleted": 2}));
+        page_request(port, Method::POST, "/api/chat").json(&serde_json::json!({"text": "one"})).send().await.unwrap();
+        let busy = page_request(port, Method::DELETE, "/api/chat/history").send().await.unwrap();
+        assert_eq!(busy.status(), 409);
+        assert_eq!(busy.json::<serde_json::Value>().await.unwrap()["job"], 1);
+        assert_eq!(*asked.lock().unwrap(), vec![(HelperOp::ChatClear, vec![])], "only the first clear reached the helper");
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn the_chat_reads_pass_the_helpers_data_and_a_failed_helper_is_502_or_503() {
+        let (port, _state, stop, asked) = start_chat(None, None, chat_ops).await;
+        for (path, key) in [("/api/chat/history", "entries"), ("/api/chat/settings", "broker_tools"), ("/api/setup", "model_ready")] {
+            let r = page_request(port, Method::GET, path).send().await.unwrap();
+            assert_eq!(r.status(), 200, "{path}");
+            assert!(r.json::<serde_json::Value>().await.unwrap().get(key).is_some(), "{path}");
+        }
+        assert_eq!(asked.lock().unwrap().iter().map(|a| a.0).collect::<Vec<_>>(), [HelperOp::ChatHistory, HelperOp::ChatSettingsGet, HelperOp::SetupStatus]);
+        stop.cancel();
+        let (port, _state, stop, _asked) = start_chat(None, None, |_| envelope(r#"{"ok":false,"error":"nothing","hint":"x"}"#)).await;
+        for path in ["/api/chat/history", "/api/chat/settings", "/api/setup"] {
+            assert_eq!(page_request(port, Method::GET, path).send().await.unwrap().status(), 502, "{path}");
+        }
+        stop.cancel();
+        let (port, _state, stop, _asked) = start_chat(None, None, |_| HelperResult::Refused(crate::bounded::Refusal::QueueFull { capacity: 8 })).await;
+        for path in ["/api/chat/history", "/api/chat/settings", "/api/setup"] {
+            let r = page_request(port, Method::GET, path).send().await.unwrap();
+            assert_eq!(r.status(), 503, "{path}");
+            assert_eq!(r.json::<serde_json::Value>().await.unwrap()["reason"], "queue_full");
+        }
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn chat_settings_put_sends_name_value_words_and_refuses_other_bodies() {
+        let (port, _state, stop, asked) = start_chat(None, None, chat_ops).await;
+        let r = page_request(port, Method::PUT, "/api/chat/settings").json(&serde_json::json!({"broker_tools": true, "allow_free_private": false})).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        page_request(port, Method::PUT, "/api/chat/settings").json(&serde_json::json!({"broker_tools": false})).send().await.unwrap();
+        for bad in [serde_json::json!({}), serde_json::json!({"broker_tools": "yes"}), serde_json::json!({"broker_tools": true, "allow_free_private": 1})] {
+            assert_eq!(page_request(port, Method::PUT, "/api/chat/settings").json(&bad).send().await.unwrap().status(), 400, "{bad}");
+        }
+        assert_eq!(
+            *asked.lock().unwrap(),
+            vec![
+                (HelperOp::ChatSettingsSet, vec!["broker_tools=true".to_string(), "allow_free_private=false".to_string()]),
+                (HelperOp::ChatSettingsSet, vec!["broker_tools=false".to_string()]),
+            ]
+        );
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn models_settings_route_refuses_an_unknown_provider_or_agent_before_the_helper() {
+        let (port, _state, stop, asked) = start_chat(None, None, chat_ops).await;
+        let good = serde_json::json!({"enabled": {"openai": true, "nvidia": false, "claude-code": true}, "order": ["openrouter", "openai"], "agent": "claude-code", "judge_other_family": true, "acknowledged": true});
+        for bad in [
+            serde_json::json!({"enabled": {"azure": true}, "order": [], "agent": null, "judge_other_family": false}),
+            serde_json::json!({"enabled": {"--help": true}, "order": [], "agent": null, "judge_other_family": false}),
+            serde_json::json!({"enabled": {}, "order": ["openai", "azure"], "agent": null, "judge_other_family": false}),
+            serde_json::json!({"enabled": {}, "order": ["claude-code"], "agent": null, "judge_other_family": false}),
+            serde_json::json!({"enabled": {}, "order": ["openai", "openai"], "agent": null, "judge_other_family": false}),
+            serde_json::json!({"enabled": {}, "order": [], "agent": "emacs", "judge_other_family": false}),
+            serde_json::json!({"enabled": {}, "order": [], "agent": "openai", "judge_other_family": false}),
+            serde_json::json!({"enabled": {"openai": "yes"}, "order": [], "agent": null, "judge_other_family": false}),
+            serde_json::json!({"enabled": {}, "order": [], "agent": null}),
+            serde_json::json!({"enabled": {}, "order": [], "agent": null, "judge_other_family": false, "acknowledged": "yes"}),
+            serde_json::json!([]),
+        ] {
+            let r = page_request(port, Method::PUT, "/api/models/settings").json(&bad).send().await.unwrap();
+            assert_eq!(r.status(), 400, "{bad}");
+            assert!(r.json::<serde_json::Value>().await.unwrap()["error"].is_string());
+        }
+        assert_eq!(asked.lock().unwrap().len(), 0, "the helper was not asked");
+        assert_eq!(page_request(port, Method::PUT, "/api/models/settings").json(&good).send().await.unwrap().status(), 200);
+        let sent = asked.lock().unwrap()[0].clone();
+        assert_eq!(sent.0, HelperOp::ModelsSettingsSave);
+        let mut words = sent.1.clone();
+        words.sort();
+        let mut expected = ["disable=nvidia", "enable=claude-code", "enable=openai", "order=openrouter,openai", "agent=claude-code", "judge_other_family=true", "acknowledged=true"].map(String::from).to_vec();
+        expected.sort();
+        assert_eq!(words, expected);
+        assert!(sent.1.len() <= crate::helper::MAX_ARGS_IN_HELPER);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn an_agent_switched_on_without_the_warning_accepted_is_the_helpers_refusal_shown_as_400() {
+        let (port, _state, stop, _asked) = start_chat(None, None, |_| envelope(r#"{"ok":false,"error":"Using a subscription this way may breach the vendor's terms","hint":"send acknowledged"}"#)).await;
+        let body = serde_json::json!({"enabled": {"claude-code": true}, "order": [], "agent": null, "judge_other_family": false});
+        let r = page_request(port, Method::PUT, "/api/models/settings").json(&body).send().await.unwrap();
+        assert_eq!(r.status(), 400);
+        assert!(r.json::<serde_json::Value>().await.unwrap()["error"].as_str().unwrap().contains("subscription"));
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn the_agent_check_route_starts_one_check_and_reports_it() {
+        let Some(python) = py() else { return };
+        let check = crate::models::ModelsCheck::new(Arc::new(move |agent| {
+            let mut c = tokio::process::Command::new(python);
+            c.args(["-c", "import sys, time\ntime.sleep(0.4)\nprint('{\"ok\": true, \"data\": {\"agent\": \"' + sys.argv[1] + '\", \"version\": \"1\", \"reason\": \"passed\"}}')", agent]);
+            c
+        }));
+        let (port, _state, stop, asked) = start_chat(None, Some(check), chat_ops).await;
+        for bad in [serde_json::json!({}), serde_json::json!({"agent": "emacs"}), serde_json::json!({"agent": 5})] {
+            assert_eq!(page_request(port, Method::POST, "/api/models/check").json(&bad).send().await.unwrap().status(), 400, "{bad}");
+        }
+        let r = page_request(port, Method::POST, "/api/models/check").json(&serde_json::json!({"agent": "codex"})).send().await.unwrap();
+        assert_eq!(r.status(), 202);
+        let busy = page_request(port, Method::POST, "/api/models/check").json(&serde_json::json!({"agent": "claude-code"})).send().await.unwrap();
+        assert_eq!(busy.status(), 409);
+        let mut state = serde_json::Value::Null;
+        for _ in 0..200 {
+            state = page_request(port, Method::GET, "/api/models/check").send().await.unwrap().json().await.unwrap();
+            if state["state"] != "running" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!((state["state"].as_str(), state["agent"].as_str(), state["result"]["ok"].clone()), (Some("done"), Some("codex"), serde_json::json!(true)));
+        assert_eq!(asked.lock().unwrap().len(), 0, "the check is not a helper operation");
         stop.cancel();
     }
 }
