@@ -34,6 +34,8 @@ _NEVER_WRITTEN = frozenset(("token", "secret"))  # names whose values stay out o
 # A model key pasted before it is set up is not among the configured values ``redact`` hides, so the providers' own
 # shapes are hidden too.
 _KEY_SHAPE = re.compile(r"(?<![A-Za-z0-9_-])(?:sk-|nvapi-)[A-Za-z0-9_-]{20,}")
+PAGE_TEXT_CHARS = 8000  # the longest text the page is given for one entry or reply, here and in the job's live answer
+CUT_MARKER = "\n[cut: the rest is not shown]"
 
 
 @dataclass(frozen=True)
@@ -165,6 +167,26 @@ def _clean(value: Any) -> Any:
     return value
 
 
+def cleaned_value(value: Any) -> Any:
+    """``value`` as the history keeps it (redacted, no key shape, no token or secret): the live answer is cleaned the same way."""
+    return _clean(value)
+
+
+def cut(text: str, chars: int = PAGE_TEXT_CHARS, escaped: int | None = None) -> str:
+    """``text`` cut to ``chars`` characters and, when ``escaped`` is given, to that many bytes as ASCII JSON text (a character
+    outside the basic plane takes 12). A cut text ends with ``CUT_MARKER``, so the page can say so."""
+    used, end = 0, 0
+    for end, char in enumerate(text[:chars]):
+        used += len(json.dumps(char)) - 2
+        if escaped is not None and used > escaped:
+            break
+    else:
+        end = min(len(text), chars)
+        if end == len(text):
+            return text
+    return text[:end] + CUT_MARKER
+
+
 def cleaned(entry: Entry) -> Entry:
     """``entry`` as it may be kept and shown: every text redacted, no token or secret."""
     return replace(entry, **{name: _clean(getattr(entry, name)) for name in ("text", "tool", "args", "card")})
@@ -242,6 +264,13 @@ def _expired(card: Pending, now: datetime) -> bool:
 
 def _write_cards(path: Path, cards: dict[str, Pending]) -> None:
     _write_text(path, json.dumps({key: asdict(card) for key, card in cards.items()}))
+
+
+def open_cards(root: Path = CHAT_DIR, now: datetime | None = None) -> set[str]:
+    """The ids of the cards that still wait for a click: in ``pending.json`` and not expired."""
+    when = now or datetime.now(timezone.utc)
+    with _locked(root):
+        return {key for key, card in _cards(root / PENDING_PATH.name).items() if not _expired(card, when)}
 
 
 def save_pending(p: Pending, root: Path = CHAT_DIR) -> None:

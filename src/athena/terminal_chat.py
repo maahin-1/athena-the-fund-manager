@@ -18,7 +18,6 @@ from athena.llm import store
 from athena.llm.agent_client import AGENTS
 from athena.llm.store import PROVIDER_NAMES, ModelSettings
 
-ENTRY_TEXT_CHARS = 4000
 CHAT_DIR = history.CHAT_DIR  # seams the tests replace
 SETTINGS_PATH = history.SETTINGS_PATH
 MODELS_PATH = store.SETTINGS_PATH
@@ -50,22 +49,28 @@ def _flag(values: list[str] | None) -> bool | None:
     return _BOOLS.get(values[0]) if values else None
 
 
-def _page_entry(entry: history.Entry) -> dict:
+def _page_entry(entry: history.Entry, open_ids: frozenset[str] | set[str] = frozenset()) -> dict:
     cleaned = history.cleaned(entry)  # a hand-edited day file is cleaned again
-    out: dict = {"at": cleaned.at, "role": cleaned.role, "text": cleaned.text[:ENTRY_TEXT_CHARS], "disclaimer": cleaned.disclaimer}
+    out: dict = {"at": cleaned.at, "role": cleaned.role, "text": history.cut(cleaned.text), "disclaimer": cleaned.disclaimer}
     if cleaned.tool:
         out["tool"], out["ok"] = cleaned.tool, cleaned.ok
     card = cleaned.card
     if cleaned.role == "card" and isinstance(card, dict):
         lines = card.get("lines")
         out["card"] = {"id": str(card.get("id", "")), "kind": str(card.get("kind", "")), "title": str(card.get("title", "")),
-                       "lines": [str(line) for line in lines] if isinstance(lines, list) else []}
+                       "lines": [str(line) for line in lines] if isinstance(lines, list) else [],
+                       "open": str(card.get("id", "")) in open_ids}  # still waiting for a click: in pending.json and not expired
     return out
 
 
 def chat_history(argv: Sequence[str]) -> int:
-    entries, problem = history.today(CHAT_DIR, datetime.now(timezone.utc))
-    return _print(ok({"entries": [_page_entry(entry) for entry in entries], "problem": problem}))
+    now = datetime.now(timezone.utc)
+    entries, problem = history.today(CHAT_DIR, now)
+    try:
+        waiting = history.open_cards(CHAT_DIR, now)
+    except Exception:  # noqa: BLE001 - a lock timeout or an unreadable folder: no card is shown as open
+        waiting = set()
+    return _print(ok({"entries": [_page_entry(entry, waiting) for entry in entries], "problem": problem}))
 
 
 def chat_clear(argv: Sequence[str]) -> int:

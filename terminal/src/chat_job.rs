@@ -70,6 +70,26 @@ pub enum StartError {
     BadRequest,
     /// A turn is running: its job.
     Busy(u64),
+    /// The history is being cleared: a turn started now could lose its first line.
+    Clearing,
+}
+
+/// A clear of the history is under way. Dropping it ends the hold; `cleared` also forgets the last turn's reply, card and error (the job id keeps counting).
+pub struct ClearHold {
+    jobs: Arc<ChatJobs>,
+}
+
+impl ClearHold {
+    pub fn cleared(self) {
+        let mut t = self.jobs.state.lock().unwrap();
+        *t = Turn { id: t.id, clearing: true, phase: Phase::Idle, since: Instant::now(), seconds: 0, step: Value::Null, reply: Value::Null, card: Value::Null, disclaimer: false, steps: 0, error: None };
+    }
+}
+
+impl Drop for ClearHold {
+    fn drop(&mut self) {
+        self.jobs.state.lock().unwrap().clearing = false;
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -82,6 +102,8 @@ enum Phase {
 
 struct Turn {
     id: u64,
+    /// A clear of the history is under way: no turn starts.
+    clearing: bool,
     phase: Phase,
     since: Instant,
     seconds: u64,
@@ -114,7 +136,7 @@ impl ChatJobs {
 
     /// As `new`, with another limit (the tests' short one).
     pub fn with_limit(launch: Launcher, limit: Duration) -> Arc<Self> {
-        let idle = Turn { id: 0, phase: Phase::Idle, since: Instant::now(), seconds: 0, step: Value::Null, reply: Value::Null, card: Value::Null, disclaimer: false, steps: 0, error: None };
+        let idle = Turn { id: 0, clearing: false, phase: Phase::Idle, since: Instant::now(), seconds: 0, step: Value::Null, reply: Value::Null, card: Value::Null, disclaimer: false, steps: 0, error: None };
         Arc::new(ChatJobs { state: Mutex::new(idle), launch, limit })
     }
 
@@ -130,6 +152,16 @@ impl ChatJobs {
     pub fn is_running(&self) -> Option<u64> {
         let t = self.state.lock().unwrap();
         (t.phase == Phase::Running).then_some(t.id)
+    }
+
+    /// Hold the chat for a clear of the history: `Err(job)` while a turn runs (or another clear does, with the last job), else a hold under which `start` is refused. `ClearHold::cleared` then forgets the last turn.
+    pub fn begin_clear(self: &Arc<Self>) -> Result<ClearHold, u64> {
+        let mut t = self.state.lock().unwrap();
+        if t.phase == Phase::Running || t.clearing {
+            return Err(t.id);
+        }
+        t.clearing = true;
+        Ok(ClearHold { jobs: self.clone() })
     }
 
     /// The running turn, or the last one.
@@ -154,8 +186,11 @@ impl ChatJobs {
             if t.phase == Phase::Running {
                 return Err(StartError::Busy(t.id));
             }
+            if t.clearing {
+                return Err(StartError::Clearing);
+            }
             let id = t.id + 1;
-            *t = Turn { id, phase: Phase::Running, since: Instant::now(), seconds: 0, step: Value::Null, reply: Value::Null, card: Value::Null, disclaimer: false, steps: 0, error: None };
+            *t = Turn { id, clearing: false, phase: Phase::Running, since: Instant::now(), seconds: 0, step: Value::Null, reply: Value::Null, card: Value::Null, disclaimer: false, steps: 0, error: None };
             id
         };
         let me = self.clone();
@@ -259,11 +294,8 @@ fn read_done(v: &Value) -> Option<Answer> {
     let card = match &v["card"] {
         Value::Null => Value::Null,
         c => {
-            let lines = c["lines"].as_array()?;
-            if lines.len() > MAX_LINES {
-                return None;
-            }
-            let lines = lines.iter().map(|l| short(l, MAX_CARD_TEXT)).collect::<Option<Vec<_>>>()?;
+            // a card with more lines than the page shows is cut, not refused: the click is still the user's to make
+            let lines = c["lines"].as_array()?.iter().take(MAX_LINES).map(|l| short(l, MAX_CARD_TEXT)).collect::<Option<Vec<_>>>()?;
             json!({"id": short(&c["id"], 64)?, "kind": short(&c["kind"], 32)?, "title": short(&c["title"], MAX_CARD_TEXT)?, "lines": lines})
         }
     };
@@ -395,6 +427,54 @@ print(json.dumps({"event": "done", "reply": None, "card": card, "disclaimer": Fa
         assert_eq!(j.is_running(), Some(id));
         assert_eq!(j.status()["state"], "running");
     }
+
+    #[tokio::test]
+    async fn a_card_with_more_than_twenty_lines_is_cut_to_twenty_and_not_refused() {
+        let Some(launch) = running("import json, sys\nsys.stdin.read()\nprint(json.dumps({'event': 'done', 'reply': None, 'card': {'id': '0123456789abcdef', 'kind': 'tool', 'title': 't', 'lines': [str(n) for n in range(25)]}, 'disclaimer': False, 'steps': 1}))") else { return };
+        let j = ChatJobs::new(launch);
+        j.start(message("go")).unwrap();
+        let s = settled(&j).await;
+        assert_eq!(s["state"], "done");
+        let lines = s["card"]["lines"].as_array().unwrap();
+        assert_eq!((lines.len(), lines[0].as_str(), lines[19].as_str()), (20, Some("0"), Some("19")));
+    }
+
+    #[tokio::test]
+    async fn a_clear_holds_the_chat_and_forgets_the_last_turn_but_not_its_number() {
+        let Some(launch) = running(ANSWER_NOW) else { return };
+        let j = ChatJobs::new(launch);
+        j.start(message("one")).unwrap();
+        assert_eq!(settled(&j).await["state"], "done");
+        let hold = j.begin_clear().unwrap();
+        assert_eq!(j.start(message("two")), Err(StartError::Clearing));
+        assert!(j.begin_clear().is_err(), "one clear at a time");
+        assert_eq!(j.status()["state"], "done", "nothing is forgotten before the clear worked");
+        hold.cleared();
+        let s = j.status();
+        assert_eq!((s["state"].as_str(), s["id"].as_u64(), s["reply"].clone(), s["card"].clone(), s["error"].clone()), (Some("idle"), Some(1), Value::Null, Value::Null, Value::Null));
+        assert_eq!(j.start(message("two")).unwrap(), 2, "the next job is numbered on from the last");
+    }
+
+    #[tokio::test]
+    async fn a_clear_that_failed_ends_the_hold_and_keeps_the_last_turn() {
+        let Some(launch) = running(ANSWER_NOW) else { return };
+        let j = ChatJobs::new(launch);
+        j.start(message("one")).unwrap();
+        assert_eq!(settled(&j).await["state"], "done");
+        drop(j.begin_clear().unwrap());
+        assert_eq!(j.status()["reply"], "now");
+        assert_eq!(j.start(message("two")).unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_clear_is_refused_while_a_turn_runs() {
+        let Some(launch) = running("import sys, time\nsys.stdin.read()\ntime.sleep(30)") else { return };
+        let j = ChatJobs::new(launch);
+        let id = j.start(message("one")).unwrap();
+        assert_eq!(j.begin_clear().err(), Some(id));
+    }
+
+    const ANSWER_NOW: &str = "import json, sys\nsys.stdin.read()\nprint(json.dumps({'event': 'done', 'reply': 'now', 'card': None, 'disclaimer': False, 'steps': 1}))";
 
     #[tokio::test]
     async fn a_bad_request_starts_nothing() {

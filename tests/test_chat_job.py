@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import subprocess
 import sys
 
@@ -107,6 +108,77 @@ def test_the_protocol_stream_takes_over_descriptor_one():
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, timeout=60, check=False)
     assert done.stdout.decode().splitlines() == ['{"event": "done"}']
     assert b"stray" in done.stderr
+
+
+NOISY = r'''
+import importlib.abc, importlib.machinery, os, runpy, subprocess, sys
+sys.path[:0] = {path!r}
+
+
+class Noisy(importlib.abc.MetaPathFinder):
+    """The first module the job imports prints, writes to descriptor 1 and starts a program that prints."""
+
+    def find_spec(self, name, path, target=None):
+        if name != "athena.agent.paths":
+            return None
+        spec = importlib.machinery.PathFinder.find_spec(name, path)
+        real = spec.loader.exec_module
+
+        def noisy(module):
+            print("IMPORT NOISE")
+            os.write(1, b"FD NOISE\n")
+            subprocess.run([sys.executable, "-c", "print('GRANDCHILD NOISE')"], check=False)
+            real(module)
+
+        spec.loader.exec_module = noisy
+        return spec
+
+
+sys.meta_path.insert(0, Noisy())
+runpy.run_module("athena.chat.job", run_name="__main__")
+'''
+
+
+def test_nothing_but_protocol_lines_reaches_stdout_whatever_is_imported_or_started(tmp_path):
+    """Descriptor 1 is taken over before any athena module is imported, so an import that prints, a write to the descriptor and a
+    program the job starts all land on standard error."""
+    env = {**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONPATH": os.pathsep.join(sys.path)}
+    done = subprocess.run([sys.executable, "-c", NOISY.format(path=sys.path)], input=b'{"kind": "other"}', capture_output=True, env=env, timeout=120, check=False)
+    assert [json.loads(line) for line in done.stdout.decode().splitlines()] == [{"event": "failed", "error": job.BAD_REQUEST}], done.stdout
+    for noise in (b"IMPORT NOISE", b"FD NOISE", b"GRANDCHILD NOISE"):
+        assert noise in done.stderr, noise
+
+
+def test_the_live_answer_is_cleaned_like_the_history(turn):
+    key = "sk-" + "A1b2C3d4" * 4
+    llm = Fake(json.dumps({"tool": "analyse", "args": {"symbol": key}, "say": f"using {key}"}))
+    _code, out, _root = turn({"kind": "message", "text": "go"}, llm)
+    assert key not in out and "A1b2C3d4" not in out
+    llm = Fake(json.dumps({"reply": f"your key {key} is set"}))
+    _code, out, _root = turn({"kind": "message", "text": "go"}, llm)
+    assert key not in out and lines_of(out)[-1]["reply"] == "your key <redacted> is set"
+
+
+def test_a_reply_is_cut_by_its_encoded_length_and_says_so(turn):
+    emoji = "\U0001F600"  # twelve bytes as ASCII JSON
+    _code, out, _root = turn({"kind": "message", "text": "hi"}, Fake(json.dumps({"reply": emoji * 20000})))
+    final = lines_of(out)[-1]
+    assert len(out.encode()) < 64 * 1024 and final["reply"].endswith(history.CUT_MARKER)
+    assert set(final["reply"][: -len(history.CUT_MARKER)]) == {emoji}
+    _code, out, _root = turn({"kind": "message", "text": "hi"}, Fake(json.dumps({"reply": "short"})))
+    assert lines_of(out)[-1]["reply"] == "short"
+
+
+def test_the_live_cut_and_the_history_cut_are_the_same_limit_and_marker():
+    assert job.REPLY_CHARS == history.PAGE_TEXT_CHARS
+    cut = history.cut("x" * 9000)
+    assert cut == "x" * history.PAGE_TEXT_CHARS + history.CUT_MARKER
+    assert history.cut("x" * 8000) == "x" * 8000
+
+
+def test_a_card_carries_at_most_twenty_lines():
+    card = loop.Card("0123456789abcdef", "tool", "backtest", "Run a backtest?", [f"line {n}" for n in range(30)])
+    assert job.page_card(card)["lines"] == [f"line {n}" for n in range(20)]
 
 
 def test_a_card_reaches_the_page_without_its_tool_or_arguments(turn):

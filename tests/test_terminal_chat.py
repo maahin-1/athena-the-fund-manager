@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -44,7 +44,29 @@ def test_history_op_never_shows_a_secret(capsys, tmp_path):
     assert out["ok"] and out["data"]["problem"] == ""
     text = json.dumps(out)
     assert TOKEN not in text and "secret" not in text
-    assert out["data"]["entries"][1]["card"] == {"id": "0123456789abcdef", "kind": "paper_order", "title": "Place this paper order?", "lines": ["BUY 5 SBIN"]}
+    assert out["data"]["entries"][1]["card"] == {"id": "0123456789abcdef", "kind": "paper_order", "title": "Place this paper order?", "lines": ["BUY 5 SBIN"],
+                                                 "open": False}
+
+
+def test_a_card_is_open_while_it_waits_for_a_click_and_not_after(capsys, tmp_path):
+    root = tmp_path / "chat"
+    stamp = datetime.now(timezone.utc)
+    for number, age in ((1, 1000), (0, 0)):  # the old one first: saving a card drops those far from its own time
+        card_id = f"{number:016x}"
+        created = (stamp - timedelta(seconds=age)).isoformat()
+        history.save_pending(history.Pending(card_id, "tool", "backtest", {}, 5, created), root)
+        history.append(Entry(at=now(), role="card", text="Run a backtest?", card={"id": card_id, "kind": "tool", "title": "Run a backtest?", "lines": ["x"]}), root)
+    history.append(Entry(at=now(), role="card", text="Gone", card={"id": "f" * 16, "kind": "tool", "title": "Gone", "lines": []}), root)
+    opened = lambda: [e["card"]["open"] for e in run(terminal_chat.chat_history, capsys=capsys)["data"]["entries"]]  # noqa: E731
+    assert opened() == [False, True, False]
+    history.take_pending(f"{0:016x}", root)
+    assert opened() == [False, False, False]
+
+
+def test_a_long_entry_is_cut_with_the_marker_the_live_answer_uses(capsys, tmp_path):
+    history.append(Entry(at=now(), role="assistant", text="x" * 9000), tmp_path / "chat")
+    text = run(terminal_chat.chat_history, capsys=capsys)["data"]["entries"][0]["text"]
+    assert text == "x" * history.PAGE_TEXT_CHARS + history.CUT_MARKER
 
 
 def test_history_op_names_a_damaged_file_without_its_content(capsys, tmp_path):

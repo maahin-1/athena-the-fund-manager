@@ -1085,6 +1085,7 @@ async fn chat_started(state: &AppState, request: crate::chat_job::ChatRequest) -
         Ok(job) => (StatusCode::ACCEPTED, Json(serde_json::json!({"job": job}))).into_response(),
         Err(StartError::BadRequest) => chat_error(StatusCode::BAD_REQUEST, "that is not a request the chat can take"),
         Err(StartError::Busy(job)) => (StatusCode::CONFLICT, Json(serde_json::json!({"error": "a turn is running", "job": job}))).into_response(),
+        Err(StartError::Clearing) => chat_error(StatusCode::CONFLICT, "the chat is being cleared; send again when it has finished"),
     }
 }
 
@@ -1117,11 +1118,16 @@ async fn chat_history_get(State(state): State<AppState>) -> Response {
 }
 
 async fn chat_history_delete(State(state): State<AppState>) -> Response {
-    if let Some(job) = state.chat.is_running() {
-        return (StatusCode::CONFLICT, Json(serde_json::json!({"error": "a turn is running; clear the chat when it has finished", "job": job}))).into_response();
-    }
+    // held for the whole clear: no turn starts under it, and the last turn's reply is forgotten once it worked
+    let hold = match state.chat.begin_clear() {
+        Ok(hold) => hold,
+        Err(job) => return (StatusCode::CONFLICT, Json(serde_json::json!({"error": "a turn is running; clear the chat when it has finished", "job": job}))).into_response(),
+    };
     match state.models.ask(HelperOp::ChatClear, Vec::new()).await {
-        Ok(data) => Json(data).into_response(),
+        Ok(data) => {
+            hold.cleared();
+            Json(data).into_response()
+        }
         Err(fault) => chat_fault(fault, StatusCode::BAD_REQUEST),
     }
 }
@@ -3311,6 +3317,59 @@ for line in sys.stdin:
         assert_eq!(busy.status(), 409);
         assert_eq!(busy.json::<serde_json::Value>().await.unwrap()["job"], 1);
         assert_eq!(*asked.lock().unwrap(), vec![(HelperOp::ChatClear, vec![])], "only the first clear reached the helper");
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_turn_cannot_start_while_the_history_is_being_cleared_and_the_last_reply_goes_with_it() {
+        let Some((chat, started)) = chat_running(ANSWERS) else { return };
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let (opened, entered) = (gate.clone(), Arc::new(tokio::sync::Notify::new()));
+        let seen = entered.clone();
+        let models = crate::models::ModelsAdmin::new(Arc::new(move |op, _args| {
+            let (gate, seen) = (opened.clone(), seen.clone());
+            Box::pin(async move {
+                if op == HelperOp::ChatClear {
+                    seen.notify_one();
+                    gate.notified().await; // the clear takes as long as the test says
+                }
+                chat_ops(op)
+            })
+        }));
+        let adjust: crate::bars::AdjustFetcher = Arc::new(|_s| Box::pin(async { None }));
+        let portfolio = crate::portfolio::PortfolioCache::new(Arc::new(|| Box::pin(async { HelperResult::Failed("start_failed") })));
+        let analyse = Arc::new(crate::analyse_worker::AnalyseWorker::new(vec!["no-such-program-xyz".into()]));
+        let (port, _state, stop) = start_parts(PathBuf::from("no/such.duckdb"), false, adjust, analyse, portfolio, models, Some(chat), None).await;
+        // a finished turn whose reply is still held
+        page_request(port, Method::POST, "/api/chat").json(&serde_json::json!({"text": "one"})).send().await.unwrap();
+        assert_eq!(job_settles(port).await["reply"], "ok");
+        let clear = tokio::spawn(async move { page_request(port, Method::DELETE, "/api/chat/history").send().await.unwrap().status() });
+        entered.notified().await;
+        let blocked = page_request(port, Method::POST, "/api/chat").json(&serde_json::json!({"text": "two"})).send().await.unwrap();
+        assert_eq!(blocked.status(), 409, "no turn starts while a clear runs");
+        let click = page_request(port, Method::POST, "/api/chat/confirm").json(&serde_json::json!({"action": "0123456789abcdef", "decision": "dismiss"})).send().await.unwrap();
+        assert_eq!(click.status(), 409);
+        let second_clear = page_request(port, Method::DELETE, "/api/chat/history").send().await.unwrap();
+        assert_eq!(second_clear.status(), 409);
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+        gate.notify_one();
+        assert_eq!(clear.await.unwrap(), 200);
+        let after = page_request(port, Method::GET, "/api/chat/job").send().await.unwrap().json::<serde_json::Value>().await.unwrap();
+        assert_eq!((after["state"].as_str(), after["id"].as_u64(), after["reply"].clone()), (Some("idle"), Some(1), serde_json::Value::Null), "the cleared chat shows no old answer");
+        let next = page_request(port, Method::POST, "/api/chat").json(&serde_json::json!({"text": "three"})).send().await.unwrap();
+        assert_eq!((next.status().as_u16(), next.json::<serde_json::Value>().await.unwrap()["job"].as_u64()), (202, Some(2)));
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_failed_clear_keeps_the_last_reply_and_lets_turns_start() {
+        let Some((chat, _started)) = chat_running(ANSWERS) else { return };
+        let (port, _state, stop, _asked) = start_chat(Some(chat), None, |_| envelope(r#"{"ok":false,"error":"locked","hint":"x"}"#)).await;
+        page_request(port, Method::POST, "/api/chat").json(&serde_json::json!({"text": "one"})).send().await.unwrap();
+        assert_eq!(job_settles(port).await["reply"], "ok");
+        assert_eq!(page_request(port, Method::DELETE, "/api/chat/history").send().await.unwrap().status(), 400);
+        assert_eq!(page_request(port, Method::GET, "/api/chat/job").send().await.unwrap().json::<serde_json::Value>().await.unwrap()["reply"], "ok");
+        assert_eq!(page_request(port, Method::POST, "/api/chat").json(&serde_json::json!({"text": "two"})).send().await.unwrap().status(), 202);
         stop.cancel();
     }
 
