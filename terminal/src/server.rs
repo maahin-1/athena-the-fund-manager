@@ -1,4 +1,5 @@
-//! The local server: the page, the push WebSocket and a small API. Local only: requests from other hosts or origins are refused.
+//! The local server: the page, the push WebSocket and a small API. Local only: requests from other hosts or origins are refused, and every `/api/*` route but three public reads needs
+//! the launch token the served page carries.
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -6,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::body::Bytes;
 use axum::extract::{Path, Query, Request, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -20,7 +21,9 @@ use crate::analysis::analysis;
 use crate::verdict_job::{symbol_ok as verdict_symbol_ok, StartError, VerdictJobs};
 use crate::bars::{yahoo_params, Bars, DEFAULT_LIMIT};
 use crate::fundamentals::{FundError, FundamentalsJobs};
+use crate::helper::HelperOp;
 use crate::hub::Hub;
+use crate::launch_token::{LaunchToken, TOKEN_HEADER, TOKEN_META};
 use crate::layouts::{LayoutError, LayoutStore};
 
 pub const FRAME_INTERVAL: Duration = Duration::from_millis(16);
@@ -63,6 +66,14 @@ pub struct AppState {
     pub live_derivs: bool,
     /// The portfolio column's funds and holdings, read through a warm helper and kept 30 s.
     pub portfolio: Arc<crate::portfolio::PortfolioCache>,
+    /// Model settings and provider keys, through a helper of their own.
+    pub models: Arc<crate::models::ModelsAdmin>,
+    /// The chat's turns, one at a time.
+    pub chat: Arc<crate::chat_job::ChatJobs>,
+    /// The Check button of a coding agent.
+    pub models_check: Arc<crate::models::ModelsCheck>,
+    /// Made at this start; private routes need it back.
+    pub token: Arc<LaunchToken>,
 }
 
 /// An Origin header is acceptable only when it is this server's own page.
@@ -84,26 +95,99 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|v| v.to_str().ok())
 }
 
-/// `/ws` needs a good Origin (browsers always send one for a WebSocket); `/api/*` accepts a good Origin or none (a same-origin GET carries
-/// none). Both need a good Host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    Public,
+    Private,
+}
+
+/// Whether a request needs the launch token. Deny by default: every `/api/` route does, whatever its method, except GET and HEAD of `/api/status` (the `athena status` probe and the broker
+/// quotes), `/api/derivs/*` (`scripts/derivs-market-check.py`) and `/api/fund/:symbol/export` (a download link, which cannot carry a header). Outside `/api/` there is no token to ask for.
+pub fn access(method: &Method, path: &str) -> Access {
+    if !path.starts_with("/api/") {
+        return Access::Public;
+    }
+    let export = path.strip_prefix("/api/fund/").and_then(|rest| rest.strip_suffix("/export")).is_some_and(|symbol| !symbol.is_empty() && !symbol.contains('/'));
+    if (method == Method::GET || method == Method::HEAD) && (path == "/api/status" || path.starts_with("/api/derivs/") || export) {
+        Access::Public
+    } else {
+        Access::Private
+    }
+}
+
+/// Every path needs a good Host: the page holds the launch token, and a host name rebound to 127.0.0.1 must not read it. `/ws` also needs a good Origin (browsers always send one for a
+/// WebSocket); `/api/*` accepts a good Origin or none (a same-origin GET carries none). A private route then needs the launch token.
 async fn guard(State(state): State<AppState>, request: Request, next: Next) -> Response {
     let path = request.uri().path().to_string();
+    let headers = request.headers();
+    if !host_ok(header(headers, "host"), state.port) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     if path == "/ws" || path.starts_with("/api/") {
-        let headers = request.headers();
         let origin = header(headers, "origin");
         let origin_fine = match origin {
             Some(_) => origin_ok(origin, state.port),
             // a same-origin GET carries no Origin; a request a web page makes to us from another site says so in Sec-Fetch-Site (a blind `<img src>` to a route that costs model credits)
             None => path != "/ws" && fetch_site_ok(header(headers, "sec-fetch-site")),
         };
-        if !origin_fine || !host_ok(header(headers, "host"), state.port) {
+        if !origin_fine {
             return StatusCode::FORBIDDEN.into_response();
         }
     }
+    if access(request.method(), &path) == Access::Private && !state.token.matches(header(headers, TOKEN_HEADER)) {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "launch token missing or wrong", "code": "token", "hint": "reload the page"}))).into_response();
+    }
     let mut response = next.run(request).await;
-    response.headers_mut().insert("content-security-policy", axum::http::HeaderValue::from_static("frame-ancestors 'none'"));
+    // the page sets its own, stricter policy
+    response.headers_mut().entry("content-security-policy").or_insert(axum::http::HeaderValue::from_static("frame-ancestors 'none'"));
     response.headers_mut().insert("x-content-type-options", axum::http::HeaderValue::from_static("nosniff"));
     response
+}
+
+/// The page with the launch token in one `<meta>` tag before the first `</head>`; `None` when it has no head to put it in.
+pub fn inject_token(html: &str, token: &LaunchToken) -> Option<String> {
+    let at = html.to_ascii_lowercase().find("</head>")?; // ASCII lowering keeps every byte where it was
+    Some(format!("{}<meta name=\"{TOKEN_META}\" content=\"{}\">{}", &html[..at], token.as_str(), &html[at..]))
+}
+
+/// The one `<style>` element made by a script: the chart library's rule for its attribution logo. `terminal/web/test/csp.test.ts` works the hash out from the installed library.
+const CHART_LOGO_STYLE: &str = "'sha256-3pRED1tOXas1FXFoPb9TGCjmYe9XQsmO9OV23khV2nY='";
+
+/// What the page may load and talk to. Its own files; its own socket; and any http or https address, because a price alert posts to the webhook the person typed. No script but the
+/// built one: no inline script, no `eval`; no inline style but the one named. `data:` images are the empty favicon.
+pub fn page_policy(port: u16) -> String {
+    format!("default-src 'self'; style-src 'self' {CHART_LOGO_STYLE}; script-src 'self'; connect-src 'self' ws://127.0.0.1:{port} ws://localhost:{port} http: https:; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+}
+
+/// Whether the page, which carries the token, may be given out: to a navigation, to a tool that is not a browser, and to this page's own requests. Another site's `fetch`, image or script
+/// tag says what it is in `Sec-Fetch-Mode`.
+pub fn page_request_ok(mode: Option<&str>, site: Option<&str>) -> bool {
+    matches!(mode, None | Some("navigate")) || matches!(site, Some("same-origin") | Some("none"))
+}
+
+/// `/` and `/index.html`: the built page, read on each request (so a rebuild shows), with this launch's token in it. Never cached: the next launch has another token.
+async fn index_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !page_request_ok(header(&headers, "sec-fetch-mode"), header(&headers, "sec-fetch-site")) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Ok(html) = tokio::fs::read_to_string(state.web_dir.join("index.html")).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match inject_token(&html, &state.token) {
+        Some(page) => (
+            [
+                ("content-type", "text/html; charset=utf-8".to_string()),
+                ("cache-control", "no-store".to_string()),
+                ("referrer-policy", "no-referrer".to_string()),
+                ("content-security-policy", page_policy(state.port)),
+                ("cross-origin-resource-policy", "same-origin".to_string()),
+                ("cross-origin-opener-policy", "same-origin".to_string()),
+            ],
+            page,
+        )
+            .into_response(),
+        None => (StatusCode::INTERNAL_SERVER_ERROR, "the page has no head element; rebuild it with npm --prefix terminal/web run build").into_response(),
+    }
 }
 
 fn status_json(status: &FeedStatus) -> serde_json::Value {
@@ -252,6 +336,12 @@ pub fn analyse_error_response(error: crate::analyse_worker::AnalyseError) -> Res
     use crate::analyse_worker::AnalyseError;
     match error {
         AnalyseError::BadQuery => StatusCode::BAD_REQUEST.into_response(),
+        AnalyseError::BacktestFailed(rows) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({"error": "no symbol could be backtested; each reason is under symbols", "symbols": rows.into_iter().map(|(symbol, error)| serde_json::json!({"symbol": symbol, "error": error})).collect::<Vec<_>>()})),
+        )
+            .into_response(),
+        AnalyseError::BadRequest(reason) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": reason}))).into_response(),
         AnalyseError::Unavailable => (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": "the analysis service did not answer; try again"}))).into_response(),
         AnalyseError::Failed(message) => (StatusCode::UNPROCESSABLE_ENTITY, Json(serde_json::json!({"error": message}))).into_response(),
         AnalyseError::Busy => (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "10")], Json(serde_json::json!({"error": "the analysis queue is full; try again shortly", "reason": "queue_full"}))).into_response(),
@@ -306,17 +396,35 @@ async fn api_work_resolve(State(state): State<AppState>, Json(body): Json<WorkRe
     }
 }
 
-#[derive(serde::Deserialize)]
-struct BacktestBody {
-    symbol: String,
-    /// The user's own strategy as a tree; absent for the built-in rules.
-    #[serde(default)]
-    strategy: Option<serde_json::Value>,
-}
-
-/// The built-in rules replayed over the symbol's history (up to eight years), each against buy and hold. Takes a few seconds to a minute.
-async fn api_backtest(State(state): State<AppState>, Json(body): Json<BacktestBody>) -> Response {
-    match state.analyse.backtest(&body.symbol, body.strategy).await {
+/// A backtest of one to ten symbols, optionally between two dates, each rule against buy and hold. The body is checked here (`backtest_request`) and again by the worker;
+/// a refusal is 400 with the reason. The job's deadline grows with the symbols (five minutes, a minute more each, at most fifteen) and the route is private.
+async fn api_backtest(State(state): State<AppState>, body: Result<Json<crate::analyse_worker::BacktestBody>, axum::extract::rejection::JsonRejection>) -> Response {
+    let body = match body {
+        Ok(Json(body)) => body,
+        Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return (StatusCode::PAYLOAD_TOO_LARGE, Json(serde_json::json!({"error": "the request is too large"}))).into_response();
+        }
+        Err(_) => return analyse_error_response(crate::analyse_worker::AnalyseError::BadRequest("the body must be JSON: symbols a list of tickers, dates written like 2024-01-31, the others text")),
+    };
+    let request = match crate::analyse_worker::backtest_request(body) {
+        Ok(request) => request,
+        Err(e) => return analyse_error_response(e),
+    };
+    // a saved strategy is looked up in the lists folder this terminal runs with, so the worker (which has no say in where that is) reads no file of its own
+    let request = if request.saved.is_some() {
+        let document = match state.lists.get(STRATEGIES) {
+            Ok(text) => Some(text),
+            Err(LayoutError::Missing) => None,
+            Err(_) => return analyse_error_response(crate::analyse_worker::AnalyseError::BadRequest("the saved strategies could not be read")),
+        };
+        match crate::analyse_worker::resolve_saved(request, document.as_deref()) {
+            Ok(request) => request,
+            Err(e) => return analyse_error_response(e),
+        }
+    } else {
+        request
+    };
+    match state.analyse.backtest(request).await {
         Ok(view) => Json(view).into_response(),
         Err(e) => analyse_error_response(e),
     }
@@ -393,10 +501,11 @@ struct QuotesQuery {
     tokens: Option<String>,
 }
 
-/// Live quotes for the contracts asked about (`tokens=NFO:123,MCX:45`). It marks them as wanted, so the stream subscribes them, and answers with what the stream has
+/// Live quotes for the contracts asked about (`tokens=NFO:123,MCX:45`). For a caller with the launch token it marks them as wanted, so the stream subscribes them; without it
+/// (the route is public) it only answers what is already held and changes nothing. It answers with what the stream has
 /// said so far (a contract it has not yet spoken about is simply absent: ask again in a moment). `live` says whether there is a stream at all; with none (the
 /// fake feed, or the broker not connected) it answers `live: false` and the page keeps its synthetic prices.
-async fn api_derivs_quotes(State(state): State<AppState>, Query(q): Query<QuotesQuery>) -> Response {
+async fn api_derivs_quotes(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<QuotesQuery>) -> Response {
     let keys = match crate::deriv_quotes::parse_keys(q.tokens.as_deref().unwrap_or("")) {
         Ok(k) => k,
         Err(why) => return (StatusCode::BAD_REQUEST, why).into_response(),
@@ -405,7 +514,10 @@ async fn api_derivs_quotes(State(state): State<AppState>, Query(q): Query<Quotes
     if !live {
         return Json(serde_json::json!({ "live": false, "quotes": [], "now": unix_ms() })).into_response();
     }
-    state.deriv_quotes.want(&keys, std::time::Instant::now());
+    // a subscription takes a place on the broker's stream, which any local program or page image could otherwise fill
+    if state.token.matches(header(&headers, TOKEN_HEADER)) {
+        state.deriv_quotes.want(&keys, std::time::Instant::now());
+    }
     // `now` is the server's own clock: the receipt times on the quotes are in it, so the page measures ages against it and not against a clock that may disagree
     Json(serde_json::json!({ "live": true, "quotes": state.deriv_quotes.get(&keys), "now": unix_ms() })).into_response()
 }
@@ -905,6 +1017,261 @@ async fn api_portfolio(State(state): State<AppState>) -> Response {
     }
 }
 
+/// The longest body a key is taken from.
+const KEY_BODY_MAX: usize = 4 * 1024;
+
+fn models_unavailable(reason: &str) -> Response {
+    (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error": "model settings could not be read now", "reason": reason}))).into_response()
+}
+
+fn models_store_fault(error: serde_json::Value, hint: serde_json::Value) -> Response {
+    (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": error, "hint": hint}))).into_response()
+}
+
+fn models_bad_request(error: serde_json::Value) -> Response {
+    (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": error}))).into_response()
+}
+
+/// How models are reached: which keys are set (never their values), the coding agents and the judge.
+async fn api_models_status(State(state): State<AppState>) -> Response {
+    use crate::models::Fault;
+    match state.models.status().await {
+        Ok(data) => Json(data).into_response(),
+        Err(Fault::Refused { error, hint }) => (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": error, "hint": hint}))).into_response(),
+        Err(Fault::Store { error, hint }) => models_store_fault(error, hint),
+        Err(Fault::Unavailable(reason)) => models_unavailable(reason),
+    }
+}
+
+/// Store one provider key. The body is read by hand: a JSON extractor's refusal quotes what it could not take, which here is a key.
+async fn models_key_put(State(state): State<AppState>, Path(provider): Path<String>, body: Bytes) -> Response {
+    use crate::models::{key_shape_ok, provider_ok, Fault};
+    if !provider_ok(&provider) {
+        return models_bad_request("unknown provider".into());
+    }
+    let body = serde_json::from_slice::<serde_json::Value>(&body).ok();
+    let Some(value) = body.as_ref().and_then(|b| b["value"].as_str()) else {
+        return models_bad_request("the body must be JSON with the key as the text field value".into());
+    };
+    if !key_shape_ok(value) {
+        return models_bad_request("a key is one word of 1 to 256 ASCII characters".into());
+    }
+    match state.models.set_key(provider, value.to_string()).await {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(Fault::Refused { error, .. }) => models_bad_request(error),
+        Err(Fault::Store { error, hint }) => models_store_fault(error, hint),
+        Err(Fault::Unavailable(reason)) => models_unavailable(reason),
+    }
+}
+
+async fn models_key_delete(State(state): State<AppState>, Path(provider): Path<String>) -> Response {
+    use crate::models::{provider_ok, Fault};
+    if !provider_ok(&provider) {
+        return models_bad_request("unknown provider".into());
+    }
+    match state.models.delete_key(provider).await {
+        Ok(data) => Json(data).into_response(),
+        Err(Fault::Refused { error, .. }) => models_bad_request(error),
+        Err(Fault::Store { error, hint }) => models_store_fault(error, hint),
+        Err(Fault::Unavailable(reason)) => models_unavailable(reason),
+    }
+}
+
+/// The longest body the chat and settings routes take (a message is at most 4000 characters, six bytes each as JSON escapes).
+const CHAT_BODY_MAX: usize = 64 * 1024;
+const SETTINGS_BODY_MAX: usize = 8 * 1024;
+
+fn chat_error(status: StatusCode, error: &str) -> Response {
+    (status, Json(serde_json::json!({"error": error}))).into_response()
+}
+
+/// The answer to a refused or unavailable helper operation of the chat. `bad` is the status for the helper's own refusal: 502 for a read, 400 for a change the caller asked for.
+fn chat_fault(fault: crate::models::Fault, bad: StatusCode) -> Response {
+    use crate::models::Fault;
+    match fault {
+        Fault::Refused { error, hint } => (bad, Json(serde_json::json!({"error": error, "hint": hint}))).into_response(),
+        Fault::Store { error, hint } => models_store_fault(error, hint),
+        Fault::Unavailable(reason) => (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error": "the chat could not be reached now", "reason": reason}))).into_response(),
+    }
+}
+
+/// A JSON object from a body read by hand: the refusal of a JSON extractor quotes what it could not take.
+fn json_object(body: &[u8]) -> Option<serde_json::Map<String, serde_json::Value>> {
+    match serde_json::from_slice::<serde_json::Value>(body).ok()? {
+        serde_json::Value::Object(map) => Some(map),
+        _ => None,
+    }
+}
+
+async fn chat_started(state: &AppState, request: crate::chat_job::ChatRequest) -> Response {
+    use crate::chat_job::StartError;
+    match state.chat.start(request) {
+        Ok(job) => (StatusCode::ACCEPTED, Json(serde_json::json!({"job": job}))).into_response(),
+        Err(StartError::BadRequest) => chat_error(StatusCode::BAD_REQUEST, "that is not a request the chat can take"),
+        Err(StartError::Busy(job)) => (StatusCode::CONFLICT, Json(serde_json::json!({"error": "a turn is running", "job": job}))).into_response(),
+        Err(StartError::Clearing) => chat_error(StatusCode::CONFLICT, "the chat is being cleared; send again when it has finished"),
+    }
+}
+
+async fn chat_post(State(state): State<AppState>, body: Bytes) -> Response {
+    let Some(text) = json_object(&body).and_then(|m| m.get("text").and_then(|t| t.as_str().map(str::to_string))) else {
+        return chat_error(StatusCode::BAD_REQUEST, "the body must be JSON with the message as the text field");
+    };
+    chat_started(&state, crate::chat_job::ChatRequest::Message(text)).await
+}
+
+async fn chat_confirm(State(state): State<AppState>, body: Bytes) -> Response {
+    let map = json_object(&body);
+    let field = |name: &str| map.as_ref().and_then(|m| m.get(name)).and_then(|v| v.as_str()).map(str::to_string);
+    let (Some(action), Some(decision)) = (field("action"), field("decision")) else { return chat_error(StatusCode::BAD_REQUEST, "the body must be JSON with action and decision") };
+    if !crate::chat_job::action_ok(&action) || !matches!(decision.as_str(), "run" | "dismiss") {
+        return chat_error(StatusCode::BAD_REQUEST, "an action is 16 lowercase hex characters and a decision is run or dismiss");
+    }
+    chat_started(&state, crate::chat_job::ChatRequest::Confirm { action, run: decision == "run" }).await
+}
+
+async fn chat_job_status(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(state.chat.status())
+}
+
+async fn chat_history_get(State(state): State<AppState>) -> Response {
+    match state.models.ask(HelperOp::ChatHistory, Vec::new()).await {
+        Ok(data) => Json(data).into_response(),
+        Err(fault) => chat_fault(fault, StatusCode::BAD_GATEWAY),
+    }
+}
+
+async fn chat_history_delete(State(state): State<AppState>) -> Response {
+    // held for the whole clear: no turn starts under it, and the last turn's reply is forgotten once it worked
+    let hold = match state.chat.begin_clear() {
+        Ok(hold) => hold,
+        Err(job) => return (StatusCode::CONFLICT, Json(serde_json::json!({"error": "a turn is running; clear the chat when it has finished", "job": job}))).into_response(),
+    };
+    match state.models.ask(HelperOp::ChatClear, Vec::new()).await {
+        Ok(data) => {
+            hold.cleared();
+            Json(data).into_response()
+        }
+        Err(fault) => chat_fault(fault, StatusCode::BAD_REQUEST),
+    }
+}
+
+async fn chat_settings_get(State(state): State<AppState>) -> Response {
+    match state.models.ask(HelperOp::ChatSettingsGet, Vec::new()).await {
+        Ok(data) => Json(data).into_response(),
+        Err(fault) => chat_fault(fault, StatusCode::BAD_GATEWAY),
+    }
+}
+
+async fn chat_settings_put(State(state): State<AppState>, body: Bytes) -> Response {
+    let map = json_object(&body);
+    let flag = |name: &str| map.as_ref().and_then(|m| m.get(name)).map(|v| v.as_bool());
+    let word = |b: bool| if b { "true" } else { "false" };
+    let Some(Some(broker)) = flag("broker_tools") else { return chat_error(StatusCode::BAD_REQUEST, "broker_tools must be true or false") };
+    let mut args = vec![format!("broker_tools={}", word(broker))];
+    match flag("allow_free_private") {
+        None => {}
+        Some(Some(free)) => args.push(format!("allow_free_private={}", word(free))),
+        Some(None) => return chat_error(StatusCode::BAD_REQUEST, "allow_free_private must be true or false"),
+    }
+    match state.models.ask(HelperOp::ChatSettingsSet, args).await {
+        Ok(data) => Json(data).into_response(),
+        Err(fault) => chat_fault(fault, StatusCode::BAD_REQUEST),
+    }
+}
+
+/// The helper's `name=value` words for a model settings body, or why the body is refused. Every name is checked against the fixed lists here, so nothing else reaches the helper.
+fn models_settings_args(body: &[u8]) -> Result<Vec<String>, &'static str> {
+    use crate::models::{agent_ok, provider_ok};
+    const SHAPE: &str = "the body must be JSON with enabled (names to true or false), order (provider names), agent (a name or null) and judge_other_family";
+    let map = json_object(body).ok_or(SHAPE)?;
+    let enabled = map.get("enabled").and_then(|v| v.as_object()).ok_or(SHAPE)?;
+    let order = map.get("order").and_then(|v| v.as_array()).ok_or(SHAPE)?;
+    let judge = map.get("judge_other_family").and_then(|v| v.as_bool()).ok_or(SHAPE)?;
+    let acknowledged = match map.get("acknowledged") {
+        None => false,
+        Some(v) => v.as_bool().ok_or(SHAPE)?,
+    };
+    let mut args = Vec::new();
+    for (name, on) in enabled {
+        if !(provider_ok(name) || agent_ok(name)) {
+            return Err("unknown provider or agent");
+        }
+        args.push(format!("{}={name}", if on.as_bool().ok_or(SHAPE)? { "enable" } else { "disable" }));
+    }
+    let mut ranked: Vec<&str> = Vec::new();
+    for name in order {
+        match name.as_str() {
+            Some(n) if provider_ok(n) && !ranked.contains(&n) => ranked.push(n),
+            _ => return Err("unknown provider or agent"),
+        }
+    }
+    args.push(format!("order={}", ranked.join(",")));
+    args.push(match map.get("agent") {
+        Some(serde_json::Value::Null) => "agent=none".to_string(),
+        Some(serde_json::Value::String(n)) if agent_ok(n) => format!("agent={n}"),
+        _ => return Err("unknown provider or agent"),
+    });
+    args.push(format!("judge_other_family={judge}"));
+    if acknowledged {
+        args.push("acknowledged=true".into());
+    }
+    Ok(args)
+}
+
+async fn models_settings_put(State(state): State<AppState>, body: Bytes) -> Response {
+    let args = match models_settings_args(&body) {
+        Ok(args) => args,
+        Err(error) => return models_bad_request(error.into()),
+    };
+    match state.models.ask(HelperOp::ModelsSettingsSave, args).await {
+        Ok(data) => Json(data).into_response(),
+        Err(fault) => chat_fault(fault, StatusCode::BAD_REQUEST),
+    }
+}
+
+async fn models_check_post(State(state): State<AppState>, body: Bytes) -> Response {
+    use crate::models::CheckStart;
+    let map = json_object(&body);
+    let Some(agent) = map.as_ref().and_then(|m| m.get("agent").and_then(|a| a.as_str().map(str::to_string))) else { return models_bad_request("the body must be JSON with the agent".into()) };
+    if !crate::models::agent_ok(&agent) {
+        return models_bad_request("unknown agent".into());
+    }
+    let acknowledged = match map.as_ref().and_then(|m| m.get("acknowledged")) {
+        None => false,
+        Some(v) => match v.as_bool() {
+            Some(b) => b,
+            None => return models_bad_request("acknowledged must be true or false".into()),
+        },
+    };
+    // a check sends a prompt on the person's own subscription: it needs the vendor-terms warning accepted, unless the agent is already switched on (it was accepted then). Checked here, not only by the page.
+    if !acknowledged {
+        let on = match state.models.status().await {
+            Ok(data) => data["agents"].as_array().is_some_and(|rows| rows.iter().any(|r| r["name"] == agent.as_str() && r["enabled"] == true)),
+            Err(fault) => return chat_fault(fault, StatusCode::BAD_GATEWAY),
+        };
+        if !on {
+            return models_bad_request("accept the vendor-terms warning before a check: it sends one prompt on your own subscription (send acknowledged=true)".into());
+        }
+    }
+    match state.models_check.start(&agent) {
+        Ok(()) => (StatusCode::ACCEPTED, Json(state.models_check.status())).into_response(),
+        Err(CheckStart::BadRequest) => models_bad_request("unknown agent".into()),
+        Err(CheckStart::Busy(running)) => (StatusCode::CONFLICT, Json(serde_json::json!({"error": "a check is running", "agent": running}))).into_response(),
+    }
+}
+
+async fn models_check_get(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(state.models_check.status())
+}
+
+async fn api_setup(State(state): State<AppState>) -> Response {
+    match state.models.ask(HelperOp::SetupStatus, Vec::new()).await {
+        Ok(data) => Json(data).into_response(),
+        Err(fault) => chat_fault(fault, StatusCode::BAD_GATEWAY),
+    }
+}
+
 async fn ws_upgrade(State(state): State<AppState>, upgrade: WebSocketUpgrade) -> Response {
     upgrade.on_upgrade(move |socket| client_loop(socket, state))
 }
@@ -981,6 +1348,8 @@ async fn client_loop(mut socket: WebSocket, state: AppState) {
 
 pub fn router(state: AppState) -> Router {
     Router::new()
+        .route("/", get(index_page))
+        .route("/index.html", get(index_page))
         .route("/ws", get(ws_upgrade))
         .route("/api/status", get(api_status))
         .route("/api/jobs", get(api_jobs))
@@ -1008,7 +1377,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/pyind/run", axum::routing::post(pyind_run).layer(axum::extract::DefaultBodyLimit::max(crate::pyind::MAX_BODY + 64 * 1024)))
         .route("/api/drawings/:symbol", get(drawings_get).put(drawings_put))
         .route("/api/analyse", axum::routing::post(api_analyse))
-        .route("/api/backtest", axum::routing::post(api_backtest))
+        .route("/api/backtest", axum::routing::post(api_backtest).layer(axum::extract::DefaultBodyLimit::max(crate::analyse_worker::MAX_STRATEGY_BYTES + 16 * 1024)))
         .route("/api/work", get(api_work))
         .route("/api/work/resolve", axum::routing::post(api_work_resolve))
         .route("/api/fund-status", get(api_fund_status))
@@ -1018,6 +1387,16 @@ pub fn router(state: AppState) -> Router {
         .route("/api/valuation/:symbol", get(api_valuation))
         .route("/api/flow/board", get(api_flow_board))
         .route("/api/portfolio", get(api_portfolio))
+        .route("/api/models/status", get(api_models_status))
+        .route("/api/models/keys/:provider", axum::routing::put(models_key_put).delete(models_key_delete).layer(axum::extract::DefaultBodyLimit::max(KEY_BODY_MAX)))
+        .route("/api/models/settings", axum::routing::put(models_settings_put).layer(axum::extract::DefaultBodyLimit::max(SETTINGS_BODY_MAX)))
+        .route("/api/models/check", get(models_check_get).post(models_check_post).layer(axum::extract::DefaultBodyLimit::max(SETTINGS_BODY_MAX)))
+        .route("/api/setup", get(api_setup))
+        .route("/api/chat", axum::routing::post(chat_post).layer(axum::extract::DefaultBodyLimit::max(CHAT_BODY_MAX)))
+        .route("/api/chat/job", get(chat_job_status))
+        .route("/api/chat/confirm", axum::routing::post(chat_confirm).layer(axum::extract::DefaultBodyLimit::max(SETTINGS_BODY_MAX)))
+        .route("/api/chat/history", get(chat_history_get).delete(chat_history_delete))
+        .route("/api/chat/settings", get(chat_settings_get).put(chat_settings_put).layer(axum::extract::DefaultBodyLimit::max(SETTINGS_BODY_MAX)))
         .route("/api/chart/explain", axum::routing::post(api_chart_explain))
         .route("/api/sentiment/:symbol", get(api_sentiment))
         .route("/api/ipo", get(api_ipo))
@@ -1072,6 +1451,23 @@ mod tests {
         assert!(!host_ok(None, 8700));
     }
 
+    const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    const PAGE: &str = "<!doctype html><html><head><title>t</title></head><body>page</body></html>";
+
+    fn with_token(r: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        r.header(TOKEN_HEADER, TEST_TOKEN)
+    }
+
+    fn token_headers() -> HeaderMap {
+        HeaderMap::from_iter([(axum::http::HeaderName::from_static(TOKEN_HEADER), axum::http::HeaderValue::from_static(TEST_TOKEN))])
+    }
+
+    /// The page's own client: every request carries the token.
+    fn client() -> reqwest::Client {
+        reqwest::Client::builder().default_headers(token_headers()).build().unwrap()
+    }
+
     async fn start() -> (u16, AppState, CancellationToken) {
         start_with(false).await
     }
@@ -1093,16 +1489,26 @@ mod tests {
     async fn start_full(warehouse: PathBuf, live_derivs: bool, adjust: crate::bars::AdjustFetcher, analyse: Arc<crate::analyse_worker::AnalyseWorker>) -> (u16, AppState, CancellationToken) {
         // the portfolio's helper is one that cannot start, unless a test says otherwise (`start_portfolio`)
         let portfolio = crate::portfolio::PortfolioCache::new(Arc::new(|| Box::pin(async { crate::helper::HelperResult::Failed("start_failed") })));
-        start_all(warehouse, live_derivs, adjust, analyse, portfolio).await
+        start_all(warehouse, live_derivs, adjust, analyse, portfolio, no_models()).await
+    }
+
+    /// Model settings whose helper cannot start, for the tests that do not ask for them.
+    fn no_models() -> Arc<crate::models::ModelsAdmin> {
+        crate::models::ModelsAdmin::new(Arc::new(|_op, _args| Box::pin(async { HelperResult::Failed("start_failed") })))
     }
 
     /// As `start`, with the function that stands in for the portfolio helper (its answer, and how often it is asked, are the test's to see).
     async fn start_portfolio(source: crate::portfolio::PortfolioSource) -> (u16, AppState, CancellationToken) {
         let adjust: crate::bars::AdjustFetcher = Arc::new(|_s| Box::pin(async { None }));
-        start_all(PathBuf::from("no/such.duckdb"), false, adjust, Arc::new(crate::analyse_worker::AnalyseWorker::new(vec!["no-such-program-xyz".into()])), crate::portfolio::PortfolioCache::new(source)).await
+        start_all(PathBuf::from("no/such.duckdb"), false, adjust, Arc::new(crate::analyse_worker::AnalyseWorker::new(vec!["no-such-program-xyz".into()])), crate::portfolio::PortfolioCache::new(source), no_models()).await
     }
 
-    async fn start_all(warehouse: PathBuf, live_derivs: bool, adjust: crate::bars::AdjustFetcher, analyse: Arc<crate::analyse_worker::AnalyseWorker>, portfolio: Arc<crate::portfolio::PortfolioCache>) -> (u16, AppState, CancellationToken) {
+    async fn start_all(warehouse: PathBuf, live_derivs: bool, adjust: crate::bars::AdjustFetcher, analyse: Arc<crate::analyse_worker::AnalyseWorker>, portfolio: Arc<crate::portfolio::PortfolioCache>, models: Arc<crate::models::ModelsAdmin>) -> (u16, AppState, CancellationToken) {
+        start_parts(warehouse, live_derivs, adjust, analyse, portfolio, models, None, None).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_parts(warehouse: PathBuf, live_derivs: bool, adjust: crate::bars::AdjustFetcher, analyse: Arc<crate::analyse_worker::AnalyseWorker>, portfolio: Arc<crate::portfolio::PortfolioCache>, models: Arc<crate::models::ModelsAdmin>, chat: Option<Arc<crate::chat_job::ChatJobs>>, check: Option<Arc<crate::models::ModelsCheck>>) -> (u16, AppState, CancellationToken) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (status, _rx) = watch::channel(FeedStatus::On);
@@ -1113,7 +1519,10 @@ mod tests {
         let work = Arc::new(crate::bounded::WorkRegistry::new());
         work.register(analyse.pool_view());
         let fundamentals = Arc::new(FundamentalsJobs::new(vec!["no-such-program-xyz".into()], vec!["no-such-program-xyz".into()], PathBuf::from("no/such.duckdb"), PathBuf::from("no/such-f.duckdb")));
-        let state = AppState { hub: Hub::new(), status, port, web_dir: std::env::temp_dir(), bars, layouts, verdicts, analyse, work, fundamentals, flow_board: Arc::new(crate::flow_board::FlowBoard::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such-derivs.duckdb"))), chart_explain: Arc::new(crate::chart_explain::ChartExplain::new(vec!["no-such-program-xyz".into()])), sentiment: Arc::new(crate::sentiment::SentimentJobs::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such.duckdb"))), ipo: Arc::new(crate::ipo::IpoJobs::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such.duckdb"))), forensic: crate::forensic_job::ForensicJobs::new(Arc::new(|_u, _c, _k| tokio::process::Command::new("no-such-program-xyz"))), indices: crate::indices::IndexStore::new(), search: Arc::new(crate::search::SearchCache::new(PathBuf::from("no/such.duckdb"))), fund_fetch: crate::fund_fetch::FundFetch::new(Arc::new(|_m, _s| tokio::process::Command::new("no-such-program-xyz"))), lists: Arc::new(LayoutStore::new(std::env::temp_dir().join(format!("athena-srv-lists-{port}")))), pyind: crate::pyind::PyInd::new("no-such-python", std::path::Path::new("no/such/runner.py"), &std::env::temp_dir().join(format!("athena-srv-ind-{port}"))), derivs: crate::derivs::DerivsStore::new(), deriv_quotes: crate::deriv_quotes::DerivQuotes::new(), live_derivs, portfolio };
+        let web_dir = std::env::temp_dir().join(format!("athena-srv-web-{port}"));
+        std::fs::create_dir_all(&web_dir).unwrap();
+        std::fs::write(web_dir.join("index.html"), PAGE).unwrap();
+        let state = AppState { hub: Hub::new(), status, port, web_dir, bars, layouts, verdicts, analyse, work, fundamentals, flow_board: Arc::new(crate::flow_board::FlowBoard::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such-derivs.duckdb"))), chart_explain: Arc::new(crate::chart_explain::ChartExplain::new(vec!["no-such-program-xyz".into()])), sentiment: Arc::new(crate::sentiment::SentimentJobs::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such.duckdb"))), ipo: Arc::new(crate::ipo::IpoJobs::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such.duckdb"))), forensic: crate::forensic_job::ForensicJobs::new(Arc::new(|_u, _c, _k| tokio::process::Command::new("no-such-program-xyz"))), indices: crate::indices::IndexStore::new(), search: Arc::new(crate::search::SearchCache::new(PathBuf::from("no/such.duckdb"))), fund_fetch: crate::fund_fetch::FundFetch::new(Arc::new(|_m, _s| tokio::process::Command::new("no-such-program-xyz"))), lists: Arc::new(LayoutStore::new(std::env::temp_dir().join(format!("athena-srv-lists-{port}")))), pyind: crate::pyind::PyInd::new("no-such-python", std::path::Path::new("no/such/runner.py"), &std::env::temp_dir().join(format!("athena-srv-ind-{port}"))), derivs: crate::derivs::DerivsStore::new(), deriv_quotes: crate::deriv_quotes::DerivQuotes::new(), live_derivs, portfolio, models, chat: chat.unwrap_or_else(|| crate::chat_job::ChatJobs::new(Arc::new(|| tokio::process::Command::new("no-such-program-xyz")))), models_check: check.unwrap_or_else(|| crate::models::ModelsCheck::new(Arc::new(|_| tokio::process::Command::new("no-such-program-xyz")))), token: Arc::new(LaunchToken::fixed(TEST_TOKEN)) };
         let stop = CancellationToken::new();
         tokio::spawn(run_fake(state.hub.clone(), stop.clone()));
         let app = router(state.clone());
@@ -1171,7 +1580,7 @@ mod tests {
     #[tokio::test]
     async fn layouts_save_list_load_and_delete_over_http() {
         let (port, _state, stop) = start().await;
-        let client = reqwest::Client::new();
+        let client = client();
         let origin = format!("http://127.0.0.1:{port}");
         let base = format!("http://127.0.0.1:{port}/api/layouts");
         let put = client.put(format!("{base}/Mine-1")).header("Origin", &origin).body(r#"{"version":1}"#).send().await.unwrap();
@@ -1207,7 +1616,7 @@ mod tests {
     async fn the_work_route_lists_each_pool_with_its_recent_jobs_and_their_queue_wait_and_running_time() {
         let (port, _state, stop) = start().await;
         let origin = format!("http://127.0.0.1:{port}");
-        let r = reqwest::Client::new().post(format!("http://127.0.0.1:{port}/api/analyse")).header("Origin", &origin).json(&serde_json::json!({"query": "TCS"})).send().await.unwrap();
+        let r = client().post(format!("http://127.0.0.1:{port}/api/analyse")).header("Origin", &origin).json(&serde_json::json!({"query": "TCS"})).send().await.unwrap();
         assert_eq!(r.status(), 502, "the stand-in worker cannot start");
         let work = get_json(port, "/api/work").await;
         let pool = work["pools"].as_array().unwrap().iter().find(|p| p["pool"] == "analyse").cloned().expect("the analyse pool is listed");
@@ -1222,7 +1631,7 @@ mod tests {
     #[tokio::test]
     async fn resolving_a_job_that_holds_no_worker_is_refused_and_a_bad_request_or_origin_is_too() {
         let (port, _state, stop) = start().await;
-        let client = reqwest::Client::new();
+        let client = client();
         let origin = format!("http://127.0.0.1:{port}");
         let url = format!("http://127.0.0.1:{port}/api/work/resolve");
         let post = |body: serde_json::Value, origin: String| { let (c, u) = (client.clone(), url.clone()); async move { c.post(u).header("Origin", origin).json(&body).send().await.unwrap().status() } };
@@ -1235,7 +1644,7 @@ mod tests {
 
     async fn get_json(port: u16, path_and_query: &str) -> serde_json::Value {
         let origin = format!("http://127.0.0.1:{port}");
-        let r = reqwest::Client::new().get(format!("http://127.0.0.1:{port}{path_and_query}")).header("Origin", origin).send().await.unwrap();
+        let r = client().get(format!("http://127.0.0.1:{port}{path_and_query}")).header("Origin", origin).send().await.unwrap();
         assert_eq!(r.status(), 200, "{path_and_query}");
         r.json().await.unwrap()
     }
@@ -1316,7 +1725,7 @@ mod tests {
         assert_eq!(entry["data_as_of"], "2026-11-13");
         assert!(s["mixed_generations"].is_boolean() && s["window_seconds"].is_u64() && s["recent_generations"].is_array());
         // a request from another site is refused like every other API request
-        let refused = reqwest::Client::new().get(format!("http://127.0.0.1:{port}/api/data-source")).header("Origin", "http://evil.test").send().await.unwrap();
+        let refused = client().get(format!("http://127.0.0.1:{port}/api/data-source")).header("Origin", "http://evil.test").send().await.unwrap();
         assert_eq!(refused.status(), 403);
         stop.cancel();
         std::fs::remove_dir_all(&dir).ok();
@@ -1419,7 +1828,7 @@ mod tests {
     #[tokio::test]
     async fn watchlists_are_one_document_saved_and_loaded_over_http() {
         let (port, _state, stop) = start().await;
-        let client = reqwest::Client::new();
+        let client = client();
         let origin = format!("http://127.0.0.1:{port}");
         let url = format!("http://127.0.0.1:{port}/api/watchlists");
         assert_eq!(client.get(&url).header("Origin", &origin).send().await.unwrap().status(), 204);
@@ -1436,7 +1845,7 @@ mod tests {
     #[tokio::test]
     async fn saved_screens_are_one_document_saved_and_loaded_over_http_apart_from_the_watchlists() {
         let (port, _state, stop) = start().await;
-        let client = reqwest::Client::new();
+        let client = client();
         let origin = format!("http://127.0.0.1:{port}");
         let url = format!("http://127.0.0.1:{port}/api/screens");
         assert_eq!(client.get(&url).header("Origin", &origin).send().await.unwrap().status(), 204);
@@ -1454,7 +1863,7 @@ mod tests {
     #[tokio::test]
     async fn saved_formulas_are_one_document_apart_from_the_screens_and_the_watchlists() {
         let (port, _state, stop) = start().await;
-        let client = reqwest::Client::new();
+        let client = client();
         let origin = format!("http://127.0.0.1:{port}");
         let url = format!("http://127.0.0.1:{port}/api/formulas");
         assert_eq!(client.get(&url).header("Origin", &origin).send().await.unwrap().status(), 204);
@@ -1470,7 +1879,7 @@ mod tests {
     #[tokio::test]
     async fn saved_strategies_are_one_document_apart_from_the_formulas() {
         let (port, _state, stop) = start().await;
-        let client = reqwest::Client::new();
+        let client = client();
         let origin = format!("http://127.0.0.1:{port}");
         let url = format!("http://127.0.0.1:{port}/api/strategies");
         assert_eq!(client.get(&url).header("Origin", &origin).send().await.unwrap().status(), 204);
@@ -1485,7 +1894,7 @@ mod tests {
     #[tokio::test]
     async fn the_indicator_routes_refuse_a_foreign_page_a_file_not_switched_on_and_a_bad_name() {
         let (port, _state, stop) = start().await;
-        let client = reqwest::Client::new();
+        let client = client();
         let origin = format!("http://127.0.0.1:{port}");
         let base = format!("http://127.0.0.1:{port}/api/pyind");
         let sha = "a".repeat(64);
@@ -1525,7 +1934,7 @@ mod tests {
     #[tokio::test]
     async fn drawings_are_one_document_per_symbol_saved_and_loaded_over_http() {
         let (port, _state, stop) = start().await;
-        let client = reqwest::Client::new();
+        let client = client();
         let origin = format!("http://127.0.0.1:{port}");
         let url = |s: &str| format!("http://127.0.0.1:{port}/api/drawings/{s}");
         assert_eq!(client.get(url("SBIN")).header("Origin", &origin).send().await.unwrap().status(), 204);
@@ -1547,7 +1956,7 @@ mod tests {
     #[tokio::test]
     async fn the_notebook_is_one_document_saved_and_loaded_over_http() {
         let (port, _state, stop) = start().await;
-        let client = reqwest::Client::new();
+        let client = client();
         let origin = format!("http://127.0.0.1:{port}");
         let url = format!("http://127.0.0.1:{port}/api/notebook");
         assert_eq!(client.get(&url).header("Origin", &origin).send().await.unwrap().status(), 204); // none written yet is not an error
@@ -1565,7 +1974,7 @@ mod tests {
     #[tokio::test]
     async fn a_company_fetch_is_started_by_post_and_reports_its_state() {
         let (port, _state, stop) = start().await;
-        let client = reqwest::Client::new();
+        let client = client();
         let origin = format!("http://127.0.0.1:{port}");
         let base = format!("http://127.0.0.1:{port}/api/fund-fetch");
         let idle: serde_json::Value = client.get(&base).send().await.unwrap().json().await.unwrap();
@@ -1589,7 +1998,7 @@ mod tests {
     #[tokio::test]
     async fn search_refuses_an_over_long_query_and_says_so_when_there_is_no_warehouse() {
         let (port, _state, stop) = start().await;
-        let client = reqwest::Client::new();
+        let client = client();
         let base = format!("http://127.0.0.1:{port}/api/search");
         assert_eq!(client.get(format!("{base}?q={}", "a".repeat(80))).send().await.unwrap().status(), 400);
         assert_eq!(client.get(format!("{base}?q=tata")).send().await.unwrap().status(), 503); // the test has no warehouse
@@ -1599,7 +2008,7 @@ mod tests {
     #[tokio::test]
     async fn indices_are_unavailable_until_a_snapshot_exists_and_then_served() {
         let (port, state, stop) = start().await;
-        let client = reqwest::Client::new();
+        let client = client();
         let url = format!("http://127.0.0.1:{port}/api/indices");
         assert_eq!(client.get(&url).send().await.unwrap().status(), 503);
         state.indices.set(crate::indices::Snapshot { as_of: "16-Oct-2026 15:30".into(), rows: vec![] });
@@ -1611,7 +2020,7 @@ mod tests {
     #[tokio::test]
     async fn analysis_and_verdict_routes_validate_and_report() {
         let (port, _state, stop) = start().await;
-        let client = reqwest::Client::new();
+        let client = client();
         let origin = format!("http://127.0.0.1:{port}");
         let base = format!("http://127.0.0.1:{port}/api");
         assert_eq!(client.get(format!("{base}/analysis?symbol=a;b")).send().await.unwrap().status(), 400);
@@ -1627,7 +2036,7 @@ mod tests {
     #[tokio::test]
     async fn raw_bars_are_asked_for_with_adj_zero_and_say_so() {
         let (port, _state, stop) = start().await;
-        let client = reqwest::Client::new();
+        let client = client();
         let base = format!("http://127.0.0.1:{port}/api/bars?symbol=SBIN&tf=1D");
         let raw: serde_json::Value = client.get(format!("{base}&adj=0")).send().await.unwrap().json().await.unwrap();
         assert_eq!(raw["source"], "warehouse, raw"); // no warehouse in this test, so no bars, but the raw path was taken
@@ -1639,7 +2048,7 @@ mod tests {
     #[tokio::test]
     async fn the_calendar_route_refuses_bad_dates_and_reports_a_missing_warehouse() {
         let (port, _state, stop) = start().await;
-        let client = reqwest::Client::new();
+        let client = client();
         let base = format!("http://127.0.0.1:{port}/api/calendar");
         assert_eq!(client.get(format!("{base}?from=2026-13-01&to=2026-12-01")).send().await.unwrap().status(), 400);
         assert_eq!(client.get(format!("{base}?from=2026-10-20&to=2026-10-19")).send().await.unwrap().status(), 400);
@@ -1652,7 +2061,7 @@ mod tests {
     #[tokio::test]
     async fn the_derivatives_routes_wait_for_the_list_then_answer_and_refuse_bad_input() {
         let (port, state, stop) = start().await;
-        let client = reqwest::Client::new();
+        let client = client();
         let base = format!("http://127.0.0.1:{port}/api/derivs");
         assert_eq!(client.get(format!("{base}/underlyings")).send().await.unwrap().status(), 503); // still loading
         let rows = serde_json::json!([
@@ -1691,7 +2100,7 @@ mod tests {
     async fn the_derivative_quotes_route_says_when_there_is_no_stream_and_otherwise_marks_contracts_wanted_and_answers_what_the_stream_said() {
         // no broker stream (the fake feed): live false, nothing marked wanted
         let (port, state, stop) = start().await;
-        let client = reqwest::Client::new();
+        let client = client();
         let base = format!("http://127.0.0.1:{port}/api/derivs/quotes");
         let body: serde_json::Value = client.get(format!("{base}?tokens=NFO:777")).send().await.unwrap().json().await.unwrap();
         assert_eq!(body["live"], false);
@@ -1721,7 +2130,7 @@ mod tests {
     #[tokio::test]
     async fn the_derivative_quotes_route_carries_the_receipt_book_and_trade_times_and_the_servers_clock_and_does_not_make_a_repeat_newer() {
         let (port, state, stop) = start_with(true).await;
-        let client = reqwest::Client::new();
+        let client = client();
         let base = format!("http://127.0.0.1:{port}/api/derivs/quotes");
         let body: serde_json::Value = client.get(format!("{base}?tokens=NFO:778")).send().await.unwrap().json().await.unwrap();
         assert!(body["now"].as_i64().unwrap() > 1_700_000_000_000, "the server's own clock, so the page can measure ages in it: {body}");
@@ -1740,7 +2149,7 @@ mod tests {
         use crate::angel::decode::{decode, test_packet_on, with_sequence, with_trade_time};
         use crate::deriv_quotes::DerivQuote;
         let (port, state, stop) = start_with(true).await;
-        let client = reqwest::Client::new();
+        let client = client();
         let base = format!("http://127.0.0.1:{port}/api/derivs/quotes");
         let _ = client.get(format!("{base}?tokens=NFO:779")).send().await.unwrap(); // marks the contract wanted
         let packet = |ms: i64, trade_raw: i64, seq: i64, last: i64| {
@@ -1759,6 +2168,80 @@ mod tests {
         let q = &body["quotes"][0];
         assert!(q["lt"].is_null(), "{q}");
         assert_eq!(q["tf"], serde_json::json!([{"f": "lt", "v": 5, "why": "implausible"}]));
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn the_derivative_quotes_route_without_the_token_answers_what_is_held_and_marks_nothing() {
+        let (port, state, stop) = start_with(true).await;
+        let url = format!("http://127.0.0.1:{port}/api/derivs/quotes?tokens=NFO:780,MCX:5");
+        let tick = crate::angel::decode::decode(&crate::angel::decode::test_packet_on(2, "780", 1_760_000_000_000, 12_345, 9_000, &[(1, 650, 12_340), (0, 130, 12_350)], 1_000, 0.0)).unwrap();
+        let held = (2u8, "780".to_string());
+        // some page asked for this one nearly `WANTED_FOR` ago, and the stream answered
+        let asked = std::time::Instant::now();
+        state.deriv_quotes.want(std::slice::from_ref(&held), asked);
+        state.deriv_quotes.update(2, crate::deriv_quotes::DerivQuote::from_tick("NFO", 2, &tick));
+        let plain = reqwest::Client::new();
+        for request in [plain.get(&url), plain.get(&url).header(TOKEN_HEADER, "wrong"), plain.head(&url)] {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert_eq!(request.send().await.unwrap().status(), 200);
+        }
+        // judged just past the first ask's end: a contract added or renewed since would still be there
+        assert_eq!(state.deriv_quotes.wanted(asked), std::collections::HashSet::from([held]), "nothing is added for a caller without the token");
+        let body: serde_json::Value = plain.get(&url).send().await.unwrap().json().await.unwrap();
+        assert_eq!((body["live"].as_bool(), body["quotes"].as_array().map(Vec::len), body["quotes"][0]["token"].as_str()), (Some(true), Some(1), Some("780")), "what is held is still answered: {body}");
+        let renewed = asked + crate::deriv_quotes::WANTED_FOR + Duration::from_millis(10);
+        assert!(state.deriv_quotes.wanted(renewed).is_empty(), "nor renewed");
+        with_token(plain.get(&url)).send().await.unwrap();
+        assert_eq!(state.deriv_quotes.wanted(std::time::Instant::now()).len(), 2);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn the_page_is_refused_to_a_fetch_or_an_embed_that_is_not_the_pages_own() {
+        let (port, state, stop) = start().await;
+        for path in ["/", "/index.html"] {
+            let ask = |mode: Option<&'static str>, site: Option<&'static str>| {
+                let mut r = reqwest::Client::new().get(format!("http://127.0.0.1:{port}{path}"));
+                for (name, value) in [("sec-fetch-mode", mode), ("sec-fetch-site", site)] {
+                    if let Some(v) = value {
+                        r = r.header(name, v);
+                    }
+                }
+                r.send()
+            };
+            for (mode, site) in [(Some("no-cors"), Some("cross-site")), (Some("cors"), Some("same-site")), (Some("no-cors"), None), (Some("websocket"), Some("cross-site"))] {
+                let r = ask(mode, site).await.unwrap();
+                assert_eq!(r.status(), 403, "{path} {mode:?} {site:?}");
+                assert!(!r.text().await.unwrap().contains(state.token.as_str()), "{path} {mode:?} {site:?}");
+            }
+            for (mode, site) in [(None, None), (Some("navigate"), Some("cross-site")), (Some("navigate"), Some("none")), (Some("cors"), Some("same-origin")), (Some("no-cors"), Some("none")), (None, Some("cross-site"))] {
+                assert_eq!(ask(mode, site).await.unwrap().status(), 200, "{path} {mode:?} {site:?}");
+            }
+        }
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn the_page_has_a_strict_content_security_policy_and_keeps_to_its_own_origin() {
+        let (port, _state, stop) = start().await;
+        for path in ["/", "/index.html"] {
+            let r = reqwest::get(format!("http://127.0.0.1:{port}{path}")).await.unwrap();
+            let header = |n: &str| r.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
+            assert_eq!(header("cross-origin-resource-policy").as_deref(), Some("same-origin"), "{path}");
+            assert_eq!(header("cross-origin-opener-policy").as_deref(), Some("same-origin"), "{path}");
+            let policy = header("content-security-policy").unwrap();
+            let directives: Vec<&str> = policy.split("; ").collect();
+            let connect = format!("connect-src 'self' ws://127.0.0.1:{port} ws://localhost:{port} http: https:");
+            assert!(!policy.contains("unsafe-inline"), "{path}: {policy}");
+            for wanted in ["default-src 'self'", "script-src 'self'", connect.as_str(), "object-src 'none'", "base-uri 'none'", "frame-ancestors 'none'"] {
+                assert!(directives.contains(&wanted), "{path}: {wanted} is missing from {policy}");
+            }
+            assert!(!policy.contains("unsafe-eval") && !policy.contains("script-src 'self' "), "{path}: {policy}");
+        }
+        // every other reply still cannot be framed
+        let r = reqwest::get(format!("http://127.0.0.1:{port}/api/status")).await.unwrap();
+        assert_eq!(r.headers()["content-security-policy"], "frame-ancestors 'none'");
         stop.cancel();
     }
 
@@ -1810,6 +2293,7 @@ mod tests {
             .uri("/api/pyind/run")
             .header("host", format!("127.0.0.1:{port}"))
             .header("origin", format!("http://127.0.0.1:{port}"))
+            .header(TOKEN_HEADER, TEST_TOKEN)
             .header("content-type", "application/json")
             .body(body)
             .unwrap();
@@ -1879,7 +2363,7 @@ mod tests {
     #[tokio::test]
     async fn a_three_megabyte_indicator_request_reaches_the_handler_over_a_real_connection() {
         let (port, _state, stop) = start().await;
-        let reply = reqwest::Client::new().post(format!("http://127.0.0.1:{port}/api/pyind/run")).header("Origin", format!("http://127.0.0.1:{port}")).header("content-type", "application/json").body(run_body(3 * 1024 * 1024)).send().await.expect("a body the server reads to the end is answered");
+        let reply = client().post(format!("http://127.0.0.1:{port}/api/pyind/run")).header("Origin", format!("http://127.0.0.1:{port}")).header("content-type", "application/json").body(run_body(3 * 1024 * 1024)).send().await.expect("a body the server reads to the end is answered");
         let status = reply.status();
         let body = reply.bytes().await.unwrap();
         reached_the_handler(status, &body, "3 MB over a socket");
@@ -1889,7 +2373,7 @@ mod tests {
     #[tokio::test]
     async fn fundamentals_routes_validate_and_report() {
         let (port, _state, stop) = start().await;
-        let client = reqwest::Client::new();
+        let client = client();
         let base = format!("http://127.0.0.1:{port}/api");
         assert_eq!(client.get(format!("{base}/fund/a;b")).send().await.unwrap().status(), 400);
         assert_eq!(client.get(format!("{base}/fund/TCS?basis=both")).send().await.unwrap().status(), 400);
@@ -1950,7 +2434,7 @@ mod tests {
     #[tokio::test]
     async fn the_status_api_checks_origin_and_host() {
         let (port, _state, stop) = start().await;
-        let client = reqwest::Client::new();
+        let client = client();
         let url = format!("http://127.0.0.1:{port}/api/status");
         let ok = client.get(&url).send().await.unwrap();
         assert_eq!(ok.status(), 200);
@@ -1965,7 +2449,7 @@ mod tests {
     #[tokio::test]
     async fn an_override_without_an_operator_or_a_reason_is_refused_before_anything_else_is_looked_at() {
         let (port, _state, stop) = start().await;
-        let client = reqwest::Client::new();
+        let client = client();
         let origin = format!("http://127.0.0.1:{port}");
         let url = format!("http://127.0.0.1:{port}/api/work/resolve");
         let post = |body: serde_json::Value| { let (c, u, o) = (client.clone(), url.clone(), origin.clone()); async move { c.post(u).header("Origin", o).json(&body).send().await.unwrap().status() } };
@@ -1993,10 +2477,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn all_failing_backtest_symbols_are_a_422_that_names_every_one() {
+        use crate::analyse_worker::AnalyseError;
+        use axum::body::to_bytes;
+        let body = |r: Response| async move { (r.status(), serde_json::from_slice::<serde_json::Value>(&to_bytes(r.into_body(), 1 << 20).await.unwrap()).unwrap()) };
+        let rows: Vec<(String, String)> = (0..10).map(|n| (format!("S{n}"), format!("reason {n}"))).collect();
+        let (status, v) = body(analyse_error_response(AnalyseError::BacktestFailed(rows))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let listed: Vec<(&str, &str)> = v["symbols"].as_array().unwrap().iter().map(|r| (r["symbol"].as_str().unwrap(), r["error"].as_str().unwrap())).collect();
+        assert_eq!(listed.len(), 10);
+        assert_eq!(listed[9], ("S9", "reason 9"));
+        assert!(v["error"].as_str().unwrap().contains("symbols"));
+    }
+
+    #[tokio::test]
     async fn the_work_status_says_what_kind_of_work_each_job_was_and_totals_each_kind() {
         let (port, _state, stop) = start().await;
         let origin = format!("http://127.0.0.1:{port}");
-        let client = reqwest::Client::new();
+        let client = client();
         let _ = client.post(format!("http://127.0.0.1:{port}/api/analyse")).header("Origin", &origin).json(&serde_json::json!({"query": "SECRET-QUERY-77"})).send().await.unwrap();
         let _ = client.post(format!("http://127.0.0.1:{port}/api/backtest")).header("Origin", &origin).json(&serde_json::json!({"symbol": "SBIN"})).send().await.unwrap();
         let work = get_json(port, "/api/work").await;
@@ -2033,7 +2531,7 @@ for line in sys.stdin:
         analyse.warm().await;
         let (port, _state, stop) = start_full(PathBuf::from("no/such.duckdb"), false, Arc::new(|_s| Box::pin(async { None })), analyse).await;
         let origin = format!("http://127.0.0.1:{port}");
-        let impatient = reqwest::Client::builder().timeout(Duration::from_millis(500)).build().unwrap();
+        let impatient = reqwest::Client::builder().default_headers(token_headers()).timeout(Duration::from_millis(500)).build().unwrap();
         let gone = impatient.post(format!("http://127.0.0.1:{port}/api/analyse")).header("Origin", &origin).json(&serde_json::json!({"query": "TCS"})).send().await;
         assert_eq!(gone.is_err(), true, "the client gave up before the 1.5 s answer");
         tokio::time::sleep(Duration::from_millis(2_500)).await; // the analysis is read-only: it finishes, and its result is discarded
@@ -2042,7 +2540,7 @@ for line in sys.stdin:
         assert_eq!((job["state"].as_str(), job["abandoned"].as_bool(), job["child"].as_u64()), (Some("done"), Some(true), Some(1)), "the job ran to the end and is marked abandoned: {pool}");
         assert_eq!(pool["totals"]["cancelled"], 0, "{pool}");
         // the same child serves the next request: it was not restarted
-        let r = reqwest::Client::new().post(format!("http://127.0.0.1:{port}/api/analyse")).header("Origin", &origin).json(&serde_json::json!({"query": "INFY"})).send().await.unwrap();
+        let r = client().post(format!("http://127.0.0.1:{port}/api/analyse")).header("Origin", &origin).json(&serde_json::json!({"query": "INFY"})).send().await.unwrap();
         assert_eq!(r.status(), 200);
         assert_eq!(analyse_pool(port).await["recent"][0]["child"], 1, "no new child was started");
         stop.cancel();
@@ -2054,9 +2552,9 @@ for line in sys.stdin:
         analyse.warm().await;
         let (port, _state, stop) = start_full(PathBuf::from("no/such.duckdb"), false, Arc::new(|_s| Box::pin(async { None })), analyse).await;
         let origin = format!("http://127.0.0.1:{port}");
-        let first = tokio::spawn({ let (o, p) = (origin.clone(), port); async move { reqwest::Client::new().post(format!("http://127.0.0.1:{p}/api/analyse")).header("Origin", o).json(&serde_json::json!({"query": "AAA"})).send().await.unwrap().status() } });
+        let first = tokio::spawn({ let (o, p) = (origin.clone(), port); async move { client().post(format!("http://127.0.0.1:{p}/api/analyse")).header("Origin", o).json(&serde_json::json!({"query": "AAA"})).send().await.unwrap().status() } });
         tokio::time::sleep(Duration::from_millis(300)).await; // it is running; the next one waits
-        let impatient = reqwest::Client::builder().timeout(Duration::from_millis(500)).build().unwrap();
+        let impatient = reqwest::Client::builder().default_headers(token_headers()).timeout(Duration::from_millis(500)).build().unwrap();
         let gone = impatient.post(format!("http://127.0.0.1:{port}/api/analyse")).header("Origin", &origin).json(&serde_json::json!({"query": "BBB"})).send().await;
         assert_eq!(gone.is_err(), true);
         assert_eq!(first.await.unwrap(), 200, "the running analysis finished normally");
@@ -2069,7 +2567,7 @@ for line in sys.stdin:
     #[tokio::test]
     async fn acknowledging_recovery_when_nothing_is_blocked_is_refused_and_a_bad_action_is_still_a_bad_request() {
         let (port, _state, stop) = start().await;
-        let client = reqwest::Client::new();
+        let client = client();
         let origin = format!("http://127.0.0.1:{port}");
         let url = format!("http://127.0.0.1:{port}/api/work/resolve");
         let post = |body: serde_json::Value| { let (c, u, o) = (client.clone(), url.clone(), origin.clone()); async move { c.post(u).header("Origin", o).json(&body).send().await.unwrap().status() } };
@@ -2079,6 +2577,302 @@ for line in sys.stdin:
         let body: serde_json::Value = reply.json().await.unwrap();
         assert_eq!(body["reason"], "not_blocked", "it is refused as nothing being blocked (a retry of a held worker would say it holds none): {body}");
         assert_eq!(post(serde_json::json!({"pool": "analyse", "job": 0, "action": "forget", "operator": "asha", "reason": "looked"})).await, 400);
+        stop.cancel();
+    }
+
+    // ---- which routes need the launch token ----
+    /// Every `/api/` route of the router, with a concrete path for it and whether reading it is public. A new route must be added here on purpose.
+    const ROUTES: &[(&str, &str, bool)] = &[
+        ("/api/status", "/api/status", true),
+        ("/api/derivs/underlyings", "/api/derivs/underlyings", true),
+        ("/api/derivs/expiries", "/api/derivs/expiries", true),
+        ("/api/derivs/chain", "/api/derivs/chain", true),
+        ("/api/derivs/futures", "/api/derivs/futures", true),
+        ("/api/derivs/quotes", "/api/derivs/quotes", true),
+        ("/api/fund/:symbol/export", "/api/fund/SBIN/export", true),
+        ("/api/jobs", "/api/jobs", false),
+        ("/api/bars", "/api/bars", false),
+        ("/api/data-source", "/api/data-source", false),
+        ("/api/analysis", "/api/analysis", false),
+        ("/api/known", "/api/known", false),
+        ("/api/screen", "/api/screen", false),
+        ("/api/calendar", "/api/calendar", false),
+        ("/api/indices", "/api/indices", false),
+        ("/api/search", "/api/search", false),
+        ("/api/watchlists", "/api/watchlists", false),
+        ("/api/screens", "/api/screens", false),
+        ("/api/formulas", "/api/formulas", false),
+        ("/api/strategies", "/api/strategies", false),
+        ("/api/pyind", "/api/pyind", false),
+        ("/api/pyind/enable", "/api/pyind/enable", false),
+        ("/api/pyind/disable", "/api/pyind/disable", false),
+        ("/api/pyind/run", "/api/pyind/run", false),
+        ("/api/drawings/:symbol", "/api/drawings/SBIN", false),
+        ("/api/analyse", "/api/analyse", false),
+        ("/api/backtest", "/api/backtest", false),
+        ("/api/work", "/api/work", false),
+        ("/api/work/resolve", "/api/work/resolve", false),
+        ("/api/fund-status", "/api/fund-status", false),
+        ("/api/fund-fetch", "/api/fund-fetch", false),
+        ("/api/fund-fetch/:symbol", "/api/fund-fetch/SBIN", false),
+        ("/api/fund/:symbol", "/api/fund/SBIN", false),
+        ("/api/valuation/:symbol", "/api/valuation/SBIN", false),
+        ("/api/flow/board", "/api/flow/board", false),
+        ("/api/portfolio", "/api/portfolio", false),
+        ("/api/models/status", "/api/models/status", false),
+        ("/api/models/keys/:provider", "/api/models/keys/openai", false),
+        ("/api/models/settings", "/api/models/settings", false),
+        ("/api/models/check", "/api/models/check", false),
+        ("/api/setup", "/api/setup", false),
+        ("/api/chat", "/api/chat", false),
+        ("/api/chat/job", "/api/chat/job", false),
+        ("/api/chat/confirm", "/api/chat/confirm", false),
+        ("/api/chat/history", "/api/chat/history", false),
+        ("/api/chat/settings", "/api/chat/settings", false),
+        ("/api/chart/explain", "/api/chart/explain", false),
+        ("/api/sentiment/:symbol", "/api/sentiment/SBIN", false),
+        ("/api/ipo", "/api/ipo", false),
+        ("/api/forensic", "/api/forensic", false),
+        ("/api/notebook", "/api/notebook", false),
+        ("/api/verdict-job", "/api/verdict-job", false),
+        ("/api/verdict/:symbol", "/api/verdict/SBIN", false),
+        ("/api/layouts", "/api/layouts", false),
+        ("/api/layouts/:name", "/api/layouts/Mine", false),
+    ];
+
+    #[test]
+    fn access_table_has_three_public_reads_and_everything_else_private() {
+        for path in ["/api/status", "/api/derivs/chain", "/api/fund/SBIN/export"] {
+            assert_eq!(access(&Method::GET, path), Access::Public, "GET {path}");
+            assert_eq!(access(&Method::HEAD, path), Access::Public, "HEAD {path}");
+            for method in [Method::POST, Method::PUT, Method::DELETE, Method::PATCH, Method::OPTIONS] {
+                assert_eq!(access(&method, path), Access::Private, "{method} {path}");
+            }
+        }
+        for path in ["/api/statusx", "/api/status/", "/api/derivs", "/api/derivsx/chain", "/api/fund/SBIN", "/api/fund/export", "/api/fund//export", "/api/fund/SBIN/export/x", "/api/fund/A/B/export",
+            "/api/portfolio", "/api/jobs", "/api/layouts", "/api/models/status", "/api/models/keys/openai"] {
+            assert_eq!(access(&Method::GET, path), Access::Private, "GET {path}");
+        }
+        assert_eq!(access(&Method::POST, "/api/backtest"), Access::Private);
+        assert_eq!(access(&Method::PUT, "/api/watchlists"), Access::Private);
+        for path in ["/", "/index.html", "/assets/x.js", "/ws"] {
+            assert_eq!(access(&Method::GET, path), Access::Public, "outside /api/: {path}");
+        }
+    }
+
+    #[test]
+    fn every_route_in_the_router_is_classified() {
+        let code = include_str!("server.rs").split("mod tests {").next().unwrap();
+        let found: Vec<&str> = code.split(".route(\"").skip(1).map(|r| r.split('"').next().unwrap()).collect();
+        assert_eq!(code.matches(".route(").count(), found.len(), "a route whose path is not a literal on its line cannot be checked");
+        assert_eq!(code.matches(".nest(").count() + code.matches(".nest_service(").count() + code.matches(".merge(").count(), 0, "routes added some other way cannot be checked");
+        let api: std::collections::BTreeSet<&str> = found.iter().copied().filter(|p| p.starts_with("/api")).collect();
+        let listed: std::collections::BTreeSet<&str> = ROUTES.iter().map(|r| r.0).collect();
+        assert_eq!(api, listed, "classify each new route in ROUTES");
+        for (pattern, concrete, public) in ROUTES {
+            assert_eq!(access(&Method::GET, concrete) == Access::Public, *public, "{pattern}");
+        }
+    }
+
+    #[tokio::test]
+    async fn every_private_route_refuses_every_method_without_the_token() {
+        let (source, calls) = counting(HelperResult::Output(GOOD.as_bytes().to_vec()), Duration::ZERO);
+        let (port, state, stop) = start_portfolio(source).await;
+        let plain = reqwest::Client::new();
+        for (_, path, public) in ROUTES.iter().chain([("", "/api/nope", false), ("", "/api/models/keys/openai", false)].iter()) {
+            for method in [Method::GET, Method::POST, Method::PUT, Method::DELETE] {
+                if *public && method == Method::GET {
+                    continue;
+                }
+                let r = plain.request(method.clone(), format!("http://127.0.0.1:{port}{path}")).header("content-type", "application/json").body("{}").send().await.unwrap();
+                assert_eq!(r.status(), 403, "{method} {path}");
+                let body = r.text().await.unwrap();
+                assert!(!body.contains(state.token.as_str()), "{method} {path}");
+                let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(v, serde_json::json!({"error": "launch token missing or wrong", "code": "token", "hint": "reload the page"}), "{method} {path}");
+            }
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "a refused request never reaches the broker");
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn private_routes_refuse_a_request_without_the_token_and_serve_one_with_it() {
+        let (source, _calls) = counting(HelperResult::Output(GOOD.as_bytes().to_vec()), Duration::ZERO);
+        let (port, _state, stop) = start_portfolio(source).await;
+        let plain = reqwest::Client::new();
+        for (method, path) in [(Method::GET, "/api/portfolio"), (Method::GET, "/api/jobs"), (Method::PUT, "/api/watchlists"), (Method::GET, "/api/layouts")] {
+            let ask = || plain.request(method.clone(), format!("http://127.0.0.1:{port}{path}")).header("Origin", format!("http://127.0.0.1:{port}")).body(r#"{"version":1,"lists":[]}"#);
+            let none = ask().send().await.unwrap();
+            assert_eq!(none.status(), 403, "{path}");
+            assert_eq!(none.json::<serde_json::Value>().await.unwrap()["code"], "token", "{path}");
+            let wrong = "f".repeat(64);
+            assert_eq!(ask().header(TOKEN_HEADER, wrong).send().await.unwrap().status(), 403, "{path}");
+            assert_ne!(with_token(ask()).send().await.unwrap().status(), 403, "{path}");
+        }
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn portfolio_route_is_refused_without_the_token() {
+        let (source, calls) = counting(HelperResult::Output(GOOD.as_bytes().to_vec()), Duration::ZERO);
+        let (port, _state, stop) = start_portfolio(source).await;
+        let r = reqwest::get(format!("http://127.0.0.1:{port}/api/portfolio")).await.unwrap();
+        assert_eq!(r.status(), 403);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn public_reads_need_no_token() {
+        let (port, _state, stop) = start().await;
+        let plain = reqwest::Client::new();
+        assert_eq!(plain.get(format!("http://127.0.0.1:{port}/api/status")).send().await.unwrap().status(), 200);
+        assert_eq!(plain.head(format!("http://127.0.0.1:{port}/api/status")).send().await.unwrap().status(), 200);
+        for path in ["/api/derivs/underlyings", "/api/fund/SBIN/export"] {
+            assert_ne!(plain.get(format!("http://127.0.0.1:{port}{path}")).send().await.unwrap().status(), 403, "{path}");
+        }
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_foreign_origin_is_refused_even_with_the_token() {
+        let (port, _state, stop) = start().await;
+        let url = format!("http://127.0.0.1:{port}/api/backtest");
+        let post = || with_token(reqwest::Client::new().post(&url)).json(&serde_json::json!({"symbol": "SBIN"}));
+        let r = post().header("Origin", "http://evil.test").send().await.unwrap();
+        assert_eq!(r.status(), 403);
+        assert_eq!(r.text().await.unwrap(), "", "the Origin refusal, not the token's");
+        assert_eq!(post().header("Sec-Fetch-Site", "cross-site").send().await.unwrap().status(), 403);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_saved_strategy_is_looked_up_in_the_lists_folder_the_terminal_runs_with() {
+        let (port, state, stop) = start().await;
+        let url = format!("http://127.0.0.1:{port}/api/backtest");
+        let origin = format!("http://127.0.0.1:{port}");
+        let ask = |name: &str| with_token(reqwest::Client::new().post(&url)).header("Origin", &origin).json(&serde_json::json!({"symbols": ["SBIN"], "saved": name})).send();
+        let said = |r: reqwest::Response| async move { (r.status(), r.json::<serde_json::Value>().await.unwrap_or_default()["error"].as_str().unwrap_or("").to_string()) };
+        let (status, error) = said(ask("Mine").await.unwrap()).await;
+        assert_eq!(status, 400, "{error}");
+        assert!(error.contains("no saved strategy"), "this terminal's folder has none, whatever any other folder holds: {error}");
+        state.lists.put(STRATEGIES, br#"{"version":1,"strategies":[{"name":"Typed","form":{"entry":"close > 1"}},{"name":"Mine","form":{},"tree":{"name":"Mine"}}]}"#).unwrap();
+        let (status, error) = said(ask("typed").await.unwrap()).await;
+        assert_eq!(status, 400);
+        assert!(error.contains("no strategy tree"), "{error}");
+        let (status, error) = said(ask("mine").await.unwrap()).await;
+        assert_ne!(status, 400, "a saved strategy of this folder reaches the worker (which here cannot start): {error}");
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn the_backtest_route_still_needs_the_launch_token() {
+        let (port, _state, stop) = start().await;
+        let url = format!("http://127.0.0.1:{port}/api/backtest");
+        let origin = format!("http://127.0.0.1:{port}");
+        let dated = serde_json::json!({"symbols": ["SBIN", "TCS"], "from": "2019-01-01", "to": "2023-12-31"});
+        // no token (or a wrong one): 403 before the body is looked at, so a bad body and a good one are refused alike
+        for body in [dated.clone(), serde_json::json!({"symbols": ["a;b"], "from": "nonsense"})] {
+            let plain = reqwest::Client::new().post(&url).header("Origin", &origin).json(&body).send().await.unwrap();
+            assert_eq!(plain.status(), 403);
+            assert_eq!(plain.json::<serde_json::Value>().await.unwrap()["code"], "token");
+            let wrong = reqwest::Client::new().post(&url).header("Origin", &origin).header(TOKEN_HEADER, "f".repeat(64)).json(&body).send().await.unwrap();
+            assert_eq!(wrong.status(), 403);
+        }
+        // with the token a refused body is 400 with its reason, before the worker is asked; a good one reaches the worker (here one that cannot start: 502)
+        let ask = |body: serde_json::Value| with_token(reqwest::Client::new().post(&url)).header("Origin", &origin).json(&body).send();
+        let bad = ask(serde_json::json!({"symbols": ["SBIN"], "from": "2024-02-01", "to": "2024-01-01"})).await.unwrap();
+        assert_eq!(bad.status(), 400);
+        assert_eq!(bad.json::<serde_json::Value>().await.unwrap(), serde_json::json!({"error": "the start date is after the end date"}));
+        assert_eq!(ask(serde_json::json!({"symbols": ["a;b"]})).await.unwrap().status(), 400);
+        for wrong in [serde_json::json!({"symbols": "SBIN"}), serde_json::json!({"symbol": "SBIN", "from": 20240101}), serde_json::json!([1])] {
+            let r = ask(wrong.clone()).await.unwrap();
+            assert_eq!(r.status(), 400, "{wrong}");
+            assert!(r.json::<serde_json::Value>().await.unwrap()["error"].as_str().unwrap().contains("JSON"), "{wrong}"); // a reason in the usual shape, not a plain-text rejection
+        }
+        let huge = serde_json::json!({"symbol": "SBIN", "strategy": {"name": "x".repeat(200_000)}});
+        assert_eq!(ask(huge).await.unwrap().status(), 413, "the route's own body limit, not the framework's 2 MB");
+        assert_eq!(ask(dated).await.unwrap().status(), 502);
+        stop.cancel();
+    }
+
+    // ---- the page carries the launch token, and only a request that names this server gets it ----
+    #[test]
+    fn inject_token_puts_one_meta_tag_before_the_head_end() {
+        let token = LaunchToken::fixed("abc");
+        let meta = r#"<meta name="athena-token" content="abc">"#;
+        assert_eq!(inject_token("<head><t></head><body></head>", &token), Some(format!("<head><t>{meta}</head><body></head>")));
+        assert_eq!(inject_token("<HEAD>\u{20b9}</HEAD>", &token), Some(format!("<HEAD>\u{20b9}{meta}</HEAD>")));
+        assert_eq!(inject_token("<body>no head</body>", &token), None);
+    }
+
+    #[tokio::test]
+    async fn the_page_carries_the_launch_token_and_is_not_cached() {
+        let (port, state, stop) = start().await;
+        for path in ["/", "/index.html"] {
+            let r = reqwest::get(format!("http://127.0.0.1:{port}{path}")).await.unwrap();
+            assert_eq!(r.status(), 200, "{path}");
+            let header = |n: &str| r.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
+            assert_eq!(header("cache-control").as_deref(), Some("no-store"), "{path}");
+            assert_eq!(header("referrer-policy").as_deref(), Some("no-referrer"), "{path}");
+            assert!(header("content-type").unwrap().starts_with("text/html"), "{path}");
+            let body = r.text().await.unwrap();
+            let meta = format!(r#"<meta name="athena-token" content="{}"></head>"#, state.token.as_str());
+            assert_eq!(body.matches(&meta).count(), 1, "{path}: {body}");
+        }
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_page_that_cannot_carry_the_token_says_why() {
+        let (port, state, stop) = start().await;
+        std::fs::write(state.web_dir.join("index.html"), "<body>old</body>").unwrap();
+        let r = reqwest::get(format!("http://127.0.0.1:{port}/")).await.unwrap();
+        assert_eq!(r.status(), 500);
+        assert_eq!(r.text().await.unwrap(), "the page has no head element; rebuild it with npm --prefix terminal/web run build");
+        std::fs::remove_file(state.web_dir.join("index.html")).unwrap();
+        assert_eq!(reqwest::get(format!("http://127.0.0.1:{port}/")).await.unwrap().status(), 404);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn the_page_is_refused_to_a_foreign_host_and_never_carries_the_token() {
+        let (port, state, stop) = start().await;
+        for path in ["/", "/index.html"] {
+            let r = client().get(format!("http://127.0.0.1:{port}{path}")).header("Host", format!("evil.test:{port}")).send().await.unwrap();
+            assert_eq!(r.status(), 403, "{path}");
+            assert!(!r.text().await.unwrap().contains(state.token.as_str()), "{path}");
+        }
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_foreign_host_is_refused_on_every_path() {
+        let (port, state, stop) = start().await;
+        std::fs::create_dir_all(state.web_dir.join("assets")).unwrap();
+        std::fs::write(state.web_dir.join("assets/x.js"), "1").unwrap();
+        for path in ["/", "/assets/x.js", "/api/status", "/ws"] {
+            let url = format!("http://127.0.0.1:{port}{path}");
+            let r = with_token(reqwest::Client::new().get(&url)).header("Host", format!("evil.test:{port}")).send().await.unwrap();
+            assert_eq!(r.status(), 403, "{path}");
+        }
+        assert_eq!(reqwest::get(format!("http://127.0.0.1:{port}/assets/x.js")).await.unwrap().status(), 200, "a good Host still gets static files");
+        let mut ws = ws_request(port, &format!("http://127.0.0.1:{port}"));
+        ws.headers_mut().insert("Host", format!("evil.test:{port}").parse().unwrap());
+        assert!(tokio_tungstenite::connect_async(ws).await.is_err());
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn no_api_reply_contains_the_token() {
+        let (port, state, stop) = start().await;
+        for path in ["/api/status", "/api/work"] {
+            let r = with_token(reqwest::Client::new().get(format!("http://127.0.0.1:{port}{path}"))).send().await.unwrap();
+            assert_eq!(r.status(), 200, "{path}");
+            assert!(!format!("{:?}", r.headers()).contains(state.token.as_str()), "{path}");
+            assert!(!r.text().await.unwrap().contains(state.token.as_str()), "{path}");
+        }
         stop.cancel();
     }
 
@@ -2104,14 +2898,14 @@ for line in sys.stdin:
     }
 
     async fn get_portfolio(port: u16) -> reqwest::Response {
-        reqwest::Client::new().get(format!("http://127.0.0.1:{port}/api/portfolio")).header("Origin", format!("http://127.0.0.1:{port}")).send().await.unwrap()
+        client().get(format!("http://127.0.0.1:{port}/api/portfolio")).header("Origin", format!("http://127.0.0.1:{port}")).send().await.unwrap()
     }
 
     #[tokio::test]
     async fn portfolio_route_is_refused_for_a_foreign_origin() {
         let (source, calls) = counting(HelperResult::Output(GOOD.as_bytes().to_vec()), Duration::ZERO);
         let (port, _state, stop) = start_portfolio(source).await;
-        let r = reqwest::Client::new().get(format!("http://127.0.0.1:{port}/api/portfolio")).header("Origin", "http://evil.example").send().await.unwrap();
+        let r = client().get(format!("http://127.0.0.1:{port}/api/portfolio")).header("Origin", "http://evil.example").send().await.unwrap();
         assert_eq!(r.status(), 403);
         assert_eq!(calls.load(Ordering::SeqCst), 0, "a refused request never reaches the broker");
         stop.cancel();
@@ -2259,6 +3053,568 @@ for line in sys.stdin:
             assert_eq!(r.await.unwrap().status(), 503);
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1, "the waiting requests share the one answer, a refusal as well");
+        stop.cancel();
+    }
+
+    // ---- model settings: status, store a key, delete a key. A key goes to the helper and never comes back ----
+    use crate::helper::HelperOp;
+
+    const KEY: &str = "sk-test-1234567890abcdef";
+
+    type Asked = Arc<std::sync::Mutex<Vec<(HelperOp, Vec<String>)>>>;
+
+    /// A server whose settings helper records what it is asked and answers each operation with `reply`.
+    async fn start_models(reply: fn(HelperOp) -> HelperResult) -> (u16, AppState, CancellationToken, Asked) {
+        let asked: Asked = Arc::default();
+        let seen = asked.clone();
+        let models = crate::models::ModelsAdmin::new(Arc::new(move |op, args| {
+            seen.lock().unwrap().push((op, args));
+            Box::pin(async move { reply(op) })
+        }));
+        let adjust: crate::bars::AdjustFetcher = Arc::new(|_s| Box::pin(async { None }));
+        let portfolio = crate::portfolio::PortfolioCache::new(Arc::new(|| Box::pin(async { HelperResult::Failed("start_failed") })));
+        let analyse = Arc::new(crate::analyse_worker::AnalyseWorker::new(vec!["no-such-program-xyz".into()]));
+        let (port, state, stop) = start_all(PathBuf::from("no/such.duckdb"), false, adjust, analyse, portfolio, models).await;
+        (port, state, stop, asked)
+    }
+
+    fn envelope(body: &str) -> HelperResult {
+        HelperResult::Output(body.as_bytes().to_vec())
+    }
+
+    fn good_models(op: HelperOp) -> HelperResult {
+        envelope(match op {
+            HelperOp::ModelsStatus => r#"{"ok":true,"data":{"order":["openai"]},"as_of":"2026-12-21"}"#,
+            HelperOp::ModelsKeySet => r#"{"ok":true,"data":{"provider":"openai","key":"set"}}"#,
+            _ => r#"{"ok":true,"data":{"provider":"openai","key":"not set","still_set_in_environment":true}}"#,
+        })
+    }
+
+    fn page_request(port: u16, method: Method, path: &str) -> reqwest::RequestBuilder {
+        client().request(method, format!("http://127.0.0.1:{port}{path}")).header("Origin", format!("http://127.0.0.1:{port}"))
+    }
+
+    #[tokio::test]
+    async fn models_status_route_serves_the_helper_data_and_needs_the_token() {
+        let (port, _state, stop, asked) = start_models(good_models).await;
+        let plain = reqwest::get(format!("http://127.0.0.1:{port}/api/models/status")).await.unwrap();
+        assert_eq!(plain.status(), 403);
+        assert_eq!(asked.lock().unwrap().len(), 0);
+        let r = page_request(port, Method::GET, "/api/models/status").send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.json::<serde_json::Value>().await.unwrap(), serde_json::json!({"order": ["openai"]}));
+        page_request(port, Method::GET, "/api/models/status").send().await.unwrap();
+        assert_eq!(*asked.lock().unwrap(), vec![(HelperOp::ModelsStatus, vec![]); 2], "nothing is kept: each request asks");
+        stop.cancel();
+
+        let (port, _state, stop, _asked) = start_models(|_| envelope(r#"{"ok":false,"error":"no such tool","hint":"list them"}"#)).await;
+        let r = page_request(port, Method::GET, "/api/models/status").send().await.unwrap();
+        assert_eq!(r.status(), 502);
+        assert_eq!(r.json::<serde_json::Value>().await.unwrap(), serde_json::json!({"error": "no such tool", "hint": "list them"}));
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_key_reaches_the_helper_and_never_comes_back() {
+        let (port, _state, stop, asked) = start_models(good_models).await;
+        let r = page_request(port, Method::PUT, "/api/models/keys/openai").json(&serde_json::json!({"value": KEY})).send().await.unwrap();
+        assert_eq!(r.status(), 204);
+        assert!(!format!("{:?}", r.headers()).contains(KEY));
+        assert_eq!(r.text().await.unwrap(), "");
+        assert_eq!(*asked.lock().unwrap(), vec![(HelperOp::ModelsKeySet, vec!["openai".to_string(), KEY.to_string()])]);
+        for path in ["/api/models/status", "/api/work"] {
+            let r = page_request(port, Method::GET, path).send().await.unwrap();
+            assert_eq!(r.status(), 200, "{path}");
+            assert!(!r.text().await.unwrap().contains(KEY), "{path}");
+        }
+        stop.cancel();
+
+        // the helper's own refusal is passed on; an unusable reply is not
+        let (port, _state, stop, _asked) = start_models(|_| envelope(r#"{"ok":false,"error":"the value holds white space","hint":"one word"}"#)).await;
+        let r = page_request(port, Method::PUT, "/api/models/keys/openai").json(&serde_json::json!({"value": KEY})).send().await.unwrap();
+        assert_eq!(r.status(), 400);
+        assert_eq!(r.json::<serde_json::Value>().await.unwrap(), serde_json::json!({"error": "the value holds white space"}));
+        stop.cancel();
+        let (port, _state, stop, _asked) = start_models(|_| envelope("Traceback sk-test-1234567890abcdef")).await;
+        let r = page_request(port, Method::PUT, "/api/models/keys/openai").json(&serde_json::json!({"value": KEY})).send().await.unwrap();
+        assert_eq!(r.status(), 503);
+        assert_eq!(r.json::<serde_json::Value>().await.unwrap(), serde_json::json!({"error": "model settings could not be read now", "reason": "bad_reply"}));
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_bad_provider_or_a_badly_shaped_key_is_refused_before_the_helper() {
+        let (port, _state, stop, asked) = start_models(good_models).await;
+        let long = "a".repeat(300);
+        for (provider, body) in [
+            ("azure", serde_json::json!({"value": KEY}).to_string()),
+            ("openai", serde_json::json!({"value": "sk-bad 1234567890"}).to_string()),
+            ("openai", serde_json::json!({"value": long}).to_string()),
+            ("openai", serde_json::json!({"value": "sk-bad-\u{20b9}-1234567890"}).to_string()),
+            ("openai", serde_json::json!({"value": ""}).to_string()),
+            ("openai", serde_json::json!({"value": 1234567890}).to_string()),
+            ("openai", serde_json::json!(KEY).to_string()),
+            ("openai", "not json sk-bad".to_string()),
+        ] {
+            let r = page_request(port, Method::PUT, &format!("/api/models/keys/{provider}")).header("content-type", "application/json").body(body.clone()).send().await.unwrap();
+            assert_eq!(r.status(), 400, "{provider} {body}");
+            let text = r.text().await.unwrap();
+            assert!(!text.contains("sk-") && !text.contains("aaaa") && !text.contains("1234567890"), "{text}");
+            assert!(serde_json::from_str::<serde_json::Value>(&text).unwrap()["error"].is_string(), "{text}");
+        }
+        let r = page_request(port, Method::DELETE, "/api/models/keys/azure").send().await.unwrap();
+        assert_eq!(r.status(), 400);
+        assert_eq!(asked.lock().unwrap().len(), 0);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_key_body_over_four_kilobytes_is_refused() {
+        let (port, _state, stop, asked) = start_models(good_models).await;
+        let body = serde_json::json!({"value": KEY, "pad": "x".repeat(4096)});
+        let r = page_request(port, Method::PUT, "/api/models/keys/openai").json(&body).send().await.unwrap();
+        assert_eq!(r.status(), 413);
+        assert!(!r.text().await.unwrap().contains(KEY));
+        assert_eq!(asked.lock().unwrap().len(), 0);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn delete_key_route_answers_with_the_state() {
+        let (port, _state, stop, asked) = start_models(good_models).await;
+        let r = page_request(port, Method::DELETE, "/api/models/keys/openai").send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.json::<serde_json::Value>().await.unwrap(), serde_json::json!({"provider": "openai", "key": "not set", "still_set_in_environment": true}));
+        assert_eq!(*asked.lock().unwrap(), vec![(HelperOp::ModelsKeyDelete, vec!["openai".to_string()])]);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn models_routes_report_a_busy_helper_as_503() {
+        let (port, _state, stop, _asked) = start_models(|_| HelperResult::Refused(crate::bounded::Refusal::QueueFull { capacity: 8 })).await;
+        for (method, path) in [(Method::GET, "/api/models/status"), (Method::PUT, "/api/models/keys/openai"), (Method::DELETE, "/api/models/keys/openai")] {
+            let r = page_request(port, method.clone(), path).json(&serde_json::json!({"value": KEY})).send().await.unwrap();
+            assert_eq!(r.status(), 503, "{method} {path}");
+            assert_eq!(r.json::<serde_json::Value>().await.unwrap(), serde_json::json!({"error": "model settings could not be read now", "reason": "queue_full"}), "{method} {path}");
+        }
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_key_store_fault_is_the_servers_error_and_not_the_callers() {
+        let (port, _state, stop, _asked) = start_models(|_| envelope(r#"{"ok":false,"error":"keys.json cannot be read as a JSON object","hint":"fix or delete the key store","fault":"store"}"#)).await;
+        let put = page_request(port, Method::PUT, "/api/models/keys/openai").json(&serde_json::json!({"value": KEY})).send().await.unwrap();
+        let delete = page_request(port, Method::DELETE, "/api/models/keys/openai").send().await.unwrap();
+        for r in [put, delete] {
+            assert_eq!(r.status(), 500);
+            assert_eq!(r.json::<serde_json::Value>().await.unwrap(), serde_json::json!({"error": "keys.json cannot be read as a JSON object", "hint": "fix or delete the key store"}));
+        }
+        stop.cancel();
+
+        // the same words without the mark are the caller's to put right
+        let (port, _state, stop, _asked) = start_models(|_| envelope(r#"{"ok":false,"error":"expected a provider","hint":""}"#)).await;
+        assert_eq!(page_request(port, Method::DELETE, "/api/models/keys/openai").send().await.unwrap().status(), 400);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_key_change_that_may_have_happened_is_reported_and_not_called_a_failure_of_the_command() {
+        let (port, _state, stop, _asked) = start_models(|_| HelperResult::Failed("no_answer")).await;
+        for (method, body) in [(Method::PUT, Some(serde_json::json!({"value": KEY}))), (Method::DELETE, None)] {
+            let request = page_request(port, method, "/api/models/keys/openai");
+            let r = match &body {
+                Some(b) => request.json(b),
+                None => request,
+            }
+            .send()
+            .await
+            .unwrap();
+            assert_eq!(r.status(), 503);
+            assert_eq!(r.json::<serde_json::Value>().await.unwrap()["reason"], "may_have_run");
+        }
+        let r = page_request(port, Method::GET, "/api/models/status").send().await.unwrap();
+        assert_eq!(r.json::<serde_json::Value>().await.unwrap()["reason"], "helper_failed", "reading again does no harm");
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn models_routes_refuse_a_foreign_origin_even_with_the_token() {
+        let (port, _state, stop, asked) = start_models(good_models).await;
+        for (method, path) in [(Method::GET, "/api/models/status"), (Method::PUT, "/api/models/keys/openai"), (Method::DELETE, "/api/models/keys/openai")] {
+            let r = client().request(method.clone(), format!("http://127.0.0.1:{port}{path}")).header("Origin", "http://evil.test").json(&serde_json::json!({"value": KEY})).send().await.unwrap();
+            assert_eq!(r.status(), 403, "{method} {path}");
+        }
+        assert_eq!(asked.lock().unwrap().len(), 0);
+        stop.cancel();
+    }
+
+    // ---- the chat and the settings routes ----
+
+    fn py() -> Option<&'static str> {
+        ["../.venv/Scripts/python.exe", "../.venv/bin/python"].into_iter().find(|p| std::path::Path::new(p).exists())
+    }
+
+    /// A chat whose program is the Python `code`, counting how often it is started.
+    fn chat_running(code: &'static str) -> Option<(Arc<crate::chat_job::ChatJobs>, Arc<std::sync::atomic::AtomicUsize>)> {
+        let python = py()?;
+        let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = started.clone();
+        let chat = crate::chat_job::ChatJobs::new(Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            let mut c = tokio::process::Command::new(python);
+            c.args(["-c", code]);
+            c
+        }));
+        Some((chat, started))
+    }
+
+    const SLEEPS: &str = "import sys, time\nsys.stdin.read()\ntime.sleep(30)";
+    const ANSWERS: &str = "import json, sys\nsys.stdin.read()\nprint(json.dumps({'event': 'done', 'reply': 'ok', 'card': None, 'disclaimer': False, 'steps': 1}))";
+
+    async fn start_chat(chat: Option<Arc<crate::chat_job::ChatJobs>>, check: Option<Arc<crate::models::ModelsCheck>>, reply: fn(HelperOp) -> HelperResult) -> (u16, AppState, CancellationToken, Asked) {
+        let asked: Asked = Arc::default();
+        let seen = asked.clone();
+        let models = crate::models::ModelsAdmin::new(Arc::new(move |op, args| {
+            seen.lock().unwrap().push((op, args));
+            Box::pin(async move { reply(op) })
+        }));
+        let adjust: crate::bars::AdjustFetcher = Arc::new(|_s| Box::pin(async { None }));
+        let portfolio = crate::portfolio::PortfolioCache::new(Arc::new(|| Box::pin(async { HelperResult::Failed("start_failed") })));
+        let analyse = Arc::new(crate::analyse_worker::AnalyseWorker::new(vec!["no-such-program-xyz".into()]));
+        let (port, state, stop) = start_parts(PathBuf::from("no/such.duckdb"), false, adjust, analyse, portfolio, models, chat, check).await;
+        (port, state, stop, asked)
+    }
+
+    fn chat_ops(op: HelperOp) -> HelperResult {
+        envelope(match op {
+            HelperOp::ChatHistory => r#"{"ok":true,"data":{"entries":[],"problem":""}}"#,
+            HelperOp::ChatClear => r#"{"ok":true,"data":{"deleted":2}}"#,
+            HelperOp::ChatSettingsGet => r#"{"ok":true,"data":{"broker_tools":false,"allow_free_private":false,"problem":""}}"#,
+            HelperOp::ChatSettingsSet => r#"{"ok":true,"data":{"broker_tools":true,"allow_free_private":false}}"#,
+            HelperOp::ModelsSettingsSave => r#"{"ok":true,"data":{"enabled":{},"order":[],"agent":null,"judge_other_family":false}}"#,
+            _ => r#"{"ok":true,"data":{"model_ready":true,"broker":null,"mode":"paper"}}"#,
+        })
+    }
+
+    async fn job_settles(port: u16) -> serde_json::Value {
+        for _ in 0..1200 {
+            let v = page_request(port, Method::GET, "/api/chat/job").send().await.unwrap().json::<serde_json::Value>().await.unwrap();
+            if v["state"] != "running" {
+                return v;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("the turn did not finish");
+    }
+
+    const NEW_ROUTES: [(&str, &str); 11] = [
+        ("POST", "/api/chat"),
+        ("GET", "/api/chat/job"),
+        ("POST", "/api/chat/confirm"),
+        ("GET", "/api/chat/history"),
+        ("DELETE", "/api/chat/history"),
+        ("GET", "/api/chat/settings"),
+        ("PUT", "/api/chat/settings"),
+        ("PUT", "/api/models/settings"),
+        ("POST", "/api/models/check"),
+        ("GET", "/api/models/check"),
+        ("GET", "/api/setup"),
+    ];
+
+    #[tokio::test]
+    async fn chat_and_settings_routes_need_the_launch_token() {
+        let Some((chat, started)) = chat_running(ANSWERS) else { return };
+        let (port, _state, stop, asked) = start_chat(Some(chat), None, chat_ops).await;
+        let plain = reqwest::Client::new();
+        for (method, path) in NEW_ROUTES {
+            let method = Method::from_bytes(method.as_bytes()).unwrap();
+            let body = r#"{"text":"hello","action":"0123456789abcdef","decision":"run","agent":"codex","broker_tools":true}"#;
+            let none = plain.request(method.clone(), format!("http://127.0.0.1:{port}{path}")).header("content-type", "application/json").body(body).send().await.unwrap();
+            assert_eq!(none.status(), 403, "{method} {path}");
+            assert_eq!(none.json::<serde_json::Value>().await.unwrap()["code"], "token", "{method} {path}");
+            let wrong = plain.request(method.clone(), format!("http://127.0.0.1:{port}{path}")).header(TOKEN_HEADER, "f".repeat(64)).body(body).send().await.unwrap();
+            assert_eq!(wrong.status(), 403, "{method} {path}");
+            let foreign = client().request(method.clone(), format!("http://127.0.0.1:{port}{path}")).header("Origin", "http://evil.test").body(body).send().await.unwrap();
+            assert_eq!(foreign.status(), 403, "{method} {path}");
+        }
+        assert_eq!(started.load(Ordering::SeqCst), 0, "nothing was started");
+        assert_eq!(asked.lock().unwrap().len(), 0, "the helper was not asked");
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_message_starts_a_turn_and_its_text_is_in_no_reply_and_no_work_status() {
+        let Some((chat, started)) = chat_running(ANSWERS) else { return };
+        let (port, _state, stop, _asked) = start_chat(Some(chat), None, chat_ops).await;
+        let r = page_request(port, Method::POST, "/api/chat").json(&serde_json::json!({"text": "TOPSECRETTEXT"})).send().await.unwrap();
+        assert_eq!(r.status(), 202);
+        assert_eq!(r.json::<serde_json::Value>().await.unwrap(), serde_json::json!({"job": 1}));
+        let job = job_settles(port).await;
+        assert_eq!((job["state"].as_str(), job["reply"].as_str(), job["id"].as_u64()), (Some("done"), Some("ok"), Some(1)));
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+        for path in ["/api/chat/job", "/api/work", "/api/models/status"] {
+            let text = page_request(port, Method::GET, path).send().await.unwrap().text().await.unwrap();
+            assert!(!text.contains("TOPSECRETTEXT"), "{path}");
+        }
+        for bad in [serde_json::json!({}), serde_json::json!({"text": 5}), serde_json::json!({"text": ""}), serde_json::json!({"text": "  \n"}), serde_json::json!({"text": "a\u{0}b"}), serde_json::json!({"text": "x".repeat(4001)})] {
+            let r = page_request(port, Method::POST, "/api/chat").json(&bad).send().await.unwrap();
+            assert_eq!(r.status(), 400, "{bad}");
+        }
+        let r = page_request(port, Method::POST, "/api/chat").header("content-type", "application/json").body("not json TOPSECRETTEXT").send().await.unwrap();
+        assert_eq!(r.status(), 400);
+        assert!(!r.text().await.unwrap().contains("TOPSECRET"));
+        let r = page_request(port, Method::POST, "/api/chat").json(&serde_json::json!({"text": "x".repeat(70_000)})).send().await.unwrap();
+        assert_eq!(r.status(), 413);
+        assert_eq!(started.load(Ordering::SeqCst), 1, "a refused request starts nothing");
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_second_message_while_a_turn_runs_is_409_with_the_running_job() {
+        let Some((chat, started)) = chat_running(SLEEPS) else { return };
+        let (port, _state, stop, _asked) = start_chat(Some(chat), None, chat_ops).await;
+        let first = page_request(port, Method::POST, "/api/chat").json(&serde_json::json!({"text": "one"})).send().await.unwrap();
+        assert_eq!(first.status(), 202);
+        let job = first.json::<serde_json::Value>().await.unwrap()["job"].as_u64().unwrap();
+        let second = page_request(port, Method::POST, "/api/chat").json(&serde_json::json!({"text": "two"})).send().await.unwrap();
+        assert_eq!(second.status(), 409);
+        assert_eq!(second.json::<serde_json::Value>().await.unwrap()["job"], job);
+        let click = page_request(port, Method::POST, "/api/chat/confirm").json(&serde_json::json!({"action": "0123456789abcdef", "decision": "run"})).send().await.unwrap();
+        assert_eq!(click.status(), 409, "a click waits for the turn too");
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+        let running = page_request(port, Method::GET, "/api/chat/job").send().await.unwrap().json::<serde_json::Value>().await.unwrap();
+        assert_eq!((running["state"].as_str(), running["id"].as_u64()), (Some("running"), Some(job)));
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn confirm_route_checks_the_action_id_shape() {
+        let Some((chat, started)) = chat_running(ANSWERS) else { return };
+        let (port, _state, stop, _asked) = start_chat(Some(chat), None, chat_ops).await;
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!({"action": "0123456789abcdef"}),
+            serde_json::json!({"action": "0123456789ABCDEF", "decision": "run"}),
+            serde_json::json!({"action": "0123456789abcde", "decision": "run"}),
+            serde_json::json!({"action": "../../../etc/passwd", "decision": "run"}),
+            serde_json::json!({"action": "0123456789abcdef", "decision": "yes"}),
+            serde_json::json!({"action": "0123456789abcdef", "decision": true}),
+            serde_json::json!({"action": 5, "decision": "run"}),
+        ] {
+            let r = page_request(port, Method::POST, "/api/chat/confirm").json(&bad).send().await.unwrap();
+            assert_eq!(r.status(), 400, "{bad}");
+        }
+        assert_eq!(started.load(Ordering::SeqCst), 0);
+        for decision in ["run", "dismiss"] {
+            let r = page_request(port, Method::POST, "/api/chat/confirm").json(&serde_json::json!({"action": "0123456789abcdef", "decision": decision})).send().await.unwrap();
+            assert_eq!(r.status(), 202, "{decision}");
+            job_settles(port).await;
+        }
+        assert_eq!(started.load(Ordering::SeqCst), 2);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn clearing_history_while_a_turn_runs_is_refused() {
+        let Some((chat, _started)) = chat_running(SLEEPS) else { return };
+        let (port, _state, stop, asked) = start_chat(Some(chat), None, chat_ops).await;
+        let idle = page_request(port, Method::DELETE, "/api/chat/history").send().await.unwrap();
+        assert_eq!(idle.status(), 200);
+        assert_eq!(idle.json::<serde_json::Value>().await.unwrap(), serde_json::json!({"deleted": 2}));
+        page_request(port, Method::POST, "/api/chat").json(&serde_json::json!({"text": "one"})).send().await.unwrap();
+        let busy = page_request(port, Method::DELETE, "/api/chat/history").send().await.unwrap();
+        assert_eq!(busy.status(), 409);
+        assert_eq!(busy.json::<serde_json::Value>().await.unwrap()["job"], 1);
+        assert_eq!(*asked.lock().unwrap(), vec![(HelperOp::ChatClear, vec![])], "only the first clear reached the helper");
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_turn_cannot_start_while_the_history_is_being_cleared_and_the_last_reply_goes_with_it() {
+        let Some((chat, started)) = chat_running(ANSWERS) else { return };
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let (opened, entered) = (gate.clone(), Arc::new(tokio::sync::Notify::new()));
+        let seen = entered.clone();
+        let models = crate::models::ModelsAdmin::new(Arc::new(move |op, _args| {
+            let (gate, seen) = (opened.clone(), seen.clone());
+            Box::pin(async move {
+                if op == HelperOp::ChatClear {
+                    seen.notify_one();
+                    gate.notified().await; // the clear takes as long as the test says
+                }
+                chat_ops(op)
+            })
+        }));
+        let adjust: crate::bars::AdjustFetcher = Arc::new(|_s| Box::pin(async { None }));
+        let portfolio = crate::portfolio::PortfolioCache::new(Arc::new(|| Box::pin(async { HelperResult::Failed("start_failed") })));
+        let analyse = Arc::new(crate::analyse_worker::AnalyseWorker::new(vec!["no-such-program-xyz".into()]));
+        let (port, _state, stop) = start_parts(PathBuf::from("no/such.duckdb"), false, adjust, analyse, portfolio, models, Some(chat), None).await;
+        // a finished turn whose reply is still held
+        page_request(port, Method::POST, "/api/chat").json(&serde_json::json!({"text": "one"})).send().await.unwrap();
+        assert_eq!(job_settles(port).await["reply"], "ok");
+        let clear = tokio::spawn(async move { page_request(port, Method::DELETE, "/api/chat/history").send().await.unwrap().status() });
+        entered.notified().await;
+        let blocked = page_request(port, Method::POST, "/api/chat").json(&serde_json::json!({"text": "two"})).send().await.unwrap();
+        assert_eq!(blocked.status(), 409, "no turn starts while a clear runs");
+        let click = page_request(port, Method::POST, "/api/chat/confirm").json(&serde_json::json!({"action": "0123456789abcdef", "decision": "dismiss"})).send().await.unwrap();
+        assert_eq!(click.status(), 409);
+        let second_clear = page_request(port, Method::DELETE, "/api/chat/history").send().await.unwrap();
+        assert_eq!(second_clear.status(), 409);
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+        gate.notify_one();
+        assert_eq!(clear.await.unwrap(), 200);
+        let after = page_request(port, Method::GET, "/api/chat/job").send().await.unwrap().json::<serde_json::Value>().await.unwrap();
+        assert_eq!((after["state"].as_str(), after["id"].as_u64(), after["reply"].clone()), (Some("idle"), Some(1), serde_json::Value::Null), "the cleared chat shows no old answer");
+        let next = page_request(port, Method::POST, "/api/chat").json(&serde_json::json!({"text": "three"})).send().await.unwrap();
+        assert_eq!((next.status().as_u16(), next.json::<serde_json::Value>().await.unwrap()["job"].as_u64()), (202, Some(2)));
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_failed_clear_keeps_the_last_reply_and_lets_turns_start() {
+        let Some((chat, _started)) = chat_running(ANSWERS) else { return };
+        let (port, _state, stop, _asked) = start_chat(Some(chat), None, |_| envelope(r#"{"ok":false,"error":"locked","hint":"x"}"#)).await;
+        page_request(port, Method::POST, "/api/chat").json(&serde_json::json!({"text": "one"})).send().await.unwrap();
+        assert_eq!(job_settles(port).await["reply"], "ok");
+        assert_eq!(page_request(port, Method::DELETE, "/api/chat/history").send().await.unwrap().status(), 400);
+        assert_eq!(page_request(port, Method::GET, "/api/chat/job").send().await.unwrap().json::<serde_json::Value>().await.unwrap()["reply"], "ok");
+        assert_eq!(page_request(port, Method::POST, "/api/chat").json(&serde_json::json!({"text": "two"})).send().await.unwrap().status(), 202);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn the_chat_reads_pass_the_helpers_data_and_a_failed_helper_is_502_or_503() {
+        let (port, _state, stop, asked) = start_chat(None, None, chat_ops).await;
+        for (path, key) in [("/api/chat/history", "entries"), ("/api/chat/settings", "broker_tools"), ("/api/setup", "model_ready")] {
+            let r = page_request(port, Method::GET, path).send().await.unwrap();
+            assert_eq!(r.status(), 200, "{path}");
+            assert!(r.json::<serde_json::Value>().await.unwrap().get(key).is_some(), "{path}");
+        }
+        assert_eq!(asked.lock().unwrap().iter().map(|a| a.0).collect::<Vec<_>>(), [HelperOp::ChatHistory, HelperOp::ChatSettingsGet, HelperOp::SetupStatus]);
+        stop.cancel();
+        let (port, _state, stop, _asked) = start_chat(None, None, |_| envelope(r#"{"ok":false,"error":"nothing","hint":"x"}"#)).await;
+        for path in ["/api/chat/history", "/api/chat/settings", "/api/setup"] {
+            assert_eq!(page_request(port, Method::GET, path).send().await.unwrap().status(), 502, "{path}");
+        }
+        stop.cancel();
+        let (port, _state, stop, _asked) = start_chat(None, None, |_| HelperResult::Refused(crate::bounded::Refusal::QueueFull { capacity: 8 })).await;
+        for path in ["/api/chat/history", "/api/chat/settings", "/api/setup"] {
+            let r = page_request(port, Method::GET, path).send().await.unwrap();
+            assert_eq!(r.status(), 503, "{path}");
+            assert_eq!(r.json::<serde_json::Value>().await.unwrap()["reason"], "queue_full");
+        }
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn chat_settings_put_sends_name_value_words_and_refuses_other_bodies() {
+        let (port, _state, stop, asked) = start_chat(None, None, chat_ops).await;
+        let r = page_request(port, Method::PUT, "/api/chat/settings").json(&serde_json::json!({"broker_tools": true, "allow_free_private": false})).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        page_request(port, Method::PUT, "/api/chat/settings").json(&serde_json::json!({"broker_tools": false})).send().await.unwrap();
+        for bad in [serde_json::json!({}), serde_json::json!({"broker_tools": "yes"}), serde_json::json!({"broker_tools": true, "allow_free_private": 1})] {
+            assert_eq!(page_request(port, Method::PUT, "/api/chat/settings").json(&bad).send().await.unwrap().status(), 400, "{bad}");
+        }
+        assert_eq!(
+            *asked.lock().unwrap(),
+            vec![
+                (HelperOp::ChatSettingsSet, vec!["broker_tools=true".to_string(), "allow_free_private=false".to_string()]),
+                (HelperOp::ChatSettingsSet, vec!["broker_tools=false".to_string()]),
+            ]
+        );
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn models_settings_route_refuses_an_unknown_provider_or_agent_before_the_helper() {
+        let (port, _state, stop, asked) = start_chat(None, None, chat_ops).await;
+        let good = serde_json::json!({"enabled": {"openai": true, "nvidia": false, "claude-code": true}, "order": ["openrouter", "openai"], "agent": "claude-code", "judge_other_family": true, "acknowledged": true});
+        for bad in [
+            serde_json::json!({"enabled": {"azure": true}, "order": [], "agent": null, "judge_other_family": false}),
+            serde_json::json!({"enabled": {"--help": true}, "order": [], "agent": null, "judge_other_family": false}),
+            serde_json::json!({"enabled": {}, "order": ["openai", "azure"], "agent": null, "judge_other_family": false}),
+            serde_json::json!({"enabled": {}, "order": ["claude-code"], "agent": null, "judge_other_family": false}),
+            serde_json::json!({"enabled": {}, "order": ["openai", "openai"], "agent": null, "judge_other_family": false}),
+            serde_json::json!({"enabled": {}, "order": [], "agent": "emacs", "judge_other_family": false}),
+            serde_json::json!({"enabled": {}, "order": [], "agent": "openai", "judge_other_family": false}),
+            serde_json::json!({"enabled": {"openai": "yes"}, "order": [], "agent": null, "judge_other_family": false}),
+            serde_json::json!({"enabled": {}, "order": [], "agent": null}),
+            serde_json::json!({"enabled": {}, "order": [], "agent": null, "judge_other_family": false, "acknowledged": "yes"}),
+            serde_json::json!([]),
+        ] {
+            let r = page_request(port, Method::PUT, "/api/models/settings").json(&bad).send().await.unwrap();
+            assert_eq!(r.status(), 400, "{bad}");
+            assert!(r.json::<serde_json::Value>().await.unwrap()["error"].is_string());
+        }
+        assert_eq!(asked.lock().unwrap().len(), 0, "the helper was not asked");
+        assert_eq!(page_request(port, Method::PUT, "/api/models/settings").json(&good).send().await.unwrap().status(), 200);
+        let sent = asked.lock().unwrap()[0].clone();
+        assert_eq!(sent.0, HelperOp::ModelsSettingsSave);
+        let mut words = sent.1.clone();
+        words.sort();
+        let mut expected = ["disable=nvidia", "enable=claude-code", "enable=openai", "order=openrouter,openai", "agent=claude-code", "judge_other_family=true", "acknowledged=true"].map(String::from).to_vec();
+        expected.sort();
+        assert_eq!(words, expected);
+        assert!(sent.1.len() <= crate::helper::MAX_ARGS_IN_HELPER);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn an_agent_switched_on_without_the_warning_accepted_is_the_helpers_refusal_shown_as_400() {
+        let (port, _state, stop, _asked) = start_chat(None, None, |_| envelope(r#"{"ok":false,"error":"Using a subscription this way may breach the vendor's terms","hint":"send acknowledged"}"#)).await;
+        let body = serde_json::json!({"enabled": {"claude-code": true}, "order": [], "agent": null, "judge_other_family": false});
+        let r = page_request(port, Method::PUT, "/api/models/settings").json(&body).send().await.unwrap();
+        assert_eq!(r.status(), 400);
+        assert!(r.json::<serde_json::Value>().await.unwrap()["error"].as_str().unwrap().contains("subscription"));
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn the_agent_check_route_starts_one_check_and_reports_it() {
+        let Some(python) = py() else { return };
+        let check = crate::models::ModelsCheck::new(Arc::new(move |agent| {
+            let mut c = tokio::process::Command::new(python);
+            c.args(["-c", "import sys, time\ntime.sleep(0.4)\nprint('{\"ok\": true, \"data\": {\"agent\": \"' + sys.argv[1] + '\", \"version\": \"1\", \"reason\": \"passed\"}}')", agent]);
+            c
+        }));
+        let (port, _state, stop, asked) = start_chat(None, Some(check), chat_ops).await;
+        for bad in [serde_json::json!({}), serde_json::json!({"agent": "emacs"}), serde_json::json!({"agent": 5}), serde_json::json!({"agent": "codex", "acknowledged": "yes"})] {
+            assert_eq!(page_request(port, Method::POST, "/api/models/check").json(&bad).send().await.unwrap().status(), 400, "{bad}");
+        }
+        // not accepted, and the agent is not switched on (the stand-in status lists none): refused, and nothing started
+        let r = page_request(port, Method::POST, "/api/models/check").json(&serde_json::json!({"agent": "codex"})).send().await.unwrap();
+        assert_eq!(r.status(), 400);
+        assert!(r.json::<serde_json::Value>().await.unwrap()["error"].as_str().unwrap().contains("warning"));
+        assert_eq!(page_request(port, Method::GET, "/api/models/check").send().await.unwrap().json::<serde_json::Value>().await.unwrap()["state"], "idle");
+        let r = page_request(port, Method::POST, "/api/models/check").json(&serde_json::json!({"agent": "codex", "acknowledged": true})).send().await.unwrap();
+        assert_eq!(r.status(), 202);
+        let busy = page_request(port, Method::POST, "/api/models/check").json(&serde_json::json!({"agent": "claude-code", "acknowledged": true})).send().await.unwrap();
+        assert_eq!(busy.status(), 409);
+        let mut state = serde_json::Value::Null;
+        for _ in 0..200 {
+            state = page_request(port, Method::GET, "/api/models/check").send().await.unwrap().json().await.unwrap();
+            if state["state"] != "running" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!((state["state"].as_str(), state["agent"].as_str(), state["result"]["ok"].clone()), (Some("done"), Some("codex"), serde_json::json!(true)));
+        assert!(asked.lock().unwrap().iter().all(|(op, _)| *op == HelperOp::ModelsStatus), "the check itself is not a helper operation; only the status is read, to see whether the agent is on");
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn the_agent_check_needs_no_acceptance_for_an_agent_that_is_already_switched_on() {
+        let Some(python) = py() else { return };
+        let check = crate::models::ModelsCheck::new(Arc::new(move |agent| {
+            let mut c = tokio::process::Command::new(python);
+            c.args(["-c", "import sys\nprint('{\"ok\": true, \"data\": {\"agent\": \"' + sys.argv[1] + '\", \"version\": \"1\", \"reason\": \"passed\"}}')", agent]);
+            c
+        }));
+        let (port, _state, stop, _asked) = start_chat(None, Some(check), |_| envelope(r#"{"ok":true,"data":{"providers":[],"order":[],"agents":[{"name":"codex","enabled":true},{"name":"claude-code","enabled":false}]}}"#)).await;
+        assert_eq!(page_request(port, Method::POST, "/api/models/check").json(&serde_json::json!({"agent": "codex"})).send().await.unwrap().status(), 202);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(page_request(port, Method::POST, "/api/models/check").json(&serde_json::json!({"agent": "claude-code"})).send().await.unwrap().status(), 400, "an agent that is off still needs the acceptance");
         stop.cancel();
     }
 }

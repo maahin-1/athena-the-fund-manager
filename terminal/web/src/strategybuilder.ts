@@ -1,6 +1,6 @@
 import { compile } from './formula/parse';
-import { SavedStrategies, StrategiesError, type StrategiesIO } from './formula/strategies';
-import { PRESET_FORMS, blankForm, buildStrategy, type StrategyField, type StrategyForm, type StrategyTree } from './formula/strategy';
+import { SavedStrategies, StrategiesError, type SavedStrategy, type StrategiesIO } from './formula/strategies';
+import { PRESET_FORMS, blankForm, buildStrategy, riskText, withRisk, type StrategyField, type StrategyForm, type StrategyTree } from './formula/strategy';
 import { el } from './panels/base';
 
 const RISK_LABELS: [Exclude<StrategyField, 'name' | 'entry' | 'exit'>, string, string][] = [
@@ -25,6 +25,8 @@ export class StrategyBuilder {
   private readonly message = el('div', 'note sb-message');
   private readonly pick = el('select', 'picker');
   private readonly runButton = el('button', 'btn', 'Run');
+  /** An entry saved by an agent that is open and untouched: it runs as saved, since its formulas cannot be shown as text. */
+  private opened: SavedStrategy | null = null;
 
   constructor(io: StrategiesIO, private onRun: (tree: StrategyTree) => void) {
     this.saved = new SavedStrategies(io);
@@ -44,7 +46,7 @@ export class StrategyBuilder {
     this.pick.setAttribute('aria-label', 'saved strategies');
     this.pick.addEventListener('change', () => {
       const s = this.saved.get(this.pick.value);
-      if (s) this.fill(s.form);
+      if (s) this.open(s);
     });
     const save = el('button', 'btn', 'Save');
     save.type = 'button';
@@ -62,7 +64,10 @@ export class StrategyBuilder {
       box.rows = 2;
       box.maxLength = 500;
       box.spellcheck = false;
-      box.addEventListener('input', () => this.verdict(side, box.value, verdict));
+      box.addEventListener('input', () => {
+        this.opened = null;
+        this.verdict(side, box.value, verdict);
+      });
     }
     this.entry.placeholder = 'buy when…  for example  sma(50) crosses above sma(200)';
     this.exit.placeholder = 'sell when…  for example  sma(50) crosses below sma(200)';
@@ -104,7 +109,17 @@ export class StrategyBuilder {
     return f;
   }
 
+  private open(s: SavedStrategy): void {
+    this.fill(s.form.name ? s.form : { ...s.form, name: s.name });
+    if (s.tree && !s.form.entry.trim() && !s.form.exit.trim()) {
+      for (const [field, text] of Object.entries(riskText(s.tree))) this.risk.get(field)!.value = text; // the options it was saved with, to look at and change
+      this.opened = s;
+      this.say(`Saved by an agent: run it as saved; its formulas cannot be shown as text.${s.description ? ` ${s.description}` : ''}`);
+    }
+  }
+
   private fill(f: StrategyForm): void {
+    this.opened = null;
     this.name.value = f.name;
     this.entry.value = f.entry;
     this.exit.value = f.exit;
@@ -127,6 +142,13 @@ export class StrategyBuilder {
   }
 
   private run(): void {
+    if (this.opened?.tree) {
+      const risked = withRisk(this.opened.tree, this.form()); // the options as shown, so an edit is what runs
+      if (!risked.ok) return this.say(`${risked.field}: ${risked.message}`.replace(/^[a-z_]+: the /, 'The '), true);
+      this.say('');
+      this.onRun(risked.tree);
+      return;
+    }
     const built = buildStrategy(this.form());
     if (!built.ok) {
       this.message.className = 'note bad sb-message';
@@ -152,8 +174,17 @@ export class StrategyBuilder {
     const f = this.form();
     const name = f.name.trim();
     if (!name) return this.say('Give the strategy a name first.', true);
+    let entry: SavedStrategy;
+    if (this.opened?.tree) {
+      const risked = withRisk(this.opened.tree, f);
+      if (!risked.ok) return this.say(`${risked.field}: ${risked.message}`.replace(/^[a-z_]+: the /, 'The '), true);
+      entry = { ...this.opened, name, form: blankForm(), tree: { ...risked.tree, name } };
+    } else {
+      const built = buildStrategy(f); // a form that does not build yet is still kept, without a tree that would be stale
+      entry = { name, form: f, source: 'panel', ...(built.ok ? { tree: built.tree } : {}) };
+    }
     try {
-      await this.saved.save({ name, form: f });
+      await this.saved.save(entry);
       this.refresh();
       this.pick.value = name;
       this.say(`Saved "${name}".`);

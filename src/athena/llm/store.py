@@ -1,0 +1,260 @@
+"""The owner's model settings (``.athena/models.json``), the keys entered in the dashboard (``.athena/keys.json``) and
+the coding agents that passed their check (``.athena/agent_checks.json``).
+
+In the settings, a provider that ``enabled`` does not name is left as it is by default; a coding agent is on only when
+``enabled`` holds True for it. No message or log line here carries a key or the content of either file."""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import tempfile
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass, replace
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from athena.llm.agent_client import AGENTS, AgentClient, Runner, agent_version, run_process, self_check
+from athena.llm.envfile import DEFAULT_ENV_FILE, PROJECT_ROOT, read_setting
+
+SETTINGS_PATH = PROJECT_ROOT / ".athena" / "models.json"
+KEYS_PATH = PROJECT_ROOT / ".athena" / "keys.json"
+CHECKS_PATH = PROJECT_ROOT / ".athena" / "agent_checks.json"
+KEY_NAMES = ("NVIDIA_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY")  # each `router.ProviderSpec.key_name`
+PROVIDER_NAMES = ("nvidia", "openrouter", "openai")  # the keys of `router.PROVIDERS`; not imported: the router uses this module
+
+_log = logging.getLogger(__name__)
+_warned_undecodable: set[str] = set()  # environment files already warned about: each is read once per key
+
+
+@dataclass(frozen=True)
+class ModelSettings:
+    """What the owner chose. ``problem`` is set when the file could not be used and these are the defaults, or when
+    it names a provider or agent that does not exist and that name has no effect."""
+
+    enabled: dict[str, bool]
+    order: tuple[str, ...]
+    agent: str | None
+    judge_other_family: bool
+    problem: str = ""
+
+
+def _read_object(path: Path) -> dict[str, Any] | None:
+    """The JSON object in ``path``, or None when there is no file. Raises ``ValueError``, without the content,
+    for a file that cannot be read or holds anything else."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, RecursionError):
+        data = None
+    if not isinstance(data, dict):  # raised here, outside the handler: a parse error keeps the text it failed on
+        raise ValueError(f"{path.name} cannot be read as a JSON object")
+    return data
+
+
+def _write_object(path: Path, data: Mapping[str, Any]) -> None:
+    """Replace ``path`` in one step. ``mkstemp`` creates the file readable by its owner only, where the OS has that."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle, temporary = tempfile.mkstemp(dir=path.parent, prefix=f"{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            json.dump(data, stream, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)  # already gone when the replace succeeded
+
+
+def _parse_settings(data: Mapping[str, Any]) -> ModelSettings | None:
+    """The settings in ``data``, or None when a value has the wrong type."""
+    enabled, order = data.get("enabled", {}), data.get("order", [])
+    agent, judge = data.get("agent"), data.get("judge_other_family", False)
+    if not (
+        isinstance(enabled, dict)
+        and all(isinstance(value, bool) for value in enabled.values())
+        and isinstance(order, list)
+        and all(isinstance(name, str) for name in order)
+        and (agent is None or isinstance(agent, str))
+        and isinstance(judge, bool)
+    ):
+        return None
+    return ModelSettings(enabled, tuple(order), agent, judge)
+
+
+def load_settings(path: Path = SETTINGS_PATH) -> ModelSettings | None:
+    """The saved settings; None when there is no file; the defaults with ``problem`` set when it cannot be used.
+    A name in it that is not a provider or agent also sets ``problem``; the rest of the file is used."""
+    path = Path(path)
+    try:
+        data = _read_object(path)
+    except ValueError as error:
+        problem = str(error)
+    else:
+        if data is None:
+            return None
+        settings = _parse_settings(data)
+        if settings is not None:
+            known = (
+                set(settings.enabled) <= {*PROVIDER_NAMES, *AGENTS}
+                and set(settings.order) <= set(PROVIDER_NAMES)
+                and (settings.agent is None or settings.agent in AGENTS)
+            )
+            if known:
+                return settings
+            # the name is not repeated: it may be anything, a pasted key included
+            return replace(settings, problem=f"{path.name} names an unknown provider or agent, which has no effect")
+        problem = f"{path.name} holds a setting of the wrong type"
+    return ModelSettings({}, (), None, False, problem=f"{problem}; using the defaults")
+
+
+def save_settings(settings: ModelSettings, path: Path = SETTINGS_PATH) -> None:
+    """Write the settings; ``problem`` is a fact about one load and is not kept."""
+    data = asdict(settings)
+    del data["problem"]
+    _write_object(Path(path), data)
+
+
+def _check_name(name: str) -> None:
+    if name not in KEY_NAMES:
+        raise ValueError(f"unknown key name; expected one of {', '.join(KEY_NAMES)}")
+
+
+def _load_keys(path: Path) -> dict[str, str]:
+    data = _read_object(path) or {}
+    if not all(isinstance(value, str) for value in data.values()):
+        raise ValueError(f"{path.name} holds a value that is not text")
+    return data
+
+
+def _is_key_text(value: str) -> bool:
+    """One word of ASCII: a key goes into an HTTP header."""
+    return value.isascii() and value.isprintable() and " " not in value  # `isprintable` is false for every other space and control character
+
+
+def read_stored_keys(path: Path = KEYS_PATH) -> dict[str, str]:
+    """``load_stored_keys``, with a file that cannot be used logged and holding none."""
+    try:
+        return load_stored_keys(path)
+    except ValueError as error:
+        _log.warning("%s; no stored key is used. Fix or delete the file.", error)
+        return {}
+
+
+def load_stored_keys(path: Path = KEYS_PATH) -> dict[str, str]:
+    """The stored keys by name, stripped, without the blank ones or those holding white space, a control character or a
+    character that is not ASCII (a hand-edited file; an HTTP library may quote such a value in an error). Raises
+    ``ValueError``, without the content, for a file that cannot be used."""
+    keys = _load_keys(Path(path))
+    stripped = {name: value.strip() for name, value in keys.items()}
+    return {name: value for name, value in stripped.items() if value and _is_key_text(value)}
+
+
+def read_stored_key(name: str, path: Path = KEYS_PATH) -> str:
+    """The stored key, or "" when there is none. A file that cannot be used is logged and reads as no key."""
+    _check_name(name)
+    return read_stored_keys(path).get(name, "")
+
+
+def environment_key(
+    name: str, env_file: Path | str = DEFAULT_ENV_FILE, environ: Mapping[str, str] | None = None
+) -> str:
+    """``read_setting``, with an environment file that cannot be decoded counting as not set and warned about once."""
+    try:
+        return read_setting(name, env_file, environ)
+    except UnicodeDecodeError:  # the error holds the bytes of the file, so it is neither logged nor kept
+        if str(env_file) not in _warned_undecodable:
+            _warned_undecodable.add(str(env_file))
+            _log.warning("%s cannot be decoded; its settings are read as not set", Path(env_file).name)
+        return ""
+
+
+def key_value(name: str, value: str) -> str:
+    """``value`` as it would be stored. Raises ``ValueError``, never with the value, for one that cannot be a key."""
+    value = value.strip()
+    if not value:
+        raise ValueError(f"the value for {name} is empty")
+    if not _is_key_text(value):
+        raise ValueError(f"the value for {name} holds white space or a control character, or is not ASCII")
+    return value
+
+
+def set_key(name: str, value: str, path: Path = KEYS_PATH) -> None:
+    """Store a key. Raises ``ValueError``, never with the value, for a value that is empty or holds white space, a
+    control character or a character that is not ASCII, and rather than replace a file that cannot be read, which would
+    lose its keys."""
+    _check_name(name)
+    value = key_value(name, value)
+    path = Path(path)
+    _write_object(path, {**_load_keys(path), name: value})
+
+
+def delete_key(name: str, path: Path = KEYS_PATH) -> None:
+    """Forget a stored key; nothing to delete is not an error."""
+    _check_name(name)
+    path = Path(path)
+    keys = _load_keys(path)
+    if keys.pop(name, None) is not None:
+        _write_object(path, keys)
+
+
+def key_status(
+    env_file: Path | str = DEFAULT_ENV_FILE,
+    environ: Mapping[str, str] | None = None,
+    path: Path = KEYS_PATH,
+) -> dict[str, bool]:
+    """Whether each provider key is set, in the environment settings or in the store. Never the values."""
+    stored = read_stored_keys(path)
+    return {name: bool(environment_key(name, env_file, environ) or stored.get(name)) for name in KEY_NAMES}
+
+
+def _load_checks(path: Path) -> dict[str, Any]:
+    """The records of passed checks by agent name; a file that cannot be used holds none."""
+    try:
+        return _read_object(path) or {}
+    except ValueError:
+        return {}
+
+
+def record_check(name: str, executable: str, version: str, path: Path = CHECKS_PATH) -> None:
+    """Note that the agent at ``executable``, at this ``version``, passed ``self_check``."""
+    path = Path(path)
+    record = {"path": os.path.realpath(executable), "version": version, "checked_at": datetime.now(timezone.utc).isoformat()}
+    _write_object(path, {**_load_checks(path), name: record})
+
+
+def forget_check(name: str, path: Path = CHECKS_PATH) -> None:
+    path = Path(path)
+    checks = _load_checks(path)
+    if checks.pop(name, None) is not None:
+        _write_object(path, checks)
+
+
+def check_passed(name: str, executable: str, path: Path = CHECKS_PATH, runner: Runner = run_process) -> bool:
+    """Whether a passed check is on record for this agent, this executable and the version it reports now. The agent is
+    started (for ``--version``) only when the name and the executable already match."""
+    record = _load_checks(Path(path)).get(name)
+    if not isinstance(record, dict) or record.get("path") != os.path.realpath(executable):
+        return False
+    version = agent_version(name, executable, runner)
+    return bool(version) and record.get("version") == version
+
+
+def run_check(name: str, executable: str, path: Path = CHECKS_PATH, runner: Runner = run_process) -> tuple[bool, str, str]:
+    """``self_check`` the agent and record the outcome: ``(passed, reason, version)``. A failed check removes an earlier
+    pass.
+
+    This sends one prompt to the agent.
+    """
+    version = agent_version(name, executable, runner)
+    if not version:
+        passed, reason = False, f"{name}: the command did not answer --version, so no prompt was sent"
+    else:
+        passed, reason = self_check(AgentClient(name, path=executable, runner=runner))
+    if passed:
+        record_check(name, executable, version, path)
+    else:
+        forget_check(name, path)
+    return passed, reason, version

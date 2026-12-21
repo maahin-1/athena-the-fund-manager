@@ -12,7 +12,8 @@ from pathlib import Path
 
 import pytest
 
-from athena.agent import cli, envelope, paths, t_status, t_trade, tools
+from athena.llm import store
+from athena.agent import cli, envelope, paths, t_backtest, t_status, t_trade, tools
 from athena.brokers.desk import KillReport
 from athena.ops import gates
 
@@ -164,16 +165,29 @@ def test_a_relative_strategy_path_means_the_directory_the_command_was_typed_in(m
     root = tmp_path / "root"
     elsewhere = root / "sub"  # a strategy file must be inside the root; the command is typed in a folder of it
     elsewhere.mkdir(parents=True)
-    (elsewhere / "mine.json").write_text("{}", encoding="utf-8")
+    tree = {"name": "swing", "entry": {"op": "gt", "left": {"price": "close"}, "right": {"const": 1}}, "exit": {"op": "lt", "left": {"price": "close"}, "right": {"const": 1}}}
+    (elsewhere / "mine.json").write_text(json.dumps(tree), encoding="utf-8")
     monkeypatch.setattr(paths, "ROOT", root)
     monkeypatch.chdir(elsewhere)
-    seen: list[list[str]] = []
-    monkeypatch.setattr("athena.backtest.cli.main", lambda argv: seen.append(list(argv)) or 0)
+    seen: list[dict] = []
+    monkeypatch.setattr(t_backtest, "_backtest", lambda args: seen.append(dict(args)) or envelope.ok({"text": "x"}))
     assert cli.main(["backtest", "SBIN", "--strategy", "mine.json"]) == 0
-    assert seen == [["SBIN", f"--strategy={(elsewhere / 'mine.json').resolve()}"]]
+    assert seen[0]["strategy"].endswith("mine.json") and "sub" in seen[0]["strategy"]
+    assert os.path.isabs(seen[0]["strategy"])  # the command moves to the root next: the path must not stay relative
     seen.clear()
     assert cli.main(["backtest", "SBIN", "--strategy", '{"name": "x"}']) == 0  # JSON text is not a path
-    assert seen and seen[0][1].startswith("--strategy=") and seen[0][1] != '--strategy={"name": "x"}'
+    assert seen[0]["strategy"] == '{"name": "x"}'
+
+
+def test_cli_backtest_takes_positional_symbols_and_from_to_flags(monkeypatch):
+    seen: list[dict] = []
+    monkeypatch.setattr(t_backtest, "_backtest", lambda args: seen.append(dict(args)) or envelope.ok({"text": "x"}))
+    assert cli.main(["backtest", "SBIN", "TCS", "--from", "2019-01-01", "--to", "2023-12-31"]) == 0
+    assert seen == [{"symbols": ["SBIN", "TCS"], "from": "2019-01-01", "to": "2023-12-31"}]
+    seen.clear()
+    assert cli.main(["backtest", "SBIN", "--rule", "trend", "--curves", "--saved", "My cross"]) == 0
+    assert seen == [{"symbols": ["SBIN"], "rule": "trend", "curves": True, "saved": "My cross"}]
+    assert cli.main(["backtest", "SBIN", "--years", "5"]) == 2  # the old option is a usage mistake
 
 
 def test_a_usage_mistake_is_one_json_failure_and_exit_2(capsys):
@@ -268,7 +282,10 @@ def test_status_reports_keys_that_are_not_set_and_what_each_one_switches_off(qui
     keys = res["data"]["keys"]
     assert _states(keys) == {"OPENROUTER_API_KEY": "not set", "NVIDIA_API_KEY": "not set", "OPENAI_API_KEY": "not set"}
     assert all(set(entry) == {"state", "without"} and entry["without"] for entry in keys.values())
-    assert keys["OPENROUTER_API_KEY"]["without"] == "model calls use NVIDIA or OpenAI if set; otherwise analyse and verdict --fresh fail"
+    assert keys["OPENROUTER_API_KEY"]["without"] == (
+        "model calls use NVIDIA or OpenAI if set, or a coding agent that is switched on and checked; "
+        "with none of these analyse and verdict --fresh fail"
+    )
     assert "OpenRouter" not in keys["OPENROUTER_API_KEY"]["without"]  # it names the others, not itself
 
 
@@ -462,3 +479,14 @@ def test_dunder_main_calls_cli_main(monkeypatch):
         runpy.run_module("athena.agent", run_name="__main__")
     assert stop.value.code == 0
     assert len(calls) == 1
+
+
+def test_status_says_a_key_stored_from_the_dashboard_is_set_and_shows_no_value(quiet_status, monkeypatch, tmp_path):
+    keys = tmp_path / ".athena" / "keys.json"
+    monkeypatch.setattr(t_status, "KEYS_PATH", keys)
+    store.set_key("OPENAI_API_KEY", "stored-value-1234567890", keys)
+
+    res = tools.call("status", {})
+
+    assert _states(res["data"]["keys"]) == {"OPENROUTER_API_KEY": "not set", "NVIDIA_API_KEY": "not set", "OPENAI_API_KEY": "set"}
+    assert "stored-value" not in json.dumps(res)

@@ -112,3 +112,9 @@ Controller's calls (the owner can overrule):
 ## Order change (owner, 2026-12-19)
 
 The portfolio column (PR 4 above) is built first, right after agent-control step 2, before the compliance review and the chat. Its PR includes the origin and launch-token check for `/api/portfolio`, because that route returns private data.
+
+## Decision after the compliance review (owner, 2026-12-20)
+
+Both model routes stay: API keys and coding-agent subscriptions. The review found the subscription route conflicts with vendor terms, so the settings screen and the help page say that using it may breach the vendor's terms and can get the account limited, and it is off until the user turns it on.
+
+A chosen agent leads only interactive analysis (the `specialist` and `judge` roles, decided by role, not tier); background readers (`resolver`, `reader`, `reader_retry`) keep the API providers when any key exists, and an agent is used only after `athena models check` has passed for its program and version.

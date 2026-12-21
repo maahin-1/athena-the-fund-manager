@@ -17,7 +17,7 @@ import duckdb
 
 from athena.agent import tools
 from athena.agent.capture import as_data, run_main
-from athena.agent.envelope import fail, ok
+from athena.agent.envelope import fail, ok, rated
 from athena.agent.tools import Param, Tool, clean_symbol, redact, register
 from athena.contracts import UnknownInstrument
 from athena.fundamentals import page as fundamentals_page
@@ -347,7 +347,7 @@ register(
         name="verdict",
         summary="The stored verdict for one company; --fresh makes a new one with the models and spends model calls",
         params=(_SYMBOL, Param("fresh", bool, "make a new verdict now (spends model calls)", required=False)),
-        run=_guarded(_verdict),
+        run=_guarded(lambda args: rated(_verdict(args))),
         read_only=False,  # --fresh writes the new verdict and spends model calls
         calls_model=True,
     )
@@ -357,7 +357,7 @@ register(
         name="research",
         summary="Fundamentals, valuation and the stored verdict for one company in one answer; a part that fails is reported, not hidden",
         params=(_SYMBOL,),
-        run=_guarded(_research),
+        run=_guarded(lambda args: rated(_research(args))),
         read_only=True,
     )
 )
@@ -366,7 +366,7 @@ register(
         name="analyse",
         summary="A fresh analysis with the models; spends model calls",
         params=(_SYMBOL,),
-        run=_guarded(_analyse),
+        run=_guarded(lambda args: rated(_analyse(args))),
         read_only=False,  # it writes run logs
         calls_model=True,
     )

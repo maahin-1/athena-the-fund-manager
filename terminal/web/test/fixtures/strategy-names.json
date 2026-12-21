@@ -1,0 +1,4 @@
+{
+  "ok": ["RSI dip", "50-200 cross", "Mom_s", "Golden cross", "S1", "Zażółć gęślą", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"],
+  "bad": ["", "   ", "RSI(14) dip", "50/200 cross", "Mom's", "a\u202eevil", "line\nbreak", "tab\there", "a.b", "emoji \ud83d\udcc8", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"]
+}

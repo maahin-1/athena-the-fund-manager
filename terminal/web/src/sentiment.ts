@@ -1,6 +1,6 @@
 import { el } from './panels/base';
 import { attachSuggest } from './suggest';
-import { RECENT_KEY, attentionLines, citation, insiderReachNote, outcomeClass, outcomeLabel, readSentiment, rememberRecent, rupees, sentimentProblem, statusClass, toneClass, trustLabel, visibleNews, type ClaimView, type SentimentDoc } from './sentimentlogic';
+import { RECENT_KEY, attentionLines, citation, insiderReachNote, outcomeClass, outcomeLabel, readSentiment, rememberRecent, rupees, safeLink, sentimentProblem, statusClass, toneClass, trustLabel, visibleNews, type ClaimView, type SentimentDoc } from './sentimentlogic';
 
 export interface SentimentHost {
   /** The symbol the user chose here, for the other pages to follow. */
@@ -8,6 +8,16 @@ export interface SentimentHost {
 }
 
 const text = (tag: 'span' | 'div', cls: string, value: string): HTMLElement => el(tag, cls, value);
+
+/** An http or https link in a new tab; any other address is shown as plain text. The reader already drops those: the renderer does not rely on it. */
+export function link(label: string, href: string): HTMLElement {
+  if (!safeLink(href)) return el('span', '', label);
+  const a = el('a', '', label);
+  a.href = href;
+  a.target = '_blank';
+  a.rel = 'noopener noreferrer';
+  return a;
+}
 
 /** The Sentiment page: what the exchange and the press reported about one stock in the last 30 days, the Reddit posts that name it (when the owner has set Reddit up) and, on
  *  request, a model's reading of the news. Display only: nothing here feeds a verdict, and the page says that nothing about tone has been tested against returns. */
@@ -168,12 +178,7 @@ export class SentimentView {
     const line = el('div', 'sent-claim');
     const chip = el('span', `chip ${outcomeClass(c.outcome)}`, outcomeLabel(c.outcome));
     chip.title = c.detail;
-    const said = c.link ? el('a', '', c.text) : el('span', '', c.text);
-    if (c.link && said instanceof HTMLAnchorElement) {
-      said.href = c.link;
-      said.target = '_blank';
-      said.rel = 'noopener noreferrer';
-    }
+    const said = link(c.text, c.link);
     line.append(chip, el('span', 'note', ` ${c.publisher}, tier ${c.tier}, ${c.published.slice(0, 10)}: `), said);
     if (c.detail) line.append(el('div', 'note', `Our data: ${c.detail}`));
     return line;
@@ -249,11 +254,7 @@ export class SentimentView {
     const out: HTMLElement[] = [text('div', 'sent-section', 'Attention (India VIX from the warehouse, Wikipedia page views; tier C)')];
     for (const line of attentionLines(a)) out.push(text('div', 'note', line));
     if (a.wiki.ok && a.wiki.link) {
-      const link = el('a', '', `Open the article: ${a.wiki.article}`);
-      link.href = a.wiki.link;
-      link.target = '_blank';
-      link.rel = 'noopener noreferrer';
-      out.push(link);
+      out.push(link(`Open the article: ${a.wiki.article}`, a.wiki.link));
     }
     if (a.off.length) out.push(text('div', 'note', `Tried and not read: ${a.off.map((o) => `${o.name} (${o.reason})`).join('; ')}.`));
     out.push(text('div', 'note', a.caveat));
@@ -294,13 +295,7 @@ export class SentimentView {
       tr.append(el('td', '', r.date), el('td', '', r.source === 'nse' ? 'filing' : r.source === 'regulator' ? 'regulator' : 'press'), el('td', '', r.publisher), el('td', `tier tier-${r.tier}`, r.tier));
       tr.title = citation(r);
       const title = el('td', 'sent-title');
-      if (r.link) {
-        const a = el('a', '', r.title);
-        a.href = r.link;
-        a.target = '_blank';
-        a.rel = 'noopener noreferrer';
-        title.append(a);
-      } else title.textContent = r.title;
+      title.append(link(r.title, r.link));
       tr.append(title, el('td', 'note', r.routine ? 'routine' : r.used ? '' : 'not about this company'));
       if (r.claim) {
         const tag = el('td', '');
@@ -320,13 +315,7 @@ export class SentimentView {
         const tr = el('tr');
         tr.append(el('td', '', m.date), el('td', '', m.publisher), el('td', `tier tier-${m.tier}`, m.tier));
         const title = el('td', 'sent-title');
-        if (m.link) {
-          const a = el('a', '', m.title);
-          a.href = m.link;
-          a.target = '_blank';
-          a.rel = 'noopener noreferrer';
-          title.append(a);
-        } else title.textContent = m.title;
+        title.append(link(m.title, m.link));
         tr.append(title);
         market.append(tr);
       }
@@ -345,13 +334,7 @@ export class SentimentView {
       const box = el('div', 'sent-post');
       const head = el('div', 'note', `${p.date} · r/${p.subreddit} · ${p.score} points · ${p.comments} comments`);
       const title = el('div', 'sent-title');
-      if (p.link) {
-        const a = el('a', '', p.title);
-        a.href = p.link;
-        a.target = '_blank';
-        a.rel = 'noopener noreferrer';
-        title.append(a);
-      } else title.textContent = p.title;
+      title.append(link(p.title, p.link));
       box.append(head, title);
       if (p.snippet) box.append(el('div', 'note', p.snippet));
       posts.append(box);

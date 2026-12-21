@@ -13,7 +13,7 @@ athena status
 
 `athena status` answers with JSON: whether the dashboard is up, how the background jobs are doing, whether the data is fresh and which keys are set (never their values), with what each key switches off when it is not set. If it prints `{"ok": true, ...}`, the install works. `athena tools` lists every tool, and `athena <command> --help` shows the arguments of one. Add `--text` to print for a person instead of JSON.
 
-Every answer is one JSON object: `{ok, data, as_of}` when it worked, `{ok: false, error, hint}` when it did not. The command exits 0 on success, 1 on a failed tool and 2 on a usage mistake.
+Every answer is one JSON object: `{ok, data, as_of}` when it worked (with a `disclaimer` as well from `verdict`, `research`, `analyse` and `backtest`, to be passed on with the rating), `{ok: false, error, hint}` when it did not. The command exits 0 on success, 1 on a failed tool and 2 on a usage mistake.
 
 ## The tools
 
@@ -21,7 +21,7 @@ Every answer is one JSON object: `{ok, data, as_of}` when it worked, `{ok: false
 |---|---|---|
 | `agents_setup` | The MCP configuration for one agent client and where it goes; prints it and writes nothing | read-only |
 | `analyse` | A fresh analysis with the models; spends model calls | changes state, spends model calls |
-| `backtest` | Backtest the built-in rules, a ready-made strategy or your own strategy on one stock or ETF. It fetches prices over the network and refreshes reference data in the local store | changes state |
+| `backtest` | Backtest the built-in rules, a ready-made strategy, a saved one or your own strategy on one or more stocks or ETFs, over all the history or between two dates. It fetches prices over the network and refreshes reference data in the local store | changes state |
 | `brokers_portfolio` | Funds and holdings of the configured broker (read only) and of the paper book, with each holding's stored daily close | read-only |
 | `brokers_status` | The trading mode (paper or live), the broker in use and the brokers Athena knows | read-only |
 | `dashboard_start` | Start the dashboard in the background (the release build of the terminal), unless it is already up; with --jobs it also starts the background data jobs, which use the network and some call a model | changes state |
@@ -29,12 +29,15 @@ Every answer is one JSON object: `{ok, data, as_of}` when it worked, `{ok: false
 | `dashboard_stop` | Stop the dashboard that `dashboard start` started; it never stops one started anywhere else | changes state |
 | `fundamentals` | Key figures, quarters, annual statements, ratios and growth for one company, from the stored filings | read-only |
 | `jobs_list` | How the background data jobs are doing, and which the supervisor runs, how often, and which are switched off | read-only |
+| `models_check` | Check that a coding agent runs with its tools off and record the result; it runs the agent's --version and sends one small prompt on your subscription | changes state, spends model calls |
+| `models_status` | How models are reached: which provider keys are set (never their values), the coding agents, the judge setting and the last model that answered | read-only |
 | `research` | Fundamentals, valuation and the stored verdict for one company in one answer; a part that fails is reported, not hidden | read-only |
 | `screen` | The stored screen rows for every stock, or only the given kinds (stock, etf, ...) | read-only |
 | `search` | Find a ticker from part of a name, a ticker or an ISIN (up to 10 candidates) | read-only |
 | `status` | Is the dashboard up, how are the background jobs, is the data fresh, which keys are set | read-only |
-| `strategies_list` | The ready-made strategies, each with a one-line description | read-only |
-| `strategies_show` | One ready-made strategy in words and as its JSON definition | read-only |
+| `strategies_list` | The ready-made strategies and the saved ones, each with a one-line description, its kind (preset or saved) and whether it can run | read-only |
+| `strategies_show` | One ready-made or saved strategy in words and as its JSON definition | read-only |
+| `strategies_save` | Save a strategy under a name in the dashboard's saved strategies (checked by the backtest engine first), so that backtest can run it by name and the panel can open it | changes state |
 | `tools` | List every tool: its name, what it does, whether it only reads and whether it calls a model | read-only |
 | `trade_book` | Funds and holdings at the broker in use | read-only |
 | `trade_cancel` | Cancel one open order | changes state |
@@ -45,11 +48,33 @@ Every answer is one JSON object: `{ok, data, as_of}` when it worked, `{ok: false
 | `valuation` | Low, base and high value per share for one company, with the assumptions behind them | read-only |
 | `verdict` | The stored verdict for one company; --fresh makes a new one with the models and spends model calls | changes state, spends model calls |
 
-"Changes state" means the tool writes to local files, starts or stops a process, or places or cancels a paper order. In live mode `trade_cancel` and `trade_kill` act on real orders at the broker. "Spends model calls" means it calls a language model and counts against the daily request caps; run those only when a person asks for a fresh analysis or verdict. `backtest` also reaches the network for prices. Its `strategy` is the strategy as JSON text, or the path of a JSON file inside the Athena folder; a path anywhere else is refused.
+"Changes state" means the tool writes to local files, starts or stops a process, or places or cancels a paper order. In live mode `trade_cancel` and `trade_kill` act on real orders at the broker. "Spends model calls" means it calls a language model and counts against the monthly request caps; run those only when a person asks for a fresh analysis or verdict. `backtest` also reaches the network for prices. It takes one to ten symbols and an optional `from` and `to` (written like 2024-01-31; with neither it is the long history as always); each symbol is tested on its own against its own buy and hold and the answer adds a comparison table, with the symbols that failed (and why) and those the time limit came before listed apart. Its `strategy` is the strategy as JSON text, or the path of a JSON file inside the Athena folder; a path anywhere else, in `.athena` or `logs`, or with an environment-file name is refused. `saved` runs a strategy saved by name. `strategies_save` writes to the saved strategies, the one file the dashboard's strategy builder shares (`.athena/terminal/lists/strategies.json`, kept by the terminal as the `strategies` list): a name uses letters, digits, spaces, `_` and `-` (up to 60 characters), a taken name needs `replace`, and an entry typed in the panel is never replaced by an agent. The `athena-backtest` skill (`.agents/skills/athena-backtest/SKILL.md`) says how to turn a plain request into a strategy.
 
 `trade_preview` checks the limit price against a live price, and the only live price Athena has is the dashboard's own stream on port 8700. With the dashboard not running it answers `ok: false`, "no live price: the dashboard on port 8700 is not running", with the hint `athena dashboard start`; with it running but no price for the symbol it says so, and for a symbol that is not in the universe it points at `athena search SYMBOL`. `dashboard_start` starts the dashboard without its background data jobs (they use the network and some call a model); add `jobs` (`athena dashboard start --jobs`) to start them too.
 
-The command names follow the tool names: `trade_preview` is `athena trade preview`, `jobs_list` is `athena jobs list`, `agents_setup` is `athena agents setup`; a tool with no underscore is `athena <name>`.
+The command names follow the tool names: `trade_preview` is `athena trade preview`, `jobs_list` is `athena jobs list`, `models_status` is `athena models status`, `models_check` is `athena models check`, `agents_setup` is `athena agents setup`; a tool with no underscore is `athena <name>`.
+
+## How models are reached
+
+`athena models status` shows it. No tool writes a key or a model setting: keys are entered in the dashboard only, and are stored in `.athena/keys.json`; a key in the environment settings wins over a stored one. `last_answer` comes from the usage log, so a reply served from the cache does not change it.
+
+### A coding agent as the model
+
+Using a subscription this way may breach the vendor's terms and can get your account limited.
+
+It is off until you turn it on. Only `claude-code` can be used; `codex` and `gemini-cli` cannot be run with their tools off, and `athena models status` says why.
+
+1. Install the agent and sign in to it.
+2. Write `.athena/models.json` yourself (no tool writes it). Both fields are needed: `enabled` switches the agent on, `agent` chooses it.
+
+   ```json
+   {"enabled": {"claude-code": true}, "agent": "claude-code"}
+   ```
+
+3. Run `athena models check` (the MCP tool `models_check`). It runs the agent's `--version`, then sends one small prompt on your subscription to see that the agent has no tools and attaches no file. A pass is recorded in `.athena/agent_checks.json` for that program and version. Athena does not use the agent without a matching record, so check again after the agent updates. The check is not counted against the monthly request caps.
+4. `athena models status` shows the agent as `checked`.
+
+A checked agent answers first for the analysts and the judge (`analyse`, `verdict --fresh`, and the other work that asks as a specialist). The background readers of filings and documents keep using the API providers whenever any provider key is set, and use the agent only when there is no key.
 
 ## The portfolio in the dashboard
 
@@ -58,6 +83,45 @@ The command names follow the tool names: `trade_preview` is `athena trade previe
 What the route answers: 200 with the funds, holdings, closes and `fetched_at` (the time the broker was read); 502 when the read itself failed (`error` and `hint`); 503 when the helper could not give an answer (`reason` is `queue_full`, `held`, `deadline`, `helper_failed`, `bad_reply`, `shutting_down`, `cancel_unconfirmed` or `may_have_run`). Every answer of a call that reached the helper is kept for 30 seconds, a 502 and a 503 included (`deadline`, `helper_failed`, `bad_reply`, `may_have_run`), so a broker that is down is asked once in 30 seconds however many pages are open; a refusal before the helper (`queue_full`, `held`, `shutting_down`, `cancel_unconfirmed`) is not kept, because nothing was asked.
 
 The column has two tabs. Broker is the configured broker's funds and holdings (read in paper mode too, since you may hold real shares); Paper is the paper book. Each holding is priced in one of three ways, and the label beside the price says which: a live quote (at most a minute old) is labelled `live`; with none, the stored daily close, labelled with its day (`close 2026-12-18`); with no stored close, the last quote that did arrive, labelled with its age (`5m old`), and never `live`. A holding with none of the three shows no profit or loss. A broker symbol with a cash-market series suffix (`SBIN-EQ`, `-BE`, `-BZ`, `-SM`, `-ST`) is priced under its plain name (`SBIN`); names such as `BAJAJ-AUTO` are left as they are. The age shown after a failed refresh counts from the time the broker was last read. When the broker cannot be read, for example a failed login, the Broker tab says `not connected: <reason>` instead of showing an empty book, and the Paper tab still works. The column shrinks to a strip that keeps the profit or loss of the open tab in view.
+
+## Dashboard safety
+
+Each start of the terminal makes a new random launch token. It is kept in memory only and is put in the page the server hands out (`/` and `/index.html`); the page sends it back with every call to `/api/`. Every `/api/` route needs it, whatever the method, except `GET` and `HEAD` of three public reads: `/api/status`, `/api/derivs/*` and `/api/fund/:symbol/export`. A request without it gets 403 with `code` `token`; reload the page, for instance after the terminal was restarted. `GET /api/derivs/quotes` without the token answers only the quotes already held: it subscribes nothing on the broker's stream (`scripts/derivs-market-check.py` takes the token from the page). The page itself is given to a navigation, to a program that is not a browser and to the page's own requests, not to another site's `fetch`, image or script tag; its Content-Security-Policy allows only the terminal's own scripts and socket, the chart library's one stylesheet, and `http`/`https` requests, which a price alert's webhook needs. The Host header is checked on every path, and the Origin on `/api/` and `/ws`. The token stops other web pages; it does not stop another program on this computer, which can read the page itself.
+
+The terminal has three routes for models, each needing the token. A warm helper of its own does the work.
+
+| Route | Does | Answers |
+|---|---|---|
+| `GET /api/models/status` | what `models_status` reports | 200 with the data; 502 with `error` and `hint`; 503 with `reason` |
+| `PUT /api/models/keys/:provider` with `{"value": "..."}` | stores the key of `openrouter`, `nvidia` or `openai` | 204; 400 with `error` (unknown provider, or a value that is not one word of 1 to 256 ASCII characters); 413 for a body over 4 KiB; 500 with `error` and `hint` (the key store could not be read or written); 503 with `reason` |
+| `DELETE /api/models/keys/:provider` | forgets the stored key | 200 with `provider`, `key` and `still_set_in_environment` (`null` when the environment settings could not be read); 400 (unknown provider); 500 with `error` and `hint` (the key store could not be read or written); 503 with `reason` |
+
+A 503 with `reason` `may_have_run` on a store or a delete means the change may have happened: it is not run a second time, so read the status. A key is never shown back: no route returns it, the work status records only the name of the operation, and it is not put on a command line or in a log. A stored key is hidden from error text in every running helper as soon as the key file changes. Deleting a stored key does not remove one set in the environment settings, which wins over a stored one.
+
+## Chat in the dashboard
+
+The dashboard has a chat column at the right edge. It starts as a strip; the arrow opens it. It answers questions and runs Athena through the same tool registry the `athena` command and the MCP server use, with a policy table (`src/athena/chat/policy.py`) that decides what it may do.
+
+- **What it can run.** Reads run at once: `status`, `models_status`, `jobs_list`, `dashboard_status`, `strategies_list`, `strategies_show`, `fundamentals`, `valuation`, `research`, `screen`, `search`, and a stored `verdict`. Nothing runs from text: a tool runs only when the model's step names it in the one JSON form and the policy allows it. At most 8 steps per message.
+- **Cards.** Anything that changes state or spends model calls (`analyse`, `backtest`, `strategies_save`, a fresh `verdict`, and with broker tools on `trade_cancel` and `trade_kill`, and placing a paper order) ends the turn with a confirm card. **Run** continues within the steps left; **Dismiss** calls no model. A card can be clicked only while the server says it is open (it lasts 15 minutes). `trade_confirm`, the dashboard switches, `models_check` and `agents_setup` are never offered to the model. A paper order token is kept only in `.athena/chat/pending.json`; it is in no prompt, no history line and no reply. In live mode there is no token: the chat says to confirm at a console.
+- **Broker tools are opt-in.** Off by default. Switching them on (settings, Chat) shows the notice that funds, holdings and orders go to the model provider you chose, and names the providers that would receive them. These broker tools run **without a click** once switched on: `brokers_status` (reads the limits, no login), `brokers_portfolio` (logs in to the broker and reads funds and holdings), `trade_book`, `trade_orders` and `trade_preview` (writes a paper token and an audit line; placing the order is a card). `trade_cancel` and `trade_kill` are cards. In live mode the chat does not cancel an order (live preview only): `trade_cancel` is refused and says to use a console; `trade_kill` stays allowed because it only makes things safer.
+- **Private data and free tiers.** With broker tools on, a turn counts as private: OpenRouter requests carry the no-training / zero-retention preferences, and the free tiers are left out unless you allow free models in settings. Free tiers here are OpenRouter's `:free` models and NVIDIA's API catalogue (its terms allow NVIDIA to use prompts, and it is meant for evaluation). With both left out and no OpenAI key or coding agent, the chat answers that no model is set up and says why.
+- **Settings.** The settings area keeps keys (shown only as "set" or "not set"), the provider order, the coding agent, the judge preference and the broker tools switch. A coding agent is switched on only with the vendor-terms warning acknowledged (Python checks this, not only the page). Check sends one prompt on your own subscription, so it needs the warning accepted too, unless the agent is already switched on (the route checks this: `acknowledged` in the request). Model and chat settings are written by helper operations, never by a registry tool, so neither the chat's model nor an MCP agent can change them.
+- **History** is one file per India day in `.athena/chat/YYYY-MM-DD.jsonl`, written by Python only, with every text redacted first. Clear deletes the day files and any waiting card. Replies are never cached and paid calls go through the meter and the monthly ceiling.
+- **Wording.** Everything a model, a tool or a card says is drawn as plain text (no markdown, no images, no links). A reply that relays a rating shows the verdict notice under it. The footer reads "Answers are written by a language model and can be wrong. Not investment advice." The first-run screen and the help page ([help.md](help.md)) use the compliance review's wording; `terminal/web/src/helptext.ts` carries the same text and `tests/test_help_text.py` keeps the two equal.
+
+Routes (all need the launch token; the page sends it):
+
+| Route | Does |
+|---|---|
+| `POST /api/chat` `{"text"}` | starts a turn: 202 `{"job"}`, 400, or 409 while a turn runs |
+| `GET /api/chat/job` | the running or last turn: `state` (`idle`, `running`, `done`, `failed`), `step`, `reply`, `card`, `disclaimer`, `steps`, `error` |
+| `POST /api/chat/confirm` `{"action","decision"}` | Run or Dismiss a card (`run` or `dismiss`) |
+| `GET /api/chat/history`, `DELETE /api/chat/history` | today's entries (a card carries `id`, `kind`, `title`, `lines`, `open`); clear (409 while a turn runs) |
+| `GET /api/chat/settings`, `PUT /api/chat/settings` | `broker_tools`, `allow_free_private` |
+| `PUT /api/models/settings` | enabled providers and agents, order, agent, judge, `acknowledged` |
+| `POST /api/models/check` `{"agent","acknowledged"}`, `GET /api/models/check` | check a coding agent (one at a time; 400 without `acknowledged` unless the agent is switched on), and read the result |
+| `GET /api/setup` | `model_ready`, `broker`, `mode` (the first-run screen reads it) |
 
 ## Set up an agent
 

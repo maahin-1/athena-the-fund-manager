@@ -37,13 +37,47 @@ def portfolio(argv: Sequence[str]) -> int:
     return 0
 
 
+def models_status(argv: Sequence[str]) -> int:
+    from athena import terminal_models
+
+    return terminal_models.models_status(argv)
+
+
+def models_key_set(argv: Sequence[str]) -> int:
+    from athena import terminal_models
+
+    return terminal_models.key_set(argv)
+
+
+def models_key_delete(argv: Sequence[str]) -> int:
+    from athena import terminal_models
+
+    return terminal_models.key_delete(argv)
+
+
+def _chat(name: str) -> Callable[[Sequence[str]], int]:
+    """A chat operation, imported when it is first called, so the helper starts without them."""
+    def run(argv: Sequence[str]) -> int:
+        from athena import terminal_chat
+
+        return getattr(terminal_chat, name)(argv)
+
+    run.__name__ = name
+    return run
+
+
+CHAT_OPERATIONS = ("chat_history", "chat_clear", "chat_settings_get", "chat_settings_set", "models_settings_save", "setup_status")
+
+
 def operations() -> dict[str, Callable[[Sequence[str]], int]]:
     from athena.flow import board
     from athena.fundamentals import page
     from athena.valuation import page as valuation
     from athena.warehouse import chart_bars
 
-    return {"page": page.main, "valuation": valuation.main, "chart_bars": chart_bars.main, "flow_board": board.main, "portfolio": portfolio}
+    return {"page": page.main, "valuation": valuation.main, "chart_bars": chart_bars.main, "flow_board": board.main, "portfolio": portfolio,
+            "models_status": models_status, "models_key_set": models_key_set, "models_key_delete": models_key_delete,
+            **{name: _chat(name) for name in CHAT_OPERATIONS}}
 
 
 def handle(ops: dict[str, Callable[[Sequence[str]], int]], request: dict[str, Any]) -> dict[str, Any]:

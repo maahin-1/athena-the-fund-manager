@@ -12,7 +12,7 @@ Athena is a free-data research desk and terminal for NSE stocks. It is research 
 | The user wants | Run | Needs |
 |---|---|---|
 | A full analysis of one stock | `python -m athena.cli SBIN` | A model key; this calls a model |
-| A backtest of rules or strategies on one stock | `python -m athena.backtest SBIN --preset <name> --years 5` | Network for prices; no model, no key |
+| A backtest of rules or strategies on one or more stocks, over all the history or between dates (see the `athena-backtest` skill) | `athena backtest SBIN TCS --from 2019-01-01 --to 2023-12-31 --preset golden_cross` (one stock: `python -m athena.backtest SBIN --preset <name> --years 5`) | Network for prices; no model, no key |
 | The rules, presets and options a backtest accepts | `python -m athena.backtest --help` | Nothing |
 | The background data jobs and when each last ran | `python -m athena.ops.supervisor --list` | Nothing; read-only |
 | Jobs and data gates checked | `python -m athena.ops check` | Nothing; read-only |
@@ -25,6 +25,8 @@ Athena is a free-data research desk and terminal for NSE stocks. It is research 
 | Every tool, with what it does and what it costs | `athena tools` | Nothing; read-only |
 
 Prefer `athena <command>` wherever a tool exists: it prints one JSON object (`{ok, data, as_of}`, or `{ok: false, error, hint}`), which is easier to read than the output of the `python -m` commands. If your client supports MCP, the same tools are served by `python -m athena.agent.mcp`; `athena agents setup <agent>` prints the configuration, and `.mcp.json` already has it for Claude Code. `docs/agents.md` lists every tool and the setup for each agent. Use `python -m athena.cli SBIN` for a full analysis; `athena analyse` also spends model calls, so run it only when asked.
+
+An answer that carries a rating has a `disclaimer` field: pass it on with any rating you repeat to the user.
 
 Use `python -m athena.backtest --help` to get the real preset names before you pass `--preset`; do not guess one. `scripts/terminal.ps1` runs until stopped, so start it as a background process, never in the foreground of your own shell. It builds first (npm and cargo, which can take minutes) and opens a browser. The live mode also starts the background data-job supervisor (network, and some jobs call a model); `-Fake` uses made-up prices and starts no jobs. The terminal listens on `http://127.0.0.1:8700` (add `-Port 8701` for another port). Only start it when the user asks, and stop only a process you started, by its process id.
 

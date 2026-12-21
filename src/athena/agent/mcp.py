@@ -30,19 +30,23 @@ from mcp.server.stdio import stdio_server
 
 from athena.agent import paths, tools
 from athena.agent.envelope import dumps, fail
+from athena.agent.schema import (  # noqa: F401 - part of this module's names, as they were before the schema moved
+    ACTS_ON_BROKER_TOOLS,
+    CHANGES_STATE,
+    CHANGES_STATE_AND_BROKER,
+    SPENDS_MODEL_CALLS,
+    describe,
+    input_schema,
+    unknown_arguments,
+)
 
 SERVER_NAME = "athena"
 INSTRUCTIONS = (
     "Athena fund manager. Every tool answers with one JSON object: {ok, data, as_of} when it worked, "
     "{ok: false, error, hint} when it did not. No tool sends a real order: in live mode a person "
-    "confirms at a console."
+    "confirms at a console. A `disclaimer` field comes with a rating: pass it on with any rating "
+    "you repeat."
 )
-CHANGES_STATE = " Changes local state."
-# Cancel and kill act on the broker's own orders when the mode is live, which is more than a local change.
-CHANGES_STATE_AND_BROKER = " Changes local state; in live mode acts on real orders at the broker."
-ACTS_ON_BROKER_TOOLS = frozenset({"trade_cancel", "trade_kill"})
-SPENDS_MODEL_CALLS = " Spends model calls."
-
 # The MCP hints that the registry does not carry, in one place so what a client asks a person to approve
 # is decided here and nowhere else. ``destructiveHint``: the tool cancels orders or stops a running process.
 DESTRUCTIVE_TOOLS = frozenset({"trade_cancel", "trade_kill", "dashboard_stop"})
@@ -52,49 +56,10 @@ DESTRUCTIVE_TOOLS = frozenset({"trade_cancel", "trade_kill", "dashboard_stop"})
 OPEN_WORLD_TOOLS = frozenset({"backtest", "analyse", "verdict", "dashboard_start", "brokers_portfolio"})
 OPEN_WORLD_PREFIXES = ("trade_",)
 
-_JSON_TYPES = {str: "string", int: "integer", float: "number", bool: "boolean"}
-
 # The stdout switch in ``_run_one`` is process-wide, so one tool runs at a time, across every server in the process.
 _ONE_AT_A_TIME = threading.Lock()
 # So that one worker thread waits for that lock, not one per queued call: a burst of calls cannot use up the thread pool.
 _ONE_THREAD = anyio.CapacityLimiter(1)
-
-
-def _json_type(param: tools.Param) -> str:
-    try:
-        return _JSON_TYPES[param.kind]
-    except KeyError:
-        raise TypeError(f"parameter {param.name!r} has a type with no JSON form: {param.kind!r}") from None
-
-
-def input_schema(tool: tools.Tool) -> dict[str, Any]:
-    """The JSON schema of a tool's arguments, from its ``Param`` list."""
-    properties: dict[str, Any] = {}
-    for param in tool.params:
-        item: dict[str, Any] = {"type": _json_type(param)}
-        if param.choices:
-            item["enum"] = list(param.choices)
-        prop = {"type": "array", "items": item} if param.many else item
-        prop["description"] = param.help
-        if param.default is not None:
-            prop["default"] = param.default
-        properties[param.name] = prop
-    schema: dict[str, Any] = {"type": "object", "properties": properties, "additionalProperties": False}
-    required = [param.name for param in tool.params if param.required]
-    if required:
-        schema["required"] = required
-    return schema
-
-
-def describe(tool: tools.Tool) -> str:
-    """The tool's summary, then what a caller should know before using it."""
-    says_model_calls = "model call" in tool.summary.lower()  # do not say it twice
-    changes = CHANGES_STATE_AND_BROKER if tool.name in ACTS_ON_BROKER_TOOLS else CHANGES_STATE
-    notes = ("" if tool.read_only else changes) + (SPENDS_MODEL_CALLS if tool.calls_model and not says_model_calls else "")
-    if not notes:
-        return tool.summary
-    # a summary with no full stop would run into the note
-    return (tool.summary if tool.summary.endswith((".", "!", "?")) else tool.summary + ".") + notes
 
 
 def is_open_world(tool: tools.Tool) -> bool:
@@ -132,25 +97,6 @@ def _as_result(result: Any) -> types.CallToolResult:
 
 async def _list_tools(ctx: ServerRequestContext, params: types.PaginatedRequestParams | None) -> types.ListToolsResult:
     return types.ListToolsResult(tools=[_mcp_tool(tool) for _, tool in sorted(tools.REGISTRY.items())])
-
-
-def unknown_arguments(name: str, given: Any) -> dict | None:
-    """A failure naming the arguments the tool does not have, or None when there are none (or the tool is not known).
-
-    The tools read the keys they know and would drop the rest without a word, so a misspelt option (``from`` for ``years``)
-    would run the call as if it had not been given. Better to say so.
-    """
-    tool = tools.REGISTRY.get(name)
-    if tool is None or not isinstance(given, dict):
-        return None
-    known = [param.name for param in tool.params]
-    extra = sorted(str(key)[:40] for key in given if key not in known)
-    if not extra:
-        return None
-    return fail(
-        f"unknown argument(s) for {name}: {', '.join(extra)}",
-        f"the arguments of {name} are: {', '.join(known) or 'none'}",
-    )
 
 
 async def _call_tool(ctx: ServerRequestContext, params: types.CallToolRequestParams) -> types.CallToolResult:

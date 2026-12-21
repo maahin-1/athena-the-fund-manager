@@ -8,6 +8,8 @@ from typing import Any
 
 import streamlit as st
 
+from athena.disclaimer import VERDICT_NOTICE
+
 UNCALIBRATED_HELP = (
     "Conviction is capped and scaled down because the analysts' confidence has not yet been checked against what stocks went on to do. "
     "In the point-in-time test none of them beat always giving the most common answer."
@@ -50,6 +52,7 @@ def render_verdict(verdicts: Any, symbol: str) -> None:
         st.info("No verdict yet for this stock. Making one takes about half a minute and uses the model.")
     else:
         st.write(f"**{shown['headline']}**")
+        st.caption(VERDICT_NOTICE)
         st.caption(shown["age"])
         if shown["reasons"]:
             st.warning("Out of date: " + "; ".join(shown["reasons"]) + ".")

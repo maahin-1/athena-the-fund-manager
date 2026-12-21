@@ -1,3 +1,4 @@
+import { VERDICT_NOTICE } from './disclaimer';
 import { pct } from './format';
 import { el } from './panels/base';
 import { toneOfBand, toneOfSignal } from './verdictdata';
@@ -99,7 +100,7 @@ export function renderLive(view: LiveView, pick: (identifier: string) => void): 
   box.append(el('div', 'rname', `${view.identifier} · ${view.name} · ${view.asset_class} · matched by ${view.match.trim()}`));
   const head = el('div', 'vhead');
   head.append(el('span', `chip big ${toneOfBand(v?.verdict ?? '')}`, v?.verdict ?? 'no view'), el('span', 'vconv', `conviction ${v?.conviction ?? '—'}`));
-  box.append(head);
+  box.append(head, el('div', 'note', VERDICT_NOTICE));
   if (v?.pre_overlay_verdict) {
     box.append(el('div', 'flagline', `Held back from ${v.pre_overlay_verdict} by ${v.held_back_by === 'price data' ? 'unreliable price data' : 'your risk limits'}: the specialists said ${v.pre_overlay_verdict}.`));
   }

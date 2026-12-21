@@ -111,7 +111,7 @@ export class ChartPanel extends Panel {
   private makeChart(): void {
     const chart = createChart(this.host, {
       autoSize: true,
-      layout: { background: { type: ColorType.Solid, color: css('--bg-panel') }, textColor: css('--fg-dim'), fontFamily: 'inherit', attributionLogo: false, panes: { separatorColor: css('--border') } },
+      layout: { background: { type: ColorType.Solid, color: css('--bg-panel') }, textColor: css('--fg-dim'), fontFamily: 'inherit', attributionLogo: true, panes: { separatorColor: css('--border') } },
       grid: { vertLines: { color: css('--grid') }, horzLines: { color: css('--grid') } },
       crosshair: { mode: CrosshairMode.Normal },
       rightPriceScale: { borderColor: css('--border') },

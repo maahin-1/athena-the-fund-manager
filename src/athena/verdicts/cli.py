@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from athena.clock import utc_now
+from athena.disclaimer import VERDICT_NOTICE
 from athena.llm.envfile import DEFAULT_ENV_FILE
 from athena.verdicts.calibration import CALIBRATION_PATH, DEFAULT_EVIDENCE, Calibration
 from athena.verdicts.runner import VerdictRunner
@@ -61,7 +62,7 @@ def live_runner(
 
         router = router or build_router(env_file=env_file)
         judge_client = router.client_for("judge")
-        council = Council(client, judge_client, ", ".join(getattr(judge_client, "names", [])) or "unknown", council_mode)
+        council = Council(client, judge_client, ", ".join(getattr(judge_client, "names", [])) or "unknown", council_mode, judge_for=getattr(router, "judge_client", None))
     return VerdictRunner(db_path, specialists, calibration if calibration is not None else Calibration.load(), utc_now, model=model, model_facts=live_facts(), news=news, council=council)
 
 
@@ -70,6 +71,7 @@ def describe(stored: dict[str, Any]) -> str:
     verdict = payload["verdict"]
     lines = [
         f"{stored['symbol']}: {verdict['verdict']}, conviction {verdict['conviction']} ({verdict['calibration']}; raw {verdict['raw_conviction']})",
+        f"  {VERDICT_NOTICE}",
         f"  made {stored['made_at']:%Y-%m-%d %H:%M} UTC from prices to {stored['data_as_of']}; {payload['why']}",
     ]
     decision = payload.get("decision")
@@ -79,6 +81,8 @@ def describe(stored: dict[str, Any]) -> str:
     if council and council.get("judge"):
         j = council["judge"]
         lines.append("  council: " + (f"judge failed ({j['failed']})" if "failed" in j else f"{j['stance']} (blend {j['blend_rating']}), conviction {j['conviction']}; {j['why']}"))
+        if j.get("family_check") == "same" and "failed" not in j:
+            lines.append("  council: judge family same as analysts")
     for name, out in payload["specialists"].items():
         lines.append(f"  {name}: {out['signal']} {out['confidence']} ({out['data_coverage']})")
     for name, why in payload["skipped"].items():
@@ -145,6 +149,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             stale = "" if state["inputs"]["fresh"] else f"; STALE INPUTS, a new verdict cannot be made: {state['inputs']['reason']}"
             print(f"{symbol}: {latest['payload']['verdict']['verdict']} made {latest['made_at']:%Y-%m-%d}" + (f"; out of date: {'; '.join(state['reasons'])}" if state["reasons"] else "") + stale)
         print(f"{len(symbols)} stocks with a verdict")
+        if symbols:
+            print(VERDICT_NOTICE)
         return 0
     runner = live_runner(args.db, council_mode=args.council)
     started = utc_now()
