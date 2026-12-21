@@ -108,3 +108,79 @@ def test_a_build_with_a_failed_step_is_a_warning_naming_the_step():
 def test_a_build_older_than_a_day_and_a_half_is_stale():
     level, line = assess_build(status(), NOW + timedelta(hours=40))
     assert level == BAD and "stale" in line and "40 hours" in line
+
+
+# ---- the build says which step it is in and how long each took
+class Ticker:
+    """A clock the steps advance by hand."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+
+def test_each_step_says_when_it_starts_and_how_long_it_took(monkeypatch):
+    ticks = Ticker()
+    monkeypatch.setattr("athena.warehouse.build.ingest_actions", lambda *a, **k: ticks.__setattr__("now", ticks.now + 90.0) or {"rows": 0})
+    lines = []
+    outcome = run_build(Warehouse(":memory:"), NOW, FIRST, archive, Store({date(2026, 10, 9): {"TCS": ROW}}), lists, lambda s: GOOD, 0, on_progress=lines.append, clock=ticks)
+    assert lines.index("prices: started") < lines.index("actions: started") < lines.index("indices: started")
+    assert any(line.startswith("actions: ") and "(took 90 s)" in line for line in lines)
+    by_name = {s["name"]: s for s in outcome["steps"]}
+    assert by_name["actions"]["seconds"] == 90.0 and by_name["prices"]["seconds"] == 0.0
+    assert outcome["finished"] is True
+
+
+def test_a_partial_status_is_written_after_each_step(tmp_path, monkeypatch):
+    path, reports = tmp_path / "status.json", tmp_path / "reports"
+    seen = []
+
+    def on_step(partial):
+        write_build_status(partial, NOW, None, path, reports)
+        seen.append(json.loads(path.read_text(encoding="utf-8")))
+
+    def third(*a, **k):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("athena.warehouse.build.ingest_indices", third)  # prices, actions, then indices: the third step
+    try:
+        run_build(Warehouse(":memory:"), NOW, FIRST, archive, Store({date(2026, 10, 9): {"TCS": ROW}}), lists, lambda s: GOOD, 0, on_step=on_step)
+    except KeyboardInterrupt:
+        pass
+    last = json.loads(path.read_text(encoding="utf-8"))
+    assert last["finished"] is False and last["finished_at"] is None and last["in_progress"] == "indices"
+    assert [s["name"] for s in last["steps"]] == ["prices", "actions"]
+    assert "not finished" in (reports / "build_latest.md").read_text(encoding="utf-8") and "in step indices" in (reports / "build_latest.md").read_text(encoding="utf-8")
+    assert len(seen) == 5  # before and after each of two steps, and before the third
+
+
+def test_the_monitor_reads_a_partial_status_as_a_build_that_has_not_finished(tmp_path):
+    from athena.warehouse.monitor import assess_build
+
+    partial = {"ok": True, "steps": [], "last_loaded_day": "2026-10-09", "finished": False, "in_progress": "statements", "started_at": NOW.isoformat(), "finished_at": None}
+    level, line = assess_build(partial, NOW + timedelta(hours=2))
+    assert level == WARN and "in statements" in line
+    assert assess_build(partial, NOW + timedelta(days=5))[0] == BAD
+
+
+def test_long_loops_report_every_hundred_items():
+    from athena.warehouse.packets import build_packets
+    from athena.warehouse.statements import refresh_statements
+
+    w = Warehouse(":memory:")
+    w.upsert_day(date(2026, 10, 9), {"S0": ROW}, NOW)
+    w.set_universe([(f"S{i}", "stock", f"Stock {i}", "") for i in range(250)], NOW)
+    ticks, lines = Ticker(), []
+
+    def fetch(symbol):
+        ticks.now += 60.0
+        return GOOD
+
+    refresh_statements(w, fetch, NOW, 250, sleep=lambda s: None, on_progress=lines.append, clock=ticks)
+    progress = [line for line in lines if line.startswith("statements: ")]
+    assert progress == ["statements: 100 of 250 tried, 100.0 min so far", "statements: 200 of 250 tried, 200.0 min so far"]
+    packet_lines = []
+    build_packets(w, NOW, on_progress=packet_lines.append, clock=ticks)
+    assert [line.split(" min")[0] for line in packet_lines if line.startswith("packets: ")][:2] == ["packets: 100 of 250 looked at, 0.0", "packets: 200 of 250 looked at, 0.0"]

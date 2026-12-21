@@ -65,6 +65,13 @@ def assess_build(status: dict[str, Any] | None, now: datetime) -> tuple[str, str
     """(level, one line) for the nightly build: ok, warn (a step failed), bad (no recent build), none (never run)."""
     if status is None:
         return NONE, "no build status found: the nightly build has not run"
+    if status.get("finished") is False:  # a build that is running, or that was killed: the record written after each step says how far it got
+        began = _parse(status.get("started_at", ""))
+        hours = (now - began).total_seconds() / 3600 if began else float("inf")
+        where = status.get("in_progress") or "between steps"
+        if hours > STALE_BUILD_HOURS:
+            return BAD, f"the build that started {hours:.0f} hours ago never finished (it was in {where}; prices to {status.get('last_loaded_day')})"
+        return WARN, f"a build started {hours:.1f} h ago has not finished (in {where}; prices to {status.get('last_loaded_day')}); a killed run stops here"
     finished = _parse(status.get("finished_at", ""))
     age_hours = (now - finished).total_seconds() / 3600 if finished else float("inf")
     if age_hours > STALE_BUILD_HOURS:

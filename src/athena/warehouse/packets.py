@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from datetime import date, datetime, time, timedelta, timezone
+from time import monotonic
 from typing import Any
 
 from athena.technicals.packet import build_technical_packet
@@ -12,7 +13,7 @@ from athena.metrics.fundamentals import build_fundamentals_packet
 from athena.trading_calendar import ist_date
 from athena.warehouse.history import adjusted_history
 from athena.warehouse.screen import screen_row
-from athena.warehouse.statements import STALE_OK_DAYS
+from athena.warehouse.statements import PROGRESS_EVERY, STALE_OK_DAYS
 from athena.warehouse.warehouse import ETF, STOCK, Warehouse
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -80,6 +81,7 @@ def build_packets(
     industry: Callable[[str, date], dict[str, Any] | None] | None = None,
     filings: Callable[[str], tuple[dict[str, Any], datetime] | None] | None = None,
     valuations: Mapping[str, Mapping[str, Any]] | None = None,
+    clock: Callable[[], float] = monotonic,
 ) -> dict[str, Any]:
     """Technical packets for every stock and ETF with enough recent prices; fundamentals packets for every stock whose statements
     are held. `industry(symbol, day)` (optional) gives a stock's industry benchmarks for its fundamentals packet. `filings(symbol)` (optional) gives the statements
@@ -94,7 +96,11 @@ def build_packets(
     chosen = set(symbols) if symbols is not None else None
     rows: list[tuple[str, str, date, list[str], dict[str, Any]]] = []
     screen: list[dict[str, Any]] = []
-    for entry in warehouse.universe():
+    entries = warehouse.universe()
+    began = clock()
+    for seen, entry in enumerate(entries):
+        if seen and seen % PROGRESS_EVERY == 0:
+            on_progress(f"packets: {seen} of {len(entries)} looked at, {(clock() - began) / 60:.1f} min so far")
         symbol, kind = entry["symbol"], entry["kind"]
         if kind not in (STOCK, ETF) or (chosen is not None and symbol not in chosen):
             continue

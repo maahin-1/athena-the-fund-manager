@@ -15,6 +15,7 @@ RETRY_EMPTY_DAYS = 90
 RETRY_ERROR_DAYS = 1
 GAP_SECONDS = 1.0  # between requests: Yahoo is unofficial and throttles
 MAX_CONSECUTIVE_ERRORS = 5  # five failures in a row: the source is refusing us, stop and try again tomorrow
+PROGRESS_EVERY = 100  # items between progress lines in a long loop
 KINDS = ("stock",)  # ETFs have no statements and SME-platform names are thinly covered
 
 
@@ -54,13 +55,18 @@ def refresh_statements(
     budget: int,
     sleep: Callable[[float], None] = time.sleep,
     on_progress: Callable[[str], None] = lambda text: None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
     """Fetch up to `budget` due stocks. Returns what happened. Never raises for one stock's failure."""
     last_day = warehouse.last_loaded_day()
     todo = queue(warehouse, now, last_day)
     summary: dict[str, Any] = {"due": len(todo), "ok": 0, "empty": 0, "error": 0, "stopped": False}
     streak = 0
-    for symbol in todo[:budget]:
+    work = todo[:budget]
+    began = clock()
+    for done, symbol in enumerate(work):
+        if done and done % PROGRESS_EVERY == 0:
+            on_progress(f"statements: {done} of {len(work)} tried, {(clock() - began) / 60:.1f} min so far")
         try:
             payload = fetch(symbol)
         except Exception as exc:  # the free source can fail in many ways (network, rate limit, format)

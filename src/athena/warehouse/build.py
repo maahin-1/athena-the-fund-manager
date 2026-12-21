@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import time
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -80,20 +81,36 @@ def run_build(
     renames_fetch: Callable[[], Any] | None = None,
     members_get: Callable[[str], bytes | None] | None = None,
     events_get: Callable[[str], bytes | None] | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    on_step: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Run every step of the nightly build, one failing never stopping the next, and say what each did. The price step is the one the
-    others lean on: if it stopped early the build is not ok even when the later steps ran."""
+    others lean on: if it stopped early the build is not ok even when the later steps ran.
+
+    Each step says `<name>: started` before it begins and how long it took (`seconds`, from `clock`) when it ends. `on_step` is given the run so far (`finished: False` and the step in
+    progress) before and after every step, so a run that is killed still leaves a record of how far it got."""
     steps: list[dict[str, Any]] = []
 
+    def partial(running: str | None) -> None:
+        if on_step is not None:
+            on_step({"ok": all(s["ok"] for s in steps), "steps": list(steps), "last_loaded_day": str(warehouse.last_loaded_day()), "finished": False, "in_progress": running})
+
     def step(name: str, work: Callable[[], Any], is_ok: Callable[[Any], bool] = lambda result: True) -> Any:
+        on_progress(f"{name}: started")
+        partial(name)
+        began = clock()
         try:
             result = work()
         except Exception as exc:  # a step's failure is recorded; the data it did not refresh keeps its last good value
-            steps.append({"name": name, "ok": False, "detail": f"{type(exc).__name__}: {str(exc)[:160]}"})
-            on_progress(f"{name}: FAILED ({type(exc).__name__}: {str(exc)[:100]})")
+            seconds = round(clock() - began, 1)
+            steps.append({"name": name, "ok": False, "detail": f"{type(exc).__name__}: {str(exc)[:160]}", "seconds": seconds})
+            on_progress(f"{name}: FAILED ({type(exc).__name__}: {str(exc)[:100]}) after {seconds:g} s")
+            partial(None)
             return None
-        steps.append({"name": name, "ok": bool(is_ok(result)), "detail": result})
-        on_progress(f"{name}: {result}")
+        seconds = round(clock() - began, 1)
+        steps.append({"name": name, "ok": bool(is_ok(result)), "detail": result, "seconds": seconds})
+        on_progress(f"{name}: {result} (took {seconds:g} s)")
+        partial(None)
         return result
 
     step("prices", lambda: ingest_prices(warehouse, price_store, first, now), lambda r: not r["stopped"] and not r["failed"])
@@ -107,22 +124,24 @@ def run_build(
     step("indices", lambda: ingest_indices(warehouse, get, first, now), lambda r: not r["stopped"] and not r["failed"])
     step("universe", lambda: ingest_universe(warehouse, *lists(), now))
     if statements_budget and statements_fetch is not None:
-        step("statements", lambda: refresh_statements(warehouse, statements_fetch, now, statements_budget), lambda r: not r["stopped"])
-    step("packets", lambda: build_packets(warehouse, now, industry=packet_lookup(), filings=packet_filings(), valuations=latest_snapshots()), lambda r: not r["failed"])
-    return {"ok": all(s["ok"] for s in steps), "steps": steps, "last_loaded_day": str(warehouse.last_loaded_day())}
+        step("statements", lambda: refresh_statements(warehouse, statements_fetch, now, statements_budget, on_progress=on_progress, clock=clock), lambda r: not r["stopped"])
+    step("packets", lambda: build_packets(warehouse, now, on_progress=on_progress, industry=packet_lookup(), filings=packet_filings(), valuations=latest_snapshots(), clock=clock), lambda r: not r["failed"])
+    return {"ok": all(s["ok"] for s in steps), "steps": steps, "last_loaded_day": str(warehouse.last_loaded_day()), "finished": True}
 
 
-def write_build_status(status: dict[str, Any], started: datetime, finished: datetime, path: Path = BUILD_STATUS_PATH, report_dir: Path = REPORT_DIR) -> Path:
+def write_build_status(status: dict[str, Any], started: datetime, finished: datetime | None, path: Path = BUILD_STATUS_PATH, report_dir: Path = REPORT_DIR) -> Path:
     """Save the run as JSON for the monitor and as a short report for people."""
-    record = {**status, "started_at": started.isoformat(), "finished_at": finished.isoformat()}
+    done = status.get("finished", True) and finished is not None  # a partial record (`finished: False`) has no end time, so the monitor does not read it as a finished build
+    record = {**status, "started_at": started.isoformat(), "finished_at": finished.isoformat() if done else None}
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(record, indent=1, default=str), encoding="utf-8")
     lines = [
         f"# Nightly build, {started:%Y-%m-%d %H:%M} UTC",
         "",
-        f"- Result: **{'ok' if status['ok'] else 'problems'}**; took {(finished - started).total_seconds() / 60:.1f} minutes; prices to {status['last_loaded_day']}.",
+        (f"- Result: **{'ok' if status['ok'] else 'problems'}**; took {(finished - started).total_seconds() / 60:.1f} minutes; prices to {status['last_loaded_day']}."
+         if done else f"- Result: **not finished**; in step {status.get('in_progress') or 'between steps'}; prices to {status['last_loaded_day']}."),
         "",
-    ] + [f"- {'ok' if s['ok'] else 'FAILED'} {s['name']}: {s['detail']}" for s in status["steps"]]
+    ] + [f"- {'ok' if s['ok'] else 'FAILED'} {s['name']}: {s['detail']}" + (f" ({s['seconds'] / 60:.1f} min)" if "seconds" in s else "") for s in status["steps"]]
     report_dir.mkdir(parents=True, exist_ok=True)
     report = report_dir / f"build_{started:%Y%m%d_%H%M}.md"
     report.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -148,7 +167,7 @@ def main(argv: list[str] | None = None) -> int:
             from athena.pit.bhavcopy import ArchiveClient, BhavcopyStore
 
             client = ArchiveClient()
-            outcome = run_build(warehouse, started, first, client.get, BhavcopyStore(client), masters, default_fetch, args.statements, on_progress=print, full_actions=bool(args.since), renames_fetch=fetch_symbol_changes, members_get=client.get, events_get=client.get)
+            outcome = run_build(warehouse, started, first, client.get, BhavcopyStore(client), masters, default_fetch, args.statements, on_progress=print, full_actions=bool(args.since), renames_fetch=fetch_symbol_changes, members_get=client.get, events_get=client.get, on_step=lambda partial: write_build_status(partial, started, None))
             ok = outcome["ok"]
             print("report:", write_build_status(outcome, started, utc_now()))
         print(format_status(warehouse.status(first, ready_through(started)), first))

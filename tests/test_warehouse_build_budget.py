@@ -1,0 +1,119 @@
+"""Where do the three hours of the `prices` job go? A simulation, offline: `run_build` runs with the real step spacing constants (the 1 s gap of the statements queue, `open_read`'s five
+tries 0.4 s apart) and a clock that only the fakes' costs and `sleep` move, over a universe of 2,500 stocks and 300 statement fetches. The costs of the exchange steps and of one Yahoo
+request are assumptions written down below; what the test shows is which step can use up the budget by itself and what a busy fundamentals store costs per symbol."""
+import contextlib
+import json
+from datetime import date, datetime, timedelta, timezone
+
+import duckdb
+import pytest
+
+from athena.fundamentals import packet_source
+from athena.fundamentals import store as fund_store
+from athena.warehouse import build
+from athena.warehouse.statements import GAP_SECONDS, refresh_statements
+from athena.warehouse.warehouse import Warehouse
+
+IST = timezone(timedelta(hours=5, minutes=30))
+NOW = datetime(2026, 12, 21, 20, 30, tzinfo=IST)
+FIRST = date(2026, 12, 1)
+STOCKS = 2500
+STATEMENTS = 300
+# What one step costs when nothing is wrong (seconds), assumed from the shape of the work: the exchange files are one request per day or per list, with a polite gap.
+FIXED_SECONDS = {"prices": 12 * 60, "actions": 3 * 60, "renames": 30, "members": 30, "events": 30, "indices": 2 * 60, "universe": 30}
+YAHOO_SECONDS = 4.0  # one stock's statements: several yfinance requests
+YAHOO_THROTTLED_SECONDS = 40.0  # the same when Yahoo throttles and the library backs off
+PACKET_SECONDS = 0.03  # building one stock's packets from the warehouse
+FREE_STORE_SECONDS = 0.005  # opening the fundamentals store for one symbol when no job holds it
+
+
+class Clock:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+def simulate(monkeypatch, tmp_path, yahoo_seconds=YAHOO_SECONDS, store_busy=False):
+    clock = Clock()
+    warehouse = Warehouse(":memory:")
+    warehouse.set_universe([(f"S{i}", "stock", f"Stock {i}", "") for i in range(STOCKS)], NOW)
+    path = tmp_path / "fund.duckdb"
+    path.write_bytes(b"")  # exists, so the store is opened (and found busy), not reported missing
+
+    def fixed(name, result):
+        def work(*args, **kwargs):
+            clock.sleep(FIXED_SECONDS[name])
+            return result
+
+        return work
+
+    for attribute, name, result in (("ingest_prices", "prices", {"stopped": False, "failed": []}), ("ingest_actions", "actions", {}), ("refresh_renames", "renames", {}),
+                                   ("refresh_members", "members", {}), ("refresh_events", "events", {}), ("ingest_indices", "indices", {"stopped": False, "failed": []}),
+                                   ("ingest_universe", "universe", {})):
+        monkeypatch.setattr(build, attribute, fixed(name, result))
+    monkeypatch.setattr(build, "packet_lookup", lambda: None)
+    monkeypatch.setattr(build, "latest_snapshots", lambda: {})
+    real_statements = build.refresh_statements
+    monkeypatch.setattr(build, "refresh_statements", lambda w, f, n, b, **kw: real_statements(w, f, n, b, sleep=clock.sleep, **kw))
+
+    real_open_read, real_connect = fund_store.open_read, duckdb.connect
+
+    def open_read(p):
+        return real_open_read(p, sleep=clock.sleep)  # the real tries and pauses
+
+    def connect(database, *args, **kwargs):
+        if str(database) == str(path):
+            raise duckdb.IOException("the store is held by a running job")
+        return real_connect(database, *args, **kwargs)
+
+    class Free(contextlib.AbstractContextManager):
+        def __exit__(self, *exc):
+            return None
+
+    if store_busy:
+        monkeypatch.setattr(packet_source, "open_read", open_read)
+        monkeypatch.setattr(duckdb, "connect", connect)
+    else:
+        def free(p):
+            clock.sleep(FREE_STORE_SECONDS)
+            return Free()
+
+        monkeypatch.setattr(packet_source, "open_read", free)
+        monkeypatch.setattr(packet_source, "payload_from_store", lambda store, symbol: None)
+    monkeypatch.setattr(build, "packet_filings", lambda: packet_source.packet_filings(path))
+
+    def packets(warehouse_, now, on_progress=None, filings=None, **kwargs):
+        for i in range(STOCKS):
+            clock.sleep(PACKET_SECONDS)
+            filings(f"S{i}")
+        return {"failed": []}
+
+    monkeypatch.setattr(build, "build_packets", packets)
+    outcome = build.run_build(warehouse, NOW, FIRST, lambda url: b"[]", object(), lambda: ({}, {}), lambda symbol: {"annual": {"income": {"Net Income": {"2025-03-31": 1.0}}}} if clock.sleep(yahoo_seconds) is None else None,
+                              STATEMENTS, clock=clock, renames_fetch=lambda: None, members_get=lambda url: None, events_get=lambda url: None)
+    minutes = {s["name"]: s["seconds"] / 60 for s in outcome["steps"]}
+    return minutes, clock.now / 60, outcome
+
+
+@pytest.mark.parametrize("scenario", ["normal", "busy_store", "yahoo_throttled"])
+def test_simulated_minutes_per_step_in_three_scenarios(monkeypatch, tmp_path, scenario):
+    minutes, total, outcome = simulate(monkeypatch, tmp_path, yahoo_seconds=YAHOO_THROTTLED_SECONDS if scenario == "yahoo_throttled" else YAHOO_SECONDS, store_busy=scenario == "busy_store")
+    assert set(minutes) == {"prices", "actions", "renames", "members", "events", "indices", "universe", "statements", "packets"}
+    assert sum(minutes.values()) == pytest.approx(total, abs=0.1)  # every simulated minute belongs to a step
+    assert outcome["steps"][-1]["seconds"] == pytest.approx(minutes["packets"] * 60, abs=0.1)
+    assert minutes["statements"] == pytest.approx(STATEMENTS * (GAP_SECONDS + (YAHOO_THROTTLED_SECONDS if scenario == "yahoo_throttled" else YAHOO_SECONDS)) / 60, abs=0.5)
+    per_symbol = minutes["packets"] * 60 / STOCKS
+    if scenario == "busy_store":
+        assert per_symbol >= 1.5  # five tries, four pauses of 0.4 s, for every symbol: the store is opened once per symbol
+        assert minutes["packets"] > 60
+    else:
+        assert per_symbol < 0.1
+    if scenario == "yahoo_throttled":
+        assert minutes["statements"] > 180  # this step alone is longer than the job's three hours
+    else:
+        assert total < 180
