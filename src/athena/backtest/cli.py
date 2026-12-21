@@ -4,7 +4,7 @@ import argparse
 import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import date, timedelta
 
 from athena.adapters.prices import JugaadPriceAdapter, YahooPriceAdapter, ohlcv_chain
 from athena.backtest.blinding import blind_bars
@@ -40,6 +40,9 @@ class BacktestWorld:
     riskfree: Series  # Nifty 1D Rate Index levels, for the Sharpe ratio
     index: Series  # NIFTY 50 closes, for the market comparison
     notes: Callable[[str], Sequence[str]] = lambda symbol: ()  # what was adjusted in a symbol's bars, or could not be explained
+    fetch_since: Callable[[str, date], list[Bar]] | None = None  # checked bars from a date to the latest, for a dated request
+    market_since: Callable[[date], tuple[Series, Series]] | None = None  # (rate, NIFTY 50) covering a date, when it is earlier than `riskfree`
+    today: Callable[[], date] = lambda: ist_date(utc_now())  # the India date, which a dated request counts its fetch back from
 
 
 def live_world(years: int = BACKTEST_YEARS) -> BacktestWorld:
