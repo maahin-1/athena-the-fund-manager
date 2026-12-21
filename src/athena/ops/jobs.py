@@ -126,6 +126,32 @@ def clear_unresolved(lock: str, lock_dir: Path = LOCK_DIR) -> bool:
     return found
 
 
+def holder(lock: str, lock_dir: Path = LOCK_DIR) -> tuple[int, str] | None:
+    """Who holds `lock` now, as (pid, job name), without taking it. None when nobody does. A holder is a running process, an unresolved record whose child may still be running (or
+    whose pid is unknown), or this process's memory of one (`_QUARANTINE`); a record whose process has gone does not count, since the next job takes the lock over."""
+    path = _lock_path(lock, Path(lock_dir))
+    remembered = _QUARANTINE.get(str(path))
+    if remembered is not None:
+        blocker = _unresolved_blocker(remembered)
+        if blocker is not None:
+            return blocker or int(remembered.get("supervisor_pid", 0) or 0), str(remembered.get("job", "unresolved"))
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict):
+        return None
+    if record.get("state") == UNRESOLVED:
+        blocker = _unresolved_blocker(record)
+        if blocker is None:
+            return None
+        return blocker or int(record.get("supervisor_pid", 0) or 0), str(record.get("job", "unresolved"))
+    pid = int(record.get("pid", 0) or 0)
+    if pid and pid_alive(pid):
+        return pid, str(record.get("job", "?"))
+    return None
+
+
 def pid_alive(pid: int) -> bool:
     """Whether a process with this id is running. Never signals it: on Windows `os.kill` would end the process."""
     if pid <= 0:
@@ -183,10 +209,12 @@ def _lock_path(lock: str, directory: Path) -> Path:
 
 
 class Job:
-    """`with Job("holdings", locks=("nse", "writer:fundamentals.duckdb")) as job: ... job.beat(done=3, last="TCS")`. Raises `JobLocked` on entry when a lock is held by a running job."""
+    """`with Job("holdings", locks=("nse", "writer:fundamentals.duckdb")) as job: ... job.beat(done=3, last="TCS")`. Raises `JobLocked` on entry when a lock is held by a running job.
+    `write_status=False` takes the locks and writes no status file."""
 
-    def __init__(self, name: str, locks: Sequence[str] = (), status_dir: Path = STATUS_DIR, lock_dir: Path = LOCK_DIR):
+    def __init__(self, name: str, locks: Sequence[str] = (), status_dir: Path = STATUS_DIR, lock_dir: Path = LOCK_DIR, write_status: bool = True):
         self.name, self.locks, self._status_dir, self._lock_dir = name, tuple(locks), Path(status_dir), Path(lock_dir)
+        self._write_status = write_status  # False: only the locks are wanted (the supervisor's per-job lock); the job's own process keeps the status file
         self._held: list[Path] = []
         self._held_names: dict[str, Path] = {}
         self._data: dict[str, Any] = {}
@@ -278,6 +306,8 @@ class Job:
 
     # --- status ---
     def _save(self, force: bool = False) -> None:
+        if not self._write_status:
+            return
         if not force and time.monotonic() - self._last_write < BEAT_EVERY:
             return
         self._data["heartbeat"] = _now()
