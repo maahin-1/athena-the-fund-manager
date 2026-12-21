@@ -102,22 +102,24 @@ def _tests_never_use_the_owners_lists_folder(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _tests_never_touch_the_owners_jobs_files(monkeypatch):
+def _tests_never_touch_the_owners_jobs_files():
     """The data jobs keep their switches in ``.athena/jobs.json``, their schedule in ``.athena/supervisor.json`` and their locks under ``.athena/locks``.
     In every test a write to any of those in the project's own folder fails, so a test that forgot a temporary path fails instead of changing the
-    owner's jobs; temporary paths work as usual. Callers reach the writers through the module (``filelock.locked``, ``filelock.write_json_atomic``), so every call is seen here."""
+    owner's jobs; temporary paths work as usual. Callers reach the writers through the module (``filelock.locked``, ``filelock.write_json_atomic``), so every call is seen here,
+    and every lock file path (take, release, read, clear) goes through ``jobs._lock_path``. The guard has its own patcher, so a test's ``monkeypatch.undo()`` cannot remove it."""
     from pathlib import Path
 
     from athena.ops import filelock, jobs
 
     root = Path(__file__).resolve().parents[1] / ".athena"
     files = {root / "jobs.json", root / "supervisor.json"}
+    locks_dir = root / "locks"
 
     def owners(path):
         resolved = Path(path).resolve()
-        return resolved in files or (root / "locks") in resolved.parents
+        return resolved in files or locks_dir in resolved.parents or resolved == locks_dir
 
-    locked, atomic, write = filelock.locked, filelock.write_json_atomic, jobs._write
+    locked, atomic, write, lock_path = filelock.locked, filelock.write_json_atomic, jobs._write, jobs._lock_path
 
     def guarded_locked(path, *args, **kwargs):
         assert not owners(path), "a test tried to take a lock on the owner's jobs files"
@@ -131,9 +133,18 @@ def _tests_never_touch_the_owners_jobs_files(monkeypatch):
         assert not owners(path), "a test tried to write a lock in the owner's locks folder"
         return write(path, data)
 
-    monkeypatch.setattr(filelock, "locked", guarded_locked)
-    monkeypatch.setattr(filelock, "write_json_atomic", guarded_atomic)
-    monkeypatch.setattr(jobs, "_write", guarded_write)
+    def guarded_lock_path(lock, directory):
+        path = lock_path(lock, directory)
+        assert not owners(path), "a test tried to use a lock in the owner's locks folder"
+        return path
+
+    patcher = pytest.MonkeyPatch()
+    patcher.setattr(filelock, "locked", guarded_locked)
+    patcher.setattr(filelock, "write_json_atomic", guarded_atomic)
+    patcher.setattr(jobs, "_write", guarded_write)
+    patcher.setattr(jobs, "_lock_path", guarded_lock_path)
+    yield
+    patcher.undo()
 
 
 def pytest_collection_modifyitems(config, items):

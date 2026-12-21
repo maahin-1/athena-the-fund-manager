@@ -19,7 +19,10 @@ from typing import Any
 
 from athena.ops import jobs
 
-UNREADABLE_LOCK_SECONDS = 10.0  # a lock file with no readable record this old was left by a process that died between creating and filling it
+UNREADABLE_LOCK_SECONDS = jobs.UNREADABLE_LOCK_SECONDS  # a lock file with no readable record this old was left by a process that died between creating and filling it
+MAX_HOLD_SECONDS = 60.0  # the lock is held for milliseconds; a record older than this is a leftover, whatever its pid says (a pid can be reused by an unrelated process)
+_HELD: set[str] = set()  # the `since` tokens of the locks this process holds now: a record naming this pid with any other token was left by an earlier process that had the pid
+_STALE_RECORD = {"pid": 0, "since": "1970-01-01T00:00:00+00:00"}  # what a lock that could not be removed is overwritten with: already stale
 
 
 class LockTimeout(OSError):
@@ -46,37 +49,33 @@ def _holder_pid(holder: dict[str, Any] | None) -> int:
 
 
 def _stale(lock: Path, holder: dict[str, Any] | None) -> bool:
-    """Whether the lock's holder is gone: a known pid that is not running, or a record that never became readable and has sat there a while."""
+    """Whether the lock's holder is gone: a record far older than any hold, a known pid that is not running, a record naming this process that it does not hold, or a record that never
+    became readable and has sat there a while."""
+    since = (holder or {}).get("since")
+    if isinstance(since, str):
+        try:
+            if (datetime.now(timezone.utc) - datetime.fromisoformat(since)).total_seconds() > MAX_HOLD_SECONDS:
+                return True
+        except (TypeError, ValueError):
+            pass
     pid = _holder_pid(holder)
     if pid > 0:
-        return pid != os.getpid() and not jobs.pid_alive(pid)
+        if pid == os.getpid():
+            return since not in _HELD
+        return not jobs.pid_alive(pid)
     try:
         return time.time() - lock.stat().st_mtime > UNREADABLE_LOCK_SECONDS
     except OSError:
         return False  # gone already: the next attempt takes it
 
 
-def _unlink(lock: Path, wait: float = 3.0) -> None:
-    """Remove the lock file. On Windows a file another process has open for a moment (a waiter reading who holds it) cannot be deleted: that is retried, since a lock left behind by
-    a live process would stop everyone else until it ends."""
-    deadline = time.monotonic() + wait
-    while True:
-        try:
-            lock.unlink()
-            return
-        except FileNotFoundError:
-            return
-        except PermissionError:
-            if time.monotonic() >= deadline:
-                return
-            time.sleep(0.005)
-
-
 def _clear_stale(lock: Path, seen: dict[str, Any] | None) -> None:
-    """Remove a dead holder's lock, unless the file changed since it was judged dead."""
-    if _read_holder(lock) != seen:
-        return
-    _unlink(lock)
+    """Remove a dead holder's lock, unless the file changed since it was judged dead (checked again before every retry of the removal)."""
+    def unchanged() -> bool:
+        return _read_holder(lock) == seen
+
+    if unchanged():
+        jobs.unlink_retry(lock, still=unchanged)
 
 
 @contextmanager
@@ -102,11 +101,17 @@ def locked(path: Path, timeout: float = 5.0, poll: float = 0.05) -> Iterator[Non
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(json.dumps(mine))
         break
+    _HELD.add(mine["since"])
     try:
         yield
     finally:
+        _HELD.discard(mine["since"])
         if _read_holder(lock) == mine:  # only the owner removes it
-            _unlink(lock)
+            if not jobs.unlink_retry(lock):  # could not be removed: leave a record that is already stale, so no one waits on a live pid for nothing
+                try:
+                    lock.write_text(json.dumps(_STALE_RECORD), encoding="utf-8")
+                except OSError:
+                    pass
 
 
 def write_json_atomic(path: Path, data: Any, retries: int = 5, pause: float = 0.1) -> None:
@@ -117,7 +122,7 @@ def write_json_atomic(path: Path, data: Any, retries: int = 5, pause: float = 0.
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     try:
         with tmp.open("w", encoding="utf-8", newline="\n") as fh:
-            fh.write(json.dumps(data, indent=1))
+            fh.write(json.dumps(data, indent=1, allow_nan=False))
             fh.flush()
             os.fsync(fh.fileno())
         for attempt in range(max(1, retries)):

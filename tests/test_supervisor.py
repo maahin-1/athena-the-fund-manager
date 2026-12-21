@@ -37,7 +37,7 @@ def make(tmp_path, tasks, codes, parent_alive=True, clock=None):
 
     s = Supervisor(
         tasks, parent_pid=1, state_path=tmp_path / "s.json", config_path=tmp_path / "jobs.json", spawn=spawn,
-        clock=clock or (lambda: NOW), sleep=lambda _s: None, alive=lambda pid: parent_alive,
+        clock=clock or (lambda: NOW), sleep=lambda _s: None, alive=lambda pid: parent_alive, status_dir=tmp_path / "status", lock_dir=tmp_path / "locks", log_dir=tmp_path / "logs",
     )
     return s, ran
 
@@ -100,7 +100,8 @@ def test_when_the_software_has_gone_the_job_is_ended_and_its_health_is_not_judge
         def terminate(self):
             self.terminated = True
 
-    s = Supervisor([Task("a", ("x",), 6)], parent_pid=1, state_path=tmp_path / "s.json", config_path=tmp_path / "jobs.json", spawn=lambda t: Hangs(1), clock=lambda: NOW, sleep=lambda _s: None, alive=lambda pid: False)
+    s = Supervisor([Task("a", ("x",), 6)], parent_pid=1, state_path=tmp_path / "s.json", config_path=tmp_path / "jobs.json", spawn=lambda t: Hangs(1), clock=lambda: NOW, sleep=lambda _s: None, alive=lambda pid: False,
+                   status_dir=tmp_path / "status", lock_dir=tmp_path / "locks", log_dir=tmp_path / "logs")
     assert s.step() == "a"
     row = json.loads((tmp_path / "s.json").read_text())["tasks"]["a"]
     assert row["last_exit"] == 130 and "fail_streak" not in row and "last_ok" not in row
@@ -145,7 +146,7 @@ def locked_supervisor(tmp_path, child, alive=True, max_hours=0.0, locks=("writer
     """One task that takes the writer lock; the supervisor's clock is real, so max_hours=0 means 'already over time' and nothing sleeps."""
     task = Task(name, ("x",), 6, tuple(locks), max_hours)
     s = Supervisor([task], parent_pid=1, state_path=tmp_path / "s.json", config_path=tmp_path / "jobs.json", spawn=lambda t: child, clock=lambda: NOW,
-                   sleep=lambda _s: None, alive=lambda pid: alive, status_dir=tmp_path / "status", lock_dir=tmp_path / "locks")
+                   sleep=lambda _s: None, alive=lambda pid: alive, status_dir=tmp_path / "status", lock_dir=tmp_path / "locks", log_dir=tmp_path / "logs")
     s._snapshot = lambda: None  # the real one copies the warehouse; not under test
     return s
 
@@ -354,7 +355,7 @@ LATER = NOW + timedelta(days=2)  # well past any backoff, so a retry is due
 def supervisor_at(tmp_path, when, spawn, locks=("writer:warehouse.duckdb",), name="w", max_hours=0.0):
     task = Task(name, ("x",), 6, tuple(locks), max_hours)
     s = Supervisor([task], parent_pid=1, state_path=tmp_path / "s.json", config_path=tmp_path / "jobs.json", spawn=spawn, clock=lambda: when,
-                   sleep=lambda _s: None, alive=lambda pid: True, status_dir=tmp_path / "status", lock_dir=tmp_path / "locks")
+                   sleep=lambda _s: None, alive=lambda pid: True, status_dir=tmp_path / "status", lock_dir=tmp_path / "locks", log_dir=tmp_path / "logs")
     s._snapshot = lambda: None
     return s
 
@@ -564,6 +565,7 @@ def test_a_jobs_file_written_with_a_byte_order_mark_is_still_read(tmp_path):
 import importlib.util
 import multiprocessing
 import re
+import time
 from pathlib import Path
 
 from athena.ops import jobs as jobs_mod
@@ -878,15 +880,17 @@ def test_a_hand_started_supervisor_keeps_its_thirteen_tries(fake_main, capsys):
 
 def test_run_runs_one_job_and_exits_with_its_code(monkeypatch, capsys):
     calls = []
+    real = sup.run_one
     monkeypatch.setattr(sup, "run_one", lambda name, by="run now", **kw: calls.append((name, by)) or 3)
     assert sup.main(["--run", "events"]) == 3 and calls == [("events", "run now")]
     assert "events: exit 3" in capsys.readouterr().out
-    monkeypatch.undo()
+    monkeypatch.setattr(sup, "run_one", real)  # the unknown name is refused before anything is written
     assert sup.main(["--run", "nope"]) == 2 and "unknown job: nope" in capsys.readouterr().err
 
 
 def test_list_shows_running_last_error_and_an_unresolved_child(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sup, "pid_alive", lambda pid: pid == 321)
     state = {"tasks": {
         "prices": {"running": {"pid": 321, "since": "2026-12-21T10:00:00+00:00", "by": "run now"}},
         "derivs": {"last_error": "the exchange stalled or refused; last output: nse: 403", "last_exit": 3, "unconfirmed_child": {"pid": 654, "since": "t", "locks": ["nse"], "ended_because": "timeout"}},
@@ -909,3 +913,177 @@ def test_the_last_line_is_read_from_the_end_after_the_offset_and_survives_bad_by
     log.write_bytes(b"old\nnew run\n")
     assert sup._last_line(log, 4) == "new run"
     assert sup._last_line(log, 10_000) == ""  # an offset past the end (the log was rotated)
+
+
+# ---- review fixes
+class Interrupted(Stubborn):
+    """A child whose supervisor is interrupted (Ctrl+C) while polling it."""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.hit = False
+
+    def poll(self):
+        if not self.hit:
+            self.hit = True
+            raise KeyboardInterrupt
+        return super().poll()
+
+
+def test_ctrl_c_during_a_run_ends_the_child_before_its_locks_are_released(tmp_path):
+    child = Interrupted(lock_file(tmp_path), dies_on="terminate")
+    s = locked_supervisor(tmp_path, child, max_hours=8.0)
+    assert s._run(s.tasks[0]) == 130
+    assert child.calls == ["terminate", f"wait({sup.TERMINATE_WAIT})"] and all(child.held_during)  # ended while the writer lock was still held
+    assert not lock_file(tmp_path).exists() and not (tmp_path / "locks" / "job_w.lock").exists()
+
+
+def test_ctrl_c_with_a_child_that_cannot_be_ended_hands_its_locks_over(tmp_path, monkeypatch):
+    monkeypatch.setattr("athena.ops.jobs.pid_alive", lambda pid: pid == Stubborn.pid)
+    child = Interrupted(lock_file(tmp_path), dies_on=None)
+    s = locked_supervisor(tmp_path, child, max_hours=8.0)
+    assert s._run(s.tasks[0]) == 130 and s.unconfirmed["pid"] == Stubborn.pid
+    assert json.loads(lock_file(tmp_path).read_text())["state"] == "unresolved"
+
+
+def test_an_unexpected_error_while_a_job_runs_still_ends_the_child(tmp_path):
+    class Breaks(Stubborn):
+        def poll(self):
+            if self.gone:
+                return -15
+            raise RuntimeError("poll failed")
+
+    child = Breaks(lock_file(tmp_path), dies_on="terminate")
+    s = locked_supervisor(tmp_path, child, max_hours=8.0)
+    with pytest.raises(RuntimeError):
+        s._run(s.tasks[0])
+    assert child.gone and not lock_file(tmp_path).exists()
+
+
+def test_update_state_reads_a_byte_order_mark_and_keeps_every_row(tmp_path):
+    path = tmp_path / "s.json"
+    path.write_bytes(b"\xef\xbb\xbf" + json.dumps({"tasks": {"prices": {"unconfirmed_child": {"pid": 5, "locks": ["nse"]}}}}).encode())
+    sup.update_state(lambda state: state["tasks"].setdefault("ipo", {}).update(last_exit=0), path)
+    state = json.loads(path.read_text(encoding="utf-8"))
+    assert state["tasks"]["prices"]["unconfirmed_child"]["pid"] == 5 and state["tasks"]["ipo"]["last_exit"] == 0
+    assert not path.read_bytes().startswith(b"\xef\xbb\xbf")
+
+
+def test_update_state_refuses_to_write_over_a_file_it_cannot_read(tmp_path, monkeypatch):
+    path = tmp_path / "s.json"
+    for raw in (b"{bad", b"[]", b""):
+        path.write_bytes(raw)
+        with pytest.raises(sup.StateUnreadable) as err:
+            sup.update_state(lambda state: state.update(x=1), path)
+        assert str(path) in str(err.value) and path.read_bytes() == raw
+    path.write_text(json.dumps({"tasks": {"a": {"x": 1}}}), encoding="utf-8")
+    original = Path.read_text
+
+    def refuse(self, *a, **k):
+        if self.name == "s.json":
+            raise PermissionError(13, "in use")
+        return original(self, *a, **k)
+
+    monkeypatch.setattr(Path, "read_text", refuse)
+    with pytest.raises(sup.StateUnreadable):
+        sup.update_state(lambda state: state.update(x=1), path)
+    monkeypatch.setattr(Path, "read_text", original)
+    assert json.loads(path.read_text(encoding="utf-8")) == {"tasks": {"a": {"x": 1}}}
+    assert not list(tmp_path.glob("*.lock"))
+
+
+def test_a_step_over_an_unreadable_state_runs_nothing_and_does_not_crash(tmp_path, capsys):
+    (tmp_path / "s.json").write_text("{bad", encoding="utf-8")
+    launches = Launches(lock_file(tmp_path))
+    s = supervisor_at(tmp_path, NOW, launches, locks=())
+    assert s.step() is None and launches.n == 0
+    assert (tmp_path / "s.json").read_text(encoding="utf-8") == "{bad" and "supervisor.json" not in capsys.readouterr().out
+
+
+def test_an_empty_lock_file_just_created_is_a_rival_starting_not_a_free_lock(tmp_path):
+    lock_dir = tmp_path / "locks"
+    lock_dir.mkdir()
+    (lock_dir / "job_x.lock").write_text("", encoding="utf-8")
+    with pytest.raises(jobs_mod.JobLocked):
+        jobs_mod.Job("x", locks=("job:x",), lock_dir=lock_dir, status_dir=tmp_path / "st").__enter__()
+    assert (lock_dir / "job_x.lock").exists()
+    old = time.time() - 60
+    os.utime(lock_dir / "job_x.lock", (old, old))  # left by a process that died before filling it
+    with jobs_mod.Job("x", locks=("job:x",), lock_dir=lock_dir, status_dir=tmp_path / "st", write_status=False):
+        assert json.loads((lock_dir / "job_x.lock").read_text())["pid"] == os.getpid()
+    assert not (lock_dir / "job_x.lock").exists()
+
+
+def test_a_lock_that_cannot_be_deleted_is_a_refusal_not_a_crash(tmp_path, monkeypatch):
+    lock_dir = tmp_path / "locks"
+    lock_dir.mkdir()
+    (lock_dir / "nse.lock").write_text(json.dumps({"pid": 2_000_000_000, "job": "dead", "since": "x"}), encoding="utf-8")
+    monkeypatch.setattr(jobs_mod, "unlink_retry", lambda *a, **k: False)
+    with pytest.raises(jobs_mod.JobLocked):
+        jobs_mod.Job("x", locks=("nse",), lock_dir=lock_dir, status_dir=tmp_path / "st").__enter__()
+
+
+def test_releasing_a_job_lock_retries_a_sharing_violation(tmp_path, monkeypatch):
+    lock_dir = tmp_path / "locks"
+    original = Path.unlink
+    fails = []
+
+    def flaky(self, *a, **k):
+        if self.suffix == ".lock" and len(fails) < 3:
+            fails.append(1)
+            raise PermissionError(13, "in use")
+        return original(self, *a, **k)
+
+    job = jobs_mod.Job("x", locks=("nse",), lock_dir=lock_dir, status_dir=tmp_path / "st")
+    job.__enter__()
+    monkeypatch.setattr(Path, "unlink", flaky)
+    job.__exit__(None, None, None)
+    assert len(fails) == 3 and not (lock_dir / "nse.lock").exists()
+
+
+def test_a_step_survives_a_state_lock_that_stays_held(tmp_path, monkeypatch, capsys):
+    from athena.ops.filelock import LockTimeout
+
+    real = sup.update_state
+    calls = []
+
+    def sometimes(change, path=sup.STATE_PATH):
+        calls.append(1)
+        if len(calls) == 1:
+            raise LockTimeout("s.json.lock is held by pid 1; gave up after 5 s")
+        return real(change, path)
+
+    monkeypatch.setattr(sup, "update_state", sometimes)
+    s, ran = make(tmp_path, [Task("a", ("x",), 6)], {"a": 0})
+    assert s.step() == "a" and ran == ["a"]  # the one record that failed costs only that record
+    assert "could not record state" in capsys.readouterr().err
+    monkeypatch.setattr(sup, "update_state", lambda *a, **k: (_ for _ in ()).throw(LockTimeout("held by pid 1")))
+    s2, ran2 = make(tmp_path / "other", [Task("a", ("x",), 6)], {"a": 0})
+    assert s2.step() is None or s2.step() == "a"  # never raises, whatever the lock does
+
+
+def test_a_refusal_names_the_command_that_clears_the_lock(tmp_path, monkeypatch, no_snapshot):
+    monkeypatch.setattr("athena.ops.jobs.pid_alive", lambda pid: pid == 4242)
+    (tmp_path / "locks").mkdir()
+    (tmp_path / "locks" / "job_prices.lock").write_text(json.dumps({"pid": 4242, "job": "prices", "since": "x"}))
+    assert sup.run_one("prices", **env(tmp_path, spawn=lambda t: Quiet(0))) == 6
+    assert "--clear-unresolved job:prices" in row_of(tmp_path, "prices")["last_error"] and len(row_of(tmp_path, "prices")["last_error"]) <= 300
+
+
+def test_a_refused_run_now_leaves_the_running_jobs_times_and_next_run_alone(tmp_path, monkeypatch):
+    monkeypatch.setattr("athena.ops.jobs.pid_alive", lambda pid: pid == 4242)
+    (tmp_path / "locks").mkdir()
+    (tmp_path / "locks" / "job_ipo.lock").write_text(json.dumps({"pid": 4242, "job": "ipo", "since": "x"}))
+    before = {"last_start": "s", "last_exit": 0, "last_ok": "o", "next_due": "2030-01-01T00:00:00+00:00", "running": {"pid": 4242, "since": "t", "by": "supervisor"}}
+    (tmp_path / "s.json").write_text(json.dumps({"tasks": {"ipo": before}}))
+    assert sup.run_one("ipo", **env(tmp_path, spawn=lambda t: Quiet(0))) == 6
+    row = row_of(tmp_path, "ipo")
+    assert {k: v for k, v in row.items() if k != "last_error"} == before and "job:ipo" in row["last_error"]
+
+
+def test_a_running_field_left_by_a_dead_process_is_cleared_and_not_listed(tmp_path):
+    (tmp_path / "s.json").write_text(json.dumps({"tasks": {"a": {"running": {"pid": 999, "since": "t", "by": "run now"}}, "b": {"running": {"pid": 998, "since": "t", "by": "run now"}}}}))
+    kw = {k: v for k, v in env(tmp_path).items() if k not in ("tasks", "alive")}
+    Supervisor([Task("a", ("x",), 6), Task("b", ("x",), 6)], alive=lambda pid: pid == 998, **kw).recover()
+    tasks = json.loads((tmp_path / "s.json").read_text())["tasks"]
+    assert "running" not in tasks["a"] and tasks["b"]["running"]["pid"] == 998

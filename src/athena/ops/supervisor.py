@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
@@ -54,6 +55,7 @@ KILL_WAIT = 10.0  # seconds it is given to be gone after kill() before its exit 
 TIMED_OUT, STOPPED = 124, 130  # exit codes this supervisor gives a job it ended itself (the job's own codes 3-6 are the exchange, model, store and lock)
 WAIT_FOR_PARENT_SECONDS = 30.0  # a supervisor started by the software looks at the lock of the one before it this often, for as long as the software lives
 ERROR_CHARS = 300  # what is kept of a job's last error and last output line
+MAX_GAP_HOURS = 24 * 31  # the longest gap a job file can ask for; also what keeps `timedelta` from overflowing on a hand-written huge number
 TAIL_BYTES = 8192  # how much of the end of a job's log is read to find its last line
 EXIT_MEANING: dict[int, str] = {
     3: "the exchange stalled or refused",
@@ -102,11 +104,41 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+class StateUnreadable(OSError):
+    """The state file exists but cannot be read as the supervisor's state. The text holds the path and none of the content."""
+
+
 def load_state(path: Path = STATE_PATH) -> dict[str, Any]:
+    """The state for reading: a missing or unusable file reads as empty. Never use this to write back; `update_state` refuses to."""
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return {"tasks": {}}
+    return data if isinstance(data, dict) else {"tasks": {}}
+
+
+def read_state(path: Path = STATE_PATH, tries: int = 3, pause: float = 0.05) -> dict[str, Any]:
+    """The state for changing: `{"tasks": {}}` only when there is no file. A file that is there but cannot be read (a transient sharing error, a hand-made syntax error) is retried
+    and then refused with `StateUnreadable`, so a write never replaces the recorded rows and unresolved-child records with an empty state. A byte-order mark is accepted."""
+    path = Path(path)
+    for attempt in range(max(1, tries)):
+        try:
+            text = path.read_text(encoding="utf-8-sig")
+        except FileNotFoundError:
+            return {"tasks": {}}
+        except OSError:
+            if attempt + 1 < tries:
+                time.sleep(pause)
+                continue
+            raise StateUnreadable(f"{path} could not be read; the supervisor's state is left as it is") from None
+        try:
+            data = json.loads(text)
+        except ValueError:
+            raise StateUnreadable(f"{path} is not a state file the supervisor can read; fix it or delete it (it holds the record of unresolved children)") from None
+        if not isinstance(data, dict):
+            raise StateUnreadable(f"{path} is not a state file the supervisor can read; fix it or delete it (it holds the record of unresolved children)")
+        return data
+    return {"tasks": {}}  # not reached
 
 
 def save_state(state: dict[str, Any], path: Path = STATE_PATH) -> None:
@@ -119,28 +151,52 @@ def update_state(change: Callable[[dict[str, Any]], bool | None], path: Path = S
     may return False to say it altered nothing (the file is then not written). Returns the state as it was left."""
     path = Path(path)
     with filelock.locked(path):
-        state = load_state(path)
+        state = read_state(path)
         if change(state) is not False:
             filelock.write_json_atomic(path, state)
     return state
 
 
+def valid_gap(value: Any) -> bool:
+    """Whether `value` can be a job's gap in hours: a real number (not a bool), finite, above zero and no more than `MAX_GAP_HOURS`."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and 0 < value <= MAX_GAP_HOURS
+
+
+def normalise_config(data: Any) -> dict[str, Any]:
+    """The one reading of a jobs file, shared by the supervisor, the switches and the agent tools. A `disabled` that is not a list and an `every_hours` that is not an object are
+    dropped (the file is then read as if it did not say that), `disabled` keeps only its strings, and `every_hours` keeps only the entries that are usable gaps. Other keys stay."""
+    if not isinstance(data, dict):
+        return {}
+    config = {key: value for key, value in data.items() if key not in ("disabled", "every_hours")}
+    if isinstance(data.get("disabled"), list):
+        config["disabled"] = [item for item in data["disabled"] if isinstance(item, str)]
+    if isinstance(data.get("every_hours"), dict):
+        config["every_hours"] = {name: hours for name, hours in data["every_hours"].items() if isinstance(name, str) and valid_gap(hours)}
+    return config
+
+
 def load_config(path: Path = CONFIG_PATH) -> dict[str, Any]:
-    """The person's own file; a bad file is ignored (the jobs run with their defaults) rather than stopping the data from updating."""
+    """The person's own file; a bad file is ignored (the jobs run with their defaults) rather than stopping the data from updating. Wrong shapes are normalised, never raised on."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))  # utf-8-sig: Windows tools write a byte-order mark, which plain utf-8 reads as bad JSON
-        return data if isinstance(data, dict) else {}
+        return normalise_config(json.loads(Path(path).read_text(encoding="utf-8-sig")))  # utf-8-sig: Windows tools write a byte-order mark, which plain utf-8 reads as bad JSON
     except (OSError, ValueError):
         return {}
 
 
+def disabled_names(config: dict[str, Any]) -> set[str]:
+    """The jobs a config switches off (a config that was not normalised is read as safely)."""
+    disabled = config.get("disabled")
+    return {item for item in disabled if isinstance(item, str)} if isinstance(disabled, list) else set()
+
+
 def gap_hours(task: Task, config: dict[str, Any]) -> float:
-    override = (config.get("every_hours") or {}).get(task.name)
-    return float(override) if isinstance(override, (int, float)) and not isinstance(override, bool) and override > 0 else task.every_hours
+    every = config.get("every_hours")
+    override = every.get(task.name) if isinstance(every, dict) else None
+    return float(override) if valid_gap(override) else task.every_hours
 
 
 def is_due(task: Task, state: dict[str, Any], config: dict[str, Any], now: datetime) -> bool:
-    if task.name in (config.get("disabled") or []):
+    if task.name in disabled_names(config):
         return False
     row = state.get("tasks", {}).get(task.name)
     if not row:
@@ -237,12 +293,23 @@ def _exited(proc: subprocess.Popen, timeout: float) -> bool:
         return proc.poll() is not None
 
 
+def _kill(proc: subprocess.Popen) -> None:
+    """Kill the child and what it started. On Windows `Popen.kill` ends only the one process, so a real child is ended with its whole tree first (taskkill /T); a stand-in (a test's fake)
+    is just killed."""
+    if os.name == "nt" and isinstance(proc, subprocess.Popen) and proc.pid:
+        try:
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, timeout=15, check=False, creationflags=0x08000000)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    proc.kill()
+
+
 def end_child(proc: subprocess.Popen, terminate_wait: float = TERMINATE_WAIT, kill_wait: float = KILL_WAIT) -> bool:
     """End a child job: terminate, wait a bounded time, kill if it is still there, wait again. True only when the child's exit is confirmed (never merely because a signal was sent).
 
     Used for both a job past its time and a job running when the software closes, so the two cannot drift apart. It ends the child process only: grandchildren it started
     are not tracked (no process group or job object is used), a known limit; every job here runs its own work in one process."""
-    for send, wait in ((proc.terminate, terminate_wait), (proc.kill, kill_wait)):
+    for send, wait in ((proc.terminate, terminate_wait), (lambda: _kill(proc), kill_wait)):
         try:
             send()
         except OSError:  # already gone (or not ours to signal): the wait below decides whether it really has exited
@@ -295,6 +362,15 @@ def _last_line(path: Path, offset: int = 0) -> str:
     return ""
 
 
+def _running_alive(running: dict[str, Any], alive: Callable[[int], bool] | None = None) -> bool:
+    """Whether the process a row says is running a job is still there (a pid that is not a number is not)."""
+    try:
+        pid = int(running.get("pid", 0) or 0)
+    except (TypeError, ValueError):
+        return False
+    return pid > 0 and (alive or pid_alive)(pid)
+
+
 class Supervisor:
     def __init__(
         self, tasks: Sequence[Task] = TASKS, parent_pid: int = 0, state_path: Path = STATE_PATH, config_path: Path = CONFIG_PATH,
@@ -305,6 +381,7 @@ class Supervisor:
         self.tasks, self.parent_pid, self._state_path, self._config_path = tuple(tasks), parent_pid, Path(state_path), Path(config_path)
         self._status_dir, self._lock_dir, self._log_dir, self._by = Path(status_dir), Path(lock_dir), Path(log_dir), by
         self._log_offset = 0  # where in the job's log the current run began
+        self.refused_lock = ""  # the lock that was found held
         self.refused = ""  # why `_run` returned 6 without starting the job: the lock it found held, and by whom
         self.run_error = ""  # a note from `_run` about the run's end (a child whose exit could not be confirmed)
         self._spawn, self._clock, self._sleep, self._alive, self._monotonic = spawn or self._start, clock, sleep, alive, monotonic
@@ -340,7 +417,7 @@ class Supervisor:
         the locks are handed over as `unresolved` records (`Job.hand_over`): in the child's pid when it is known, or quarantined until an operator clears them when it is not. A lock
         that cannot be written is still refused in this process, and the outcome is recorded in `self.unconfirmed`, the state file (so `recover` can reinstate it after a restart)
         and the job's status error. The exit code is still 124 or 130."""
-        self.unconfirmed, self.refused, self.run_error = None, "", ""
+        self.unconfirmed, self.refused, self.refused_lock, self.run_error = None, "", "", ""
         # The job's own lock is kept apart from the task's locks. The task's locks have a status file, which is the supervisor's own record of the job; the job lock writes none, so a job
         # that keeps its own status file is not overwritten. An unconfirmed child keeps the task's locks in its name, which already refuses a second run of the job; the job lock is handed
         # over as well only when the task has no lock, since it is then the only thing that does.
@@ -349,17 +426,18 @@ class Supervisor:
         try:
             guard.__enter__()
         except JobLocked as exc:
-            self.refused = str(exc)
+            self.refused, self.refused_lock = str(exc), exc.lock
             return 6
         try:
             if locks:
                 locks.__enter__()
         except JobLocked as exc:
             guard.__exit__(None, None, None)
-            self.refused = str(exc)
+            self.refused, self.refused_lock = str(exc), exc.lock
             return 6
         code = 1
         error = ""
+        proc = None
         try:
             if on_start:
                 on_start()
@@ -371,9 +449,13 @@ class Supervisor:
             proc = self._spawn(task)
             started = self._monotonic()
             while True:
-                code = proc.poll()
-                if code is not None:
-                    return code
+                try:
+                    code = proc.poll()
+                    if code is not None:
+                        return code
+                except KeyboardInterrupt:  # Ctrl+C in a console: the child has no console of its own, so it is ended here, with its locks still held, as when the software closes
+                    code = None
+                    self._stop = True
                 stopping = self._stop or self.parent_gone()
                 if stopping or self._monotonic() - started > task.max_hours * 3600:
                     code = STOPPED if stopping else TIMED_OUT
@@ -388,7 +470,18 @@ class Supervisor:
                         error = f"child pid {pid or 'unknown'} was terminated and killed but its exit was not confirmed"
                         error += "; its locks are held in its name" if handover.ok else f"; lock handover incomplete: {handover.describe()}"
                     return code
-                self._sleep(2.0)
+                try:
+                    self._sleep(2.0)
+                except KeyboardInterrupt:
+                    self._stop = True
+        except BaseException:
+            try:
+                running = proc is not None and proc.poll() is None
+            except BaseException:  # the child cannot even be asked: it is treated as running
+                running = proc is not None
+            if running:  # anything else that ends the run early must not leave its child running unguarded
+                end_child(proc)
+            raise
         finally:
             self.run_error = error
             if locks:
@@ -405,6 +498,11 @@ class Supervisor:
         def change(state: dict[str, Any]) -> bool:
             changed = False
             warnings.clear()
+            for row in (state.get("tasks") or {}).values():  # a run that was killed leaves its `running` behind: it is cleared when its process is gone
+                running = row.get("running") if isinstance(row, dict) else None
+                if isinstance(running, dict) and not _running_alive(running, self._alive):
+                    row.pop("running", None)
+                    changed = True
             for task in self.tasks:
                 row = (state.get("tasks") or {}).get(task.name) or {}
                 records = unpack(row)
@@ -429,14 +527,24 @@ class Supervisor:
                 return True
             return False
 
-        update_state(change, self._state_path)
+        self._record(change)
         self.recovery_errors = list(warnings)
+
+    def _record(self, change: Callable[[dict[str, Any]], bool | None]) -> bool:
+        """`update_state` for the supervisor's own bookkeeping: a state file that is locked for too long or cannot be read costs this step its record and says so on one line, and never
+        ends the loop (nothing restarts a supervisor that has died). True when the change was written."""
+        try:
+            update_state(change, self._state_path)
+            return True
+        except OSError as exc:
+            print(f"supervisor: could not record state: {exc}", file=sys.stderr)
+            return False
 
     # --- one run, recorded ---
     def _explain(self, task: Task, code: int, line: str) -> str:
         """The last error for a run that ended with `code` (not 0): what the code means, and the last line the job printed."""
         if code == 6 and self.refused:
-            text = self.refused
+            text = f"{self.refused}; if it stays held with no process running, clear it with: python -m athena.ops.supervisor --clear-unresolved {self.refused_lock}"
         elif code == TIMED_OUT:
             text = f"ran past its {task.max_hours:g} h limit"
         else:
@@ -464,25 +572,33 @@ class Supervisor:
 
         def on_start() -> None:
             nonlocal started
-            update_state(job_begins, self._state_path)
-            started = True
+            started = self._record(job_begins)
+
+        def clear_running(state: dict[str, Any]) -> None:
+            ((state.get("tasks") or {}).get(task.name) or {}).pop("running", None)
 
         if in_loop:
-            update_state(loop_begins, self._state_path)
+            self._record(loop_begins)
         try:
             code = self._run(task, on_start)
         except BaseException:  # the job could not even be started: it is not running, whatever the row said
             if started:
-                update_state(lambda state: ((state.get("tasks") or {}).get(task.name) or {}).pop("running", None) and None, self._state_path)
+                self._record(clear_running)
             raise
         end = self._clock()
-        line = _clip(_last_line(_log_path(task.name, self._log_dir), self._log_offset)) if started else ""  # redacted and cut
+        refused = code == 6 and bool(self.refused)
+        line = _clip(_last_line(_log_path(task.name, self._log_dir), self._log_offset)) if not refused else ""  # redacted and cut
 
         def finish(state: dict[str, Any]) -> None:
             row = state.setdefault("tasks", {}).get(task.name) or {}
+            if refused and not in_loop:
+                # Refused at its locks: whoever holds them is running the job, and its row speaks for it. Only the reason is recorded; its times, exit and next run are not touched.
+                row["last_error"] = self._explain(task, code, line)
+                state["tasks"][task.name] = row
+                return
             if started:
                 row.pop("running", None)
-            else:  # refused at its locks: whoever holds them is the one running it, and the row says so
+            if refused:
                 row["last_start"] = marker
             if code == STOPPED:  # the software was closed: nothing about the job's health is learned from that
                 row = {**row, "last_exit": STOPPED, "next_due": end.isoformat(timespec="seconds"), "last_output": line}
@@ -508,13 +624,18 @@ class Supervisor:
             if in_loop:
                 state.update({"running": "", "heartbeat": end.isoformat(timespec="seconds")})
 
-        update_state(finish, self._state_path)
+        self._record(finish)
         return code
 
     # --- the loop ---
     def step(self) -> str | None:
         """Run the first due job, if any. Returns its name, or None when nothing was due."""
-        state, config, now = load_state(self._state_path), load_config(self._config_path), self._clock()
+        try:
+            state = read_state(self._state_path)  # strict: a state file that cannot be read must not look empty, or every job would be due at once
+        except OSError as exc:
+            print(f"supervisor: nothing run this step: {exc}", file=sys.stderr)
+            return None
+        config, now = load_config(self._config_path), self._clock()
         jobs.sync_quarantine(open_locks(state), self._lock_dir)  # an in-memory block follows the durable state, e.g. an operator's clear made by another process
         for task in self.tasks:
             if not is_due(task, state, config, now):
@@ -526,7 +647,7 @@ class Supervisor:
             current["heartbeat"] = now.isoformat(timespec="seconds")
             current.update({"pid": os.getpid(), "running": ""})
 
-        update_state(idle, self._state_path)
+        self._record(idle)
         return None
 
     def run_task(self, name: str, config: dict[str, Any] | None = None) -> int:
@@ -562,7 +683,7 @@ def describe(state: dict[str, Any], config: dict[str, Any], now: datetime, tasks
     lines = []
     for task in tasks:
         row = (state.get("tasks") or {}).get(task.name) or {}
-        if task.name in (config.get("disabled") or []):
+        if task.name in disabled_names(config):
             lines.append(f"{task.name:<22} switched off in {CONFIG_PATH}")
         else:
             due = "due now" if is_due(task, state, config, now) else f"next {row.get('next_due', '?')}"
@@ -570,7 +691,7 @@ def describe(state: dict[str, Any], config: dict[str, Any], now: datetime, tasks
             extra = f", {row['fail_streak']} failure(s) in a row" if row.get("fail_streak") else ""
             lines.append(f"{task.name:<22} last ok {ok}; last exit {row.get('last_exit', '-')}{extra}; {due}")
         running = row.get("running")
-        if isinstance(running, dict):
+        if isinstance(running, dict) and _running_alive(running):
             lines.append(f"{'':<22} running: pid {running.get('pid', '?')} since {running.get('since', '?')}, started by {running.get('by', '?')}")
         if row.get("last_error"):
             lines.append(f"{'':<22} last error: {row['last_error']}")
@@ -617,6 +738,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if not pid_alive(args.parent_pid):
                     print(f"the software that started this has ended while waiting for another supervisor: {exc}", file=sys.stderr)
                     return 6
+                if attempt == 1:
+                    print(f"waiting for the supervisor that holds the lock: {exc}", file=sys.stderr)
                 time.sleep(WAIT_FOR_PARENT_SECONDS)
                 continue
             # the software was restarted while the old supervisor was still ending its job: wait for it to go, then take over

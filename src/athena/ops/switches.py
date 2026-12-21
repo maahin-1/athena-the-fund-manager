@@ -17,11 +17,11 @@ from pathlib import Path
 from typing import Any
 
 from athena.ops import filelock
-from athena.ops.supervisor import CONFIG_PATH, TASKS
+from athena.ops.supervisor import CONFIG_PATH, MAX_GAP_HOURS, TASKS, normalise_config
 
 JOB_NAMES: tuple[str, ...] = tuple(task.name for task in TASKS)
 MIN_HOURS = 0.25
-MAX_HOURS = 24 * 31
+MAX_HOURS = MAX_GAP_HOURS
 
 
 @dataclass(frozen=True)
@@ -70,9 +70,8 @@ def _load(path: Path) -> dict[str, Any] | None:
 def _view(data: dict[str, Any] | None) -> Switches:
     if data is None:
         return Switches(False, (), {})
-    disabled = tuple(item for item in data.get("disabled") or [] if isinstance(item, str))
-    every = {name: float(hours) for name, hours in (data.get("every_hours") or {}).items() if isinstance(name, str) and _is_number(hours) and hours > 0}
-    return Switches(True, disabled, every)
+    config = normalise_config(data)  # the supervisor's own reading, so the two cannot disagree
+    return Switches(True, tuple(config.get("disabled", ())), {name: float(hours) for name, hours in config.get("every_hours", {}).items()})
 
 
 def read_switches(path: Path = CONFIG_PATH) -> Switches:

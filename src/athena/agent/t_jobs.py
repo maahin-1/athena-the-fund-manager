@@ -16,11 +16,12 @@ def _tasks(config: dict) -> list[dict]:
     The checks are the supervisor's own, so this shows what it will do. A hand-written
     ``every_hours`` that is not a mapping is ignored the way a bad value is.
     """
-    safe = config if isinstance(config.get("every_hours") or {}, dict) else {k: v for k, v in config.items() if k != "every_hours"}
+    safe = supervisor.normalise_config(config)
+    off = supervisor.disabled_names(safe)
     return [
         {
             "name": task.name,
-            "enabled": task.name not in (safe.get("disabled") or []),
+            "enabled": task.name not in off,
             "every_hours": supervisor.gap_hours(task, safe),
             "default_every_hours": task.every_hours,
         }

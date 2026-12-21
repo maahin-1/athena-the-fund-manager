@@ -141,3 +141,30 @@ def test_two_processes_switching_different_jobs_both_land(tmp_path):
 def test_job_names_are_the_supervisors():
     assert sw.JOB_NAMES == tuple(t.name for t in supervisor.TASKS) and len(sw.JOB_NAMES) == 14
     assert sw.MIN_HOURS == 0.25 and sw.MAX_HOURS == 744
+
+
+def test_the_supervisor_and_the_switches_read_every_shape_the_same_and_never_crash():
+    from athena.agent import t_jobs
+    from athena.ops import supervisor as sup_mod
+
+    shapes = [
+        b'{"disabled": "prices"}', b'{"disabled": 5}', b'{"disabled": "evidence_nse"}', b'{"every_hours": [1]}', b'{"every_hours": {"prices": Infinity}}',
+        b'{"every_hours": {"prices": 1e999}}', b'{"every_hours": {"prices": true, "ipo": "6", "derivs": 12}}', b'{"disabled": ["prices", 3, null]}', b"[]", b"{bad",
+        b'\xef\xbb\xbf{"disabled": ["ipo"], "every_hours": {"derivs": 12}}', b"{}",
+    ]
+    import tempfile
+
+    for raw in shapes:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "jobs.json"
+            path.write_bytes(raw)
+            config = supervisor.load_config(path)
+            view = sw.read_switches(path)
+            off = {t.name for t in supervisor.TASKS if not supervisor.is_due(t, {}, config, NOW)}
+            assert off == set(view.disabled) & set(sw.JOB_NAMES), raw
+            for t in supervisor.TASKS:
+                row = supervisor.after_run(t, {}, 0, NOW, config)  # neither raises
+                assert supervisor.gap_hours(t, config) == pytest.approx(view.every_hours.get(t.name, t.every_hours)), raw
+                assert row["next_due"]
+            assert {r["name"]: r["enabled"] for r in t_jobs._tasks(config)} == {t.name: t.name not in off for t in supervisor.TASKS}, raw
+    assert sup_mod.disabled_names({"disabled": "prices"}) == set()
