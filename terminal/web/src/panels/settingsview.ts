@@ -1,6 +1,6 @@
 import { POLL_MS } from '../chat';
 import {
-  brokerDataRecipients, BROKER_TOOLS_NOTICE, canEnableAgent, CHECK_NOTICE, FREE_MODELS_NOTICE, JUDGE_LABEL, readCheck, readStatus, settingsBody, SUBSCRIPTION_WARNING,
+  brokerDataRecipients, BROKER_TOOLS_NOTICE, canEnableAgent, CHECK_NOTICE, FREE_MODELS_NOTICE, JUDGE_LABEL, NO_PRIVATE_ROUTE, readCheck, readStatus, settingsBody, SUBSCRIPTION_WARNING,
   type AgentRow, type CheckStatus, type ModelsStatus, type SettingsForm,
 } from '../settings';
 import { el } from './base';
@@ -143,7 +143,7 @@ export class SettingsView {
 
   private async startCheck(agent: string): Promise<void> {
     try {
-      const r = await fetch('/api/models/check', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ agent }) });
+      const r = await fetch('/api/models/check', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ agent, acknowledged: this.ack }) });
       const body = await json(r);
       if (this.disposed) return;
       if (r.status === 202) {
@@ -289,11 +289,11 @@ export class SettingsView {
       else if (f.agent === a.name) f.agent = null;
       f.acknowledged = this.ack;
     }), 'set-agent-on'));
-    if (!mayEnable) line.append(el('div', 'note set-hint', 'Tick the box beside the warning to switch it on.'));
+    if (!mayEnable) line.append(el('div', 'note set-hint', 'Tick the box beside the warning to switch it on or to check it.'));
     const check = el('button', 'btn set-agent-check', 'Check');
     check.type = 'button';
     check.title = CHECK_NOTICE;
-    check.disabled = this.check?.state === 'running';
+    check.disabled = this.check?.state === 'running' || !mayEnable; // a check uses the subscription: the warning must be accepted first, unless the agent is already on
     check.addEventListener('click', () => void this.startCheck(a.name));
     line.append(check, el('span', 'note set-checked', a.check));
     if (this.check && this.check.agent === a.name && this.check.state !== 'idle') {
@@ -313,8 +313,8 @@ export class SettingsView {
     const box = this.section('Chat', 'set-chat');
     box.append(el('div', 'note set-broker-notice', BROKER_TOOLS_NOTICE)); // shown before the switch is on
     if (s) {
-      const to = brokerDataRecipients(s);
-      box.append(el('div', 'note set-recipients', to.length ? `With broker tools on, this would go to: ${to.join(', ')}.` : 'No model provider or coding agent is set up, so nothing could be sent.'));
+      const to = brokerDataRecipients(s, this.chat?.allowFree === true);
+      box.append(el('div', `note set-recipients${to.length === 0 ? ' pf-bad' : ''}`, to.length ? `With broker tools on, this would go to: ${to.join(', ')}.` : NO_PRIVATE_ROUTE));
     }
     const c = this.chat;
     box.append(checkbox('Let the chat use broker tools', c?.brokerTools ?? false, c === null, (on) => void this.saveChat((n) => void (n.brokerTools = on)), 'set-broker-on'));

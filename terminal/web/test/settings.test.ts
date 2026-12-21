@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { POLL_MS } from '../src/chat';
 import { SettingsView } from '../src/panels/settingsview';
-import { brokerDataRecipients, BROKER_TOOLS_NOTICE, canEnableAgent, CHECK_NOTICE, readCheck, readStatus, SUBSCRIPTION_WARNING, settingsBody } from '../src/settings';
+import { brokerDataRecipients, BROKER_TOOLS_NOTICE, canEnableAgent, CHECK_NOTICE, FREE_MODELS_NOTICE, NO_PRIVATE_ROUTE, readCheck, readStatus, SUBSCRIPTION_WARNING, settingsBody } from '../src/settings';
 
 const respond = (status: number, body: unknown): Response => new Response(status === 204 ? null : JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 const agent = (over: Record<string, unknown> = {}) => ({ name: 'claude-code', found: true, supported: true, reason: '', enabled: false, chosen: false, check: 'not checked', ...over });
@@ -98,7 +98,12 @@ describe('the settings data', () => {
 
   it('broker data recipients are the keyed providers that are on and the chosen agent', () => {
     const s = readStatus(status({ agents: [agent({ enabled: true, chosen: true })] }))!;
-    expect(brokerDataRecipients(s)).toEqual(['openrouter', 'claude-code']);
+    expect(brokerDataRecipients(s, true)).toEqual(['openrouter', 'claude-code']);
+    expect(brokerDataRecipients(s)).toEqual(['claude-code']); // OpenRouter's free models and NVIDIA's catalogue are left out unless free models are allowed
+    const keyed = readStatus(status({ providers: [{ name: 'nvidia', key: 'set', enabled: true }, { name: 'openai', key: 'set', enabled: true }] }))!;
+    expect(brokerDataRecipients(keyed)).toEqual(['openai']);
+    expect(brokerDataRecipients(keyed, true)).toEqual(['nvidia', 'openai']);
+    expect(brokerDataRecipients(readStatus(status())!)).toEqual([]);
   });
 
   it('the notice names funds, holdings and orders', () => {
@@ -107,6 +112,22 @@ describe('the settings data', () => {
 });
 
 describe('the settings area', () => {
+  it('names the providers that would receive broker data, free ones only when allowed', async () => {
+    model = status({ providers: [{ name: 'openrouter', key: 'set', enabled: true }, { name: 'openai', key: 'set', enabled: true }] });
+    await open();
+    expect(q('.set-recipients').textContent).toBe('With broker tools on, this would go to: openai.');
+    chat.allow_free_private = true;
+    await view!.refresh();
+    await settle();
+    expect(q('.set-recipients').textContent).toBe('With broker tools on, this would go to: openrouter, openai.');
+  });
+
+  it('a check of an agent that is already switched on needs no tick', async () => {
+    model = status({ agents: [agent({ enabled: true, chosen: true })] });
+    await open();
+    expect(q<HTMLButtonElement>('.set-agent[data-agent="claude-code"] .set-agent-check').disabled).toBe(false);
+  });
+
   it('a key field is empty after save and never shows a value', async () => {
     model = status({ providers: [{ name: 'openrouter', key: 'set', enabled: true }, { name: 'nvidia', key: 'not set', enabled: true }] });
     await open();
@@ -159,11 +180,15 @@ describe('the settings area', () => {
     await open();
     expect(text()).toContain(CHECK_NOTICE);
     expect(CHECK_NOTICE).toContain('one prompt');
+    const check = (): HTMLButtonElement => q<HTMLButtonElement>('.set-agent[data-agent="claude-code"] .set-agent-check');
+    expect(check().disabled).toBe(true); // a check uses the subscription: the warning is accepted first
+    q<HTMLInputElement>('.set-ack input').click();
+    expect(check().disabled).toBe(false);
     expect(CHECK_NOTICE).toContain('subscription');
     checkAnswer = { state: 'running', agent: 'claude-code', result: null, seconds: 3 };
-    q<HTMLButtonElement>('.set-agent[data-agent="claude-code"] .set-agent-check').click();
+    check().click();
     await settle();
-    expect(calls.find((c) => c.method === 'POST' && c.url === '/api/models/check')?.body).toEqual({ agent: 'claude-code' });
+    expect(calls.find((c) => c.method === 'POST' && c.url === '/api/models/check')?.body).toEqual({ agent: 'claude-code', acknowledged: true });
     expect(text()).toContain('checking');
     checkAnswer = { state: 'done', agent: 'claude-code', result: { ok: true, data: { agent: 'claude-code', version: '2.1', reason: 'passed' } } };
     await settle(POLL_MS);
@@ -178,7 +203,10 @@ describe('the settings area', () => {
     await open();
     expect(q<HTMLInputElement>('.set-broker-on input').checked).toBe(false);
     expect(text()).toContain(BROKER_TOOLS_NOTICE);
-    expect(text()).toContain('this would go to: openrouter'); // the actual provider named
+    expect(text()).toContain(NO_PRIVATE_ROUTE); // only OpenRouter has a key, and its models for the chat are free ones: no private route remains
+    expect(FREE_MODELS_NOTICE).toContain('OpenRouter');
+    expect(FREE_MODELS_NOTICE).toContain('NVIDIA');
+    expect(text()).toContain(FREE_MODELS_NOTICE);
     q<HTMLInputElement>('.set-broker-on input').click();
     await settle();
     expect(calls.find((c) => c.method === 'PUT' && c.url === '/api/chat/settings')?.body).toEqual({ broker_tools: true, allow_free_private: false });

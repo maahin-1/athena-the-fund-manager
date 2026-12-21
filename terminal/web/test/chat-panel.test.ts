@@ -208,6 +208,8 @@ describe('the chat panel', () => {
     q(p, '.chat-clear-no').click();
     expect(calls.some((c) => c.method === 'DELETE')).toBe(false);
     q(p, '.chat-clear-btn').click();
+    expect(q(p, '.chat-clear-ask').textContent).toContain('Delete all saved chat history, every day, and any waiting card');
+    expect(q(p, '.chat-clear-yes').textContent).toBe('Delete all saved chat history');
     server.history = { entries: [], problem: '' };
     q(p, '.chat-clear-yes').click();
     await settle();
@@ -264,6 +266,18 @@ describe('the chat panel', () => {
     expect(q(p, '.chat-main').hidden).toBe(true);
     q(p, '.chat-help-btn').click();
     expect(r.states['chat-1']!.view).toBe('chat');
+  });
+
+  it('the help view shows its text after a reload, and the settings view its area', async () => {
+    const r = rig({ 'chat-1': { type: 'chat', group: 'none', view: 'help' } });
+    const p = await open(r);
+    expect(q(p, '.chat-side').hidden).toBe(false);
+    expect(q(p, '.chat-side').textContent).toContain('Using Athena safely');
+    expect(q(p, '.chat-side').textContent).toContain('may breach the vendor');
+    q(p, '.chat-help-btn').click(); // Back
+    q(p, '.chat-settings-btn').click();
+    expect(q(p, '.settings')).not.toBeNull();
+    expect(q(p, '.help-text')).toBeNull();
   });
 
   it('the strip says working while a turn runs', async () => {

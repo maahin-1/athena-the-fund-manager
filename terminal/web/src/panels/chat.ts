@@ -234,7 +234,6 @@ export class ChatPanel extends Panel {
       this.settings = null;
       this.side.replaceChildren();
     }
-    if (view === 'help') this.side.replaceChildren(renderHelp(HELP_TEXT)); // the same text as docs/help.md
     this.state.view = view;
     this.ctx.changed();
     this.paint();
@@ -256,10 +255,12 @@ export class ChatPanel extends Panel {
     this.settingsButton.hidden = view === 'help';
     this.helpButton.textContent = view === 'help' ? 'Back' : 'Help';
     this.helpButton.hidden = view === 'settings';
+    this.clearButton.title = 'Delete all saved chat history and any waiting card';
     this.clearButton.disabled = this.running;
     this.clearButton.hidden = view !== 'chat';
     this.main.hidden = view !== 'chat';
     this.side.hidden = view === 'chat';
+    if (view === 'help' && !this.side.querySelector('.help-text')) this.side.replaceChildren(renderHelp(HELP_TEXT)); // the same text as docs/help.md; built here, so a panel that opens on the help view (after a reload) has it too
     if (view === 'settings' && !this.settings) {
       this.settings = new SettingsView();
       this.side.replaceChildren(this.settings.element);
@@ -280,7 +281,7 @@ export class ChatPanel extends Panel {
     this.clearAsk.replaceChildren();
     this.clearAsk.hidden = !this.confirmingClear;
     if (!this.confirmingClear) return;
-    const yes = el('button', 'btn chat-clear-yes', 'Delete today’s chat');
+    const yes = el('button', 'btn chat-clear-yes', 'Delete all saved chat history');
     const no = el('button', 'btn chat-clear-no', 'Keep it');
     yes.type = no.type = 'button';
     yes.addEventListener('click', () => void this.clearHistory());
@@ -288,7 +289,7 @@ export class ChatPanel extends Panel {
       this.confirmingClear = false;
       this.paint();
     });
-    this.clearAsk.append(el('span', '', 'Delete today’s conversation and any waiting card?'), yes, no);
+    this.clearAsk.append(el('span', '', 'Delete all saved chat history, every day, and any waiting card? This cannot be undone.'), yes, no);
   }
 
   private paintLog(): void {

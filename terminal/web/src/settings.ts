@@ -3,7 +3,10 @@
 /** The Python text (`athena.agent.t_status.SUBSCRIPTION_WARNING`); a test keeps the two equal. */
 export const SUBSCRIPTION_WARNING = "Using a subscription this way may breach the vendor's terms and can get your account limited.";
 export const BROKER_TOOLS_NOTICE = 'Broker tools send your funds, holdings and orders to the model provider you chose. Free model tiers may keep or learn from what you send.';
-export const FREE_MODELS_NOTICE = 'Let the chat use free model tiers while broker tools are on. They may keep or learn from what you send.';
+/** What the free-models switch covers: with broker tools on, a private turn leaves these out unless the switch is on (`FREE_SUFFIX` and `FREE_PROVIDERS` in `athena/llm/router.py`). */
+export const FREE_TIER_PROVIDERS: readonly string[] = ['openrouter', 'nvidia'];
+export const FREE_MODELS_NOTICE = "Let the chat use free model tiers while broker tools are on: OpenRouter's free models and NVIDIA's free catalogue. They may keep or learn from what you send.";
+export const NO_PRIVATE_ROUTE = 'With free models left out, no model is set up to receive broker data: the chat would say that no model is set up. Add an OpenAI key or a coding agent, or allow free models.';
 export const CHECK_NOTICE = "Check sends one prompt to this coding agent, on your own subscription or account, and uses some of its allowance.";
 export const JUDGE_LABEL = 'Ask a judge from another model family than the analysts, when one is set up';
 
@@ -75,9 +78,10 @@ export function canEnableAgent(a: AgentRow): { ok: boolean; why: string } {
   return { ok: true, why: '' };
 }
 
-/** The model providers that would receive broker data if broker tools were on: each provider with a key that is switched on, and the coding agent that is switched on. */
-export function brokerDataRecipients(s: ModelsStatus): string[] {
-  const keyed = s.providers.filter((p) => p.key === 'set' && p.enabled).map((p) => p.name);
+/** The model providers that would receive broker data if broker tools were on: each provider with a key that is switched on, and the coding agent that is switched on and chosen. Unless free models are allowed, OpenRouter
+ * (its models for the chat are the free ones) and NVIDIA (its catalogue is a free tier) are left out. */
+export function brokerDataRecipients(s: ModelsStatus, allowFree = false): string[] {
+  const keyed = s.providers.filter((p) => p.key === 'set' && p.enabled && (allowFree || !FREE_TIER_PROVIDERS.includes(p.name))).map((p) => p.name);
   const agents = s.agents.filter((a) => a.enabled && a.chosen).map((a) => a.name);
   return [...keyed, ...agents];
 }

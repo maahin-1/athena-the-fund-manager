@@ -108,7 +108,9 @@ test('the settings area names the providers, the vendor warning, the check and t
   await expect(page.locator('.set-agent[data-agent="claude-code"] .set-agent-on input')).toBeDisabled();
   await expect(page.locator('.set-check-note')).toContainText('one prompt');
   await expect(page.locator('.set-broker-notice')).toContainText('funds, holdings and orders');
-  await expect(page.locator('.set-recipients')).toContainText('openrouter');
+  await expect(page.locator('.set-recipients')).toContainText('no model is set up to receive broker data'); // only OpenRouter has a key and free models are left out
+  await expect(page.locator('.set-free-on')).toContainText("NVIDIA's free catalogue");
+  await expect(page.locator('.set-agent[data-agent="claude-code"] .set-agent-check')).toBeDisabled(); // the warning is accepted first
   await expect(page.locator('.set-judge-note')).toBeVisible();
   await shot(page, info, 'chat-settings');
   await page.locator('.chat-settings-btn').click();

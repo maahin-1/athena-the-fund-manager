@@ -43,11 +43,29 @@ def _ts_string(path: Path, name: str) -> str:
     return json.loads(literal) if literal.startswith('"') else literal[1:-1]
 
 
+# Added by the owner's decision (21 December 2026), not part of the review: one sentence at the end of the coding agents paragraph, and a section on keys and settings.
+ADDED_SENTENCE = " Using a subscription this way may breach the vendor's terms and can get your account limited."
+ADDED_SECTION_HEAD = "**Adding a key and what each setting does.**"
+
+
 def test_help_page_is_the_reviewed_wording() -> None:
     page = (ROOT / "docs" / "help.md").read_text(encoding="utf-8")
     blocks = [line for line in page.split("\n") if line.strip()]
-    assert blocks == REVIEWED_HELP
+    kept = [b for b in blocks if not b.startswith(ADDED_SECTION_HEAD)]
+    section_at = next(i for i, b in enumerate(blocks) if b.startswith(ADDED_SECTION_HEAD))
+    # every reviewed heading and paragraph is there, word for word, in order; the coding agents paragraph has the one added sentence after it
+    expected = [b + ADDED_SENTENCE if b.startswith("**Coding agents as models.**") else b for b in REVIEWED_HELP]
+    assert kept[: len(expected)] == expected
+    assert blocks[: section_at] == expected  # the added section comes after the reviewed text
+    assert blocks[section_at].startswith(ADDED_SECTION_HEAD)
+    assert all(b.startswith("- **") for b in blocks[section_at + 1 :]) and len(blocks) - section_at >= 5
     assert "\r" not in page
+
+
+def test_help_page_says_how_to_add_a_key_and_what_each_setting_does() -> None:
+    page = (ROOT / "docs" / "help.md").read_text(encoding="utf-8")
+    for word in ("Keys.", "Providers.", "Coding agent.", "Judge.", "Broker tools.", "Save", "free catalogue"):
+        assert word in page
 
 
 def test_dashboard_help_text_matches_docs_help() -> None:
