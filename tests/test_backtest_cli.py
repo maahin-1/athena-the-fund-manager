@@ -274,3 +274,12 @@ def test_years_is_refused_with_either_date_and_zero_is_not_the_default(capsys):
     seen = []
     assert main(["sbin", "--rule", "trend"], factory=lambda years: seen.append(years) or world()) == 0 and seen == [8]  # no flag: the default, as always
     assert main(["sbin", "--rule", "trend", "--years", "3"], factory=lambda years: seen.append(years) or world()) == 0 and seen == [8, 3]
+
+
+def test_the_commands_dates_are_written_year_month_day_and_bounded(capsys):
+    market, days, _ = dated_world()
+    for text in ("20240131", "2024-W05-3", "0001-01-01", "1980-01-01", "yesterday"):
+        with pytest.raises(SystemExit) as stopped:
+            main(["sbin", "--from", text], factory=lambda years: market)
+        assert stopped.value.code == 2, text
+        capsys.readouterr()

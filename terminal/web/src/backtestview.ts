@@ -163,7 +163,7 @@ export function renderBacktest(data: BacktestSymbol): { element: HTMLElement; di
     box.append(el('div', 'note btwindow', `Window ${w.from} to ${w.to} (${w.bars} trading days; ${w.warmup_bars} earlier bars only warm the indicators)`));
     for (const moved of [w.moved, w.clipped]) if (moved) box.append(el('div', 'flagline btmoved', moved));
   }
-  for (const n of data.notes) box.append(el('div', 'flagline', n));
+  for (const n of data.notes) if (n !== data.window?.moved && n !== data.window?.clipped) box.append(el('div', 'flagline', n)); // the worker repeats those two in the notes
   const charts: IChartApi[] = [];
   for (const p of data.panels) {
     const panel = el('div', 'btpanel');

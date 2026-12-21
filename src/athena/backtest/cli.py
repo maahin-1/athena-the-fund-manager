@@ -202,10 +202,18 @@ def load_strategy_rule(path: str) -> SeriesRule:
 
 
 def _day(text: str) -> date:
+    from datetime import datetime, timedelta
+
     try:
-        return date.fromisoformat(text)
+        day = datetime.strptime(text, "%Y-%m-%d").date() if len(text) == 10 else None  # year-month-day only, as the route and the page take it
     except ValueError:
-        raise argparse.ArgumentTypeError(f"{text[:40]!r} is not a date written like 2024-01-31") from None
+        day = None
+    if day is None:
+        raise argparse.ArgumentTypeError(f"{text[:40]!r} is not a date written like 2024-01-31")
+    latest = ist_date(utc_now()) + timedelta(days=366)
+    if not date(1990, 1, 1) <= day <= latest:
+        raise argparse.ArgumentTypeError(f"a date must be between 1990-01-01 and {latest}, got {day}")
+    return day
 
 
 def main(argv: list[str] | None = None, factory: Callable[..., BacktestWorld] = live_world) -> int:

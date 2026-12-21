@@ -259,17 +259,64 @@ def test_all_symbols_failing_is_not_ok():
     assert format_report(report).count("not run -") == 2
 
 
+def slow_world(seconds_each, clock):
+    """A world in which each symbol takes `seconds_each` of the fake clock."""
+    fake = world()
+    fetch = fake.fetch_bars
+
+    def slow(symbol):
+        clock[0] += seconds_each
+        return fetch(symbol)
+
+    return replace(fake, fetch_bars=slow)
+
+
 def test_symbols_not_started_by_the_deadline_are_listed_as_not_run():
-    ticks = iter(range(100))
+    clock = [0.0]
     calls = []
+    fake = slow_world(10, clock)
     report = run_request(
-        world(calls=calls), parse_request({"symbols": ["SBIN", "TCS", "NIFTYBEES"], "preset": "golden_cross"}), deadline=1.5, now=lambda: float(next(ticks))
+        replace(fake, fetch_bars=lambda s: calls.append(s) or fake.fetch_bars(s)), parse_request({"symbols": ["SBIN", "TCS", "NIFTYBEES"], "preset": "golden_cross"}),
+        deadline=25.0, now=lambda: clock[0], min_seconds=0,
     )
-    assert [s.symbol for s in report.symbols] == ["SBIN", "TCS"] and report.not_run == ("NIFTYBEES",)
-    assert "NIFTYBEES" not in [call[1] for call in calls if call[0] == "fetch_bars"]
+    assert [s.symbol for s in report.symbols] == ["SBIN", "TCS"] and report.not_run == ("NIFTYBEES",)  # a third would start at 20 s and, at 10 s a symbol, end at 30 s, after the deadline
+    assert "NIFTYBEES" not in calls
     assert report_json(report)["not_run"] == ["NIFTYBEES"] and "NIFTYBEES" in format_report(report)
     late = run_request(world(), parse_request({"symbols": ["SBIN", "TCS"], "preset": "golden_cross"}), deadline=0.0, now=lambda: 5.0)
     assert late.symbols == () and late.not_run == ("SBIN", "TCS") and not late.ok
+
+
+def test_a_symbol_that_would_not_finish_before_the_deadline_is_not_started():
+    from athena.backtest.request import MIN_SYMBOL_SECONDS
+
+    assert MIN_SYMBOL_SECONDS == 45
+    clock = [0.0]
+    report = run_request(
+        slow_world(100, clock), parse_request({"symbols": ["SBIN", "TCS"], "preset": "golden_cross"}), deadline=190.0, now=lambda: clock[0],
+    )
+    # the first symbol took 100 s; at 100 s there are 90 s left, less than a symbol takes: the second is not started, and the first is kept
+    assert [s.symbol for s in report.symbols] == ["SBIN"] and report.not_run == ("TCS",) and report.ok
+    # with no time known yet, a first symbol needs a margin of its own: 45 s must be left
+    clock[0] = 0.0
+    nothing = run_request(slow_world(1, clock), parse_request({"symbols": ["SBIN"], "preset": "golden_cross"}), deadline=44.0, now=lambda: clock[0])
+    assert nothing.symbols == () and nothing.not_run == ("SBIN",)
+    clock[0] = 0.0
+    started = run_request(slow_world(1, clock), parse_request({"symbols": ["SBIN"], "preset": "golden_cross"}), deadline=46.0, now=lambda: clock[0])
+    assert [s.symbol for s in started.symbols] == ["SBIN"]
+
+
+def test_a_date_is_written_year_month_day_and_lies_between_1990_and_a_year_ahead():
+    for text in ("20240131", "2024-W05-3", "2024-1-31", "31-01-2024", "2024-01-31T00:00", "0001-01-01", "1989-12-31"):
+        with pytest.raises(ValueError):
+            parse_request({"symbols": "SBIN", "from": text})
+    assert parse_request({"symbols": "SBIN", "from": "1990-01-01"}).start == date(1990, 1, 1)
+
+
+def test_at_most_ten_rules_are_run_at_once():
+    trees = [{**SWING, "name": f"swing {n}"} for n in range(11)]
+    with pytest.raises(ValueError, match="at most 10"):
+        parse_request({"symbols": "SBIN", "strategy": trees})
+    assert len(parse_request({"symbols": "SBIN", "strategy": trees[:10]}).strategies) == 10
 
 
 def test_a_moved_start_is_in_the_notes_and_the_text():

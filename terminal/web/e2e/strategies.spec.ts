@@ -10,7 +10,7 @@ async function openBuilder(page: Page): Promise<void> {
 const symbolResult = (identifier: string, rule: string, from = '2019-01-01', moved: string | null = null) => ({
   symbol: identifier, identifier, ok: true, error: null,
   window: { requested_from: null, requested_to: null, from, to: '2023-12-29', bars: 1200, warmup_bars: 330, moved, clipped: null },
-  notes: [], assumptions: 'costs of 0.1% a side are assumed',
+  notes: moved ? [moved] : [], assumptions: 'costs of 0.1% a side are assumed',
   panels: [{ rule, description: 'Your strategy.', rows: [['Total return', '+12.0%', '+31.0%']], facts: [], blinded_identical: true, curve: null }],
 });
 

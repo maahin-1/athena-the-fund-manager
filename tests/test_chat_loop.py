@@ -626,11 +626,11 @@ def test_a_confirmed_backtest_finishes_inside_the_turn_limit(chat, monkeypatch):
     ran = [entry for entry in chat.entries() if entry.role == "tool" and entry.tool == "backtest"]
     assert len(ran) == 1 and ran[0].ok is True
     answer = json.loads(ran[0].text)
-    assert answer["data"]["not_run"] == ["III", "JJJ"]  # eight start before the 480 s deadline, the last two are listed
-    assert [line.split()[0] for line in answer["data"]["windows"]] == names[:8] and len(ran[0].text) <= protocol.RESULT_CHARS  # short enough that the model sees all of it
-    assert len(answer["data"]["comparison"]) == 8
+    assert answer["data"]["not_run"] == ["HHH", "III", "JJJ"]  # a symbol is started only if a minute (the longest so far) still fits before the 480 s deadline: seven start
+    assert [line.split()[0] for line in answer["data"]["windows"]] == names[:7] and len(ran[0].text) <= protocol.RESULT_CHARS  # short enough that the model sees all of it
+    assert len(answer["data"]["comparison"]) == 7
     assert second.reply == "done" and second.stopped is None  # the turn ends normally inside its limit
-    assert "III" in llm.sent[-1][1] and "JJJ" in llm.sent[-1][1]  # the model was shown the not-run list
+    assert "HHH" in llm.sent[-1][1] and "III" in llm.sent[-1][1] and "JJJ" in llm.sent[-1][1]  # the model was shown the not-run list
 
 
 def _names_world(names):
@@ -706,3 +706,16 @@ def test_a_strategies_save_card_shows_what_will_be_saved_and_what_it_replaces(ch
     assert "typed in the dashboard panel" in "\n".join(panel.card.lines) and "will be refused" in "\n".join(panel.card.lines)
     wide = chat.send("long", FakeLLM(say("strategies_save", name="Wide", strategy=long_tree)))
     assert any(line.startswith("strategy: ") and len(line) > 900 for line in wide.card.lines)  # the argument is shown whole, not cut at 500
+
+
+def test_a_moved_start_is_said_once_for_the_model_with_each_symbol_once(monkeypatch):
+    from athena.agent import t_backtest
+    from athena.agent.envelope import dumps
+
+    names = ["AAA", "BBB", "CCC", "DDD", "EEE", "FFF", "GGG", "HHH"]
+    world, days = _names_world(names)
+    monkeypatch.setattr(t_backtest, "_world", lambda: world)
+    answer = tools.call("backtest", {"symbols": names, "from": days[100].isoformat()})
+    slim = loop._backtest_for_the_model(answer)
+    moved = [entry for entry in slim["data"]["window_notes"] if "was moved to" in entry["note"]]
+    assert len(moved) == 1 and moved[0]["symbols"] == names  # one sentence, each symbol named once

@@ -109,8 +109,7 @@ class DashboardService:
 
 def live_service(env_file: Path | str = DEFAULT_ENV_FILE) -> DashboardService:
     """The dashboard wired to real sources. The market series for the risk panel and the backtest, and the NIFTY 50
-    valuation history, are loaded once when the service is built, so a session left open across days should be
-    restarted."""
+    valuation history, are loaded when the service is built; the backtest's market series are loaded again each India day."""
     from athena.backtest.world import build_world
 
     sources = live_sources(env_file, warehouse=DEFAULT_WAREHOUSE)

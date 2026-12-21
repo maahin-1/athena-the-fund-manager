@@ -71,14 +71,17 @@ describe('the backtest report', () => {
     expect(one.querySelector('.btcompare')).toBeNull();
   });
 
-  it('draws one card per symbol with its window line and moved-start note', () => {
+  it('draws one card per symbol with its window line and moved-start note, each said once', () => {
     const moved = 'The start 2019-01-01 was moved to 2019-05-06: only 100 trading days of history exist before it.';
-    const cards = renderBacktestReport(report({ symbols: [symbol('SBIN'), symbol('TCS', '2019-05-06', moved)] })).element;
+    const tcs = { ...symbol('TCS', '2019-05-06', moved), notes: [moved, 'Prices adjusted for 1 recorded split.'] }; // the worker puts the moved sentence in the notes too
+    const cards = renderBacktestReport(report({ symbols: [symbol('SBIN'), tcs] })).element;
     const boxes = [...cards.querySelectorAll('.backtest')];
     expect(boxes.map((b) => (b as HTMLElement).dataset.symbol)).toEqual(['SBIN', 'TCS']);
     expect(boxes[0].querySelector('.btwindow')?.textContent).toBe('Window 2019-01-01 to 2023-12-29 (1200 trading days; 330 earlier bars only warm the indicators)');
     expect(boxes[0].querySelector('.btmoved')).toBeNull();
     expect(boxes[1].querySelector('.btmoved')?.textContent).toBe(moved);
+    expect(boxes[1].textContent!.split(moved).length - 1).toBe(1); // not again as a note
+    expect(boxes[1].textContent).toContain('Prices adjusted for 1 recorded split.');
     expect(boxes[1].querySelector('.btpanel[data-rule="trend"] .bttable')?.textContent).toContain('+31.0%');
   });
 

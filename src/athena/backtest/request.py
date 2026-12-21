@@ -13,7 +13,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from athena.backtest.cli import (
@@ -38,6 +38,8 @@ from athena.strategies.presets import PRESETS
 from athena.trading_calendar import ist_date
 
 MAX_SYMBOLS = 10
+MAX_RULES = 10  # strategies and presets together, so that one symbol cannot run for hundreds of rules
+MIN_SYMBOL_SECONDS = 45  # the least time a symbol is expected to need: a symbol is not started with less than this (or the longest so far) left
 RULE_CHOICES = (*RULES, "both")
 EARLIEST_DATE = date(1990, 1, 1)  # a request's dates lie between this and a year ahead
 LIMITATIONS = (
@@ -75,7 +77,7 @@ def _date(raw: Mapping[str, Any], name: str) -> date | None:
     day = value if isinstance(value, date) else None
     if day is None and isinstance(value, str):
         try:
-            day = date.fromisoformat(value)
+            day = datetime.strptime(value, "%Y-%m-%d").date() if len(value) == 10 else None  # year-month-day only, as the route and the page take it
         except ValueError:
             day = None
     if day is not None:
@@ -130,6 +132,8 @@ def parse_request(raw: Mapping[str, Any], saved: Callable[[str], Strategy] | Non
         if saved is None:
             raise ValueError("saved strategies are not available here")
         strategies.append(saved(name))
+    if len(presets) + len(strategies) > MAX_RULES:
+        raise ValueError(f"a backtest runs at most {MAX_RULES} strategies at once, got {len(presets) + len(strategies)}")
     request = BacktestRequest(tuple(symbols), start, end, rule, presets, tuple(strategies), names)
     titles = [strategy_rule(PRESETS[key]).name for key in presets] + [strategy_rule(s).name for s in strategies]
     repeated = [title for title in titles if titles.count(title) > 1]
@@ -289,18 +293,23 @@ def run_request(
     deadline: float | None = None,
     now: Callable[[], float] = time.monotonic,
     rules: Sequence[str | SeriesRule] | None = None,
+    min_seconds: float = MIN_SYMBOL_SECONDS,
 ) -> BacktestReport:
     """Run the request symbol by symbol, in order. A symbol that fails keeps its (redacted) reason and the others still run. No new symbol is
-    started once `now()` has reached `deadline`; those left are listed as not run. `rules`, when given, replaces the request's own choice (the
+    started when it is not expected to finish before `deadline`: when `now()` plus the longest time a symbol has taken so far (at least `min_seconds`, for the first)
+    would reach it. A symbol cut off in the middle would lose every symbol already done, so those left are listed as not run instead. `rules`, when given, replaces the request's own choice (the
     old Streamlit page builds rule objects, not trees)."""
     rules = rules_for(request) if rules is None else list(rules)
     reports: list[SymbolReport] = []
     not_run: list[str] = []
+    longest = 0.0
     for query in request.symbols:
-        if deadline is not None and now() >= deadline:
+        began = now()
+        if deadline is not None and began + max(longest, min_seconds) >= deadline:
             not_run.append(query)
             continue
         reports.append(_run_symbol(world, request, query, rules))
+        longest = max(longest, now() - began)
     return BacktestReport(request, tuple(reports), _comparison(reports), tuple(not_run))
 
 

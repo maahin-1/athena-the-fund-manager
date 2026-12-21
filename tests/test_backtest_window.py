@@ -57,7 +57,6 @@ def test_the_recorded_text_is_the_report_python_m_athena_backtest_prints(capsys)
 
 
 def test_the_pin_holds_no_market_data():
-    from athena.loaders.nse_masters import EQUITY_DATASET
 
     golden = load_script()
     recorded = json.loads(GOLDEN.read_text(encoding="utf-8"))
@@ -65,7 +64,6 @@ def test_the_pin_holds_no_market_data():
     assert {pinned["source"] for pinned in recorded["symbols"].values()} == {"synthetic"}
     world, sources = golden.fake_world()
     assert {bar.source for symbol in golden.SYMBOLS for bar in world.fetch_bars(symbol)} == {"synthetic"} and set(sources.values()) == {"synthetic"}
-    assert EQUITY_DATASET  # the made-up master records are the only instruments the world knows
     assert all(world.resolver.resolve(name).identifier == name for name in golden.SYMBOLS)
 
 

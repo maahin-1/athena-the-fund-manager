@@ -304,7 +304,9 @@ def _backtest_for_the_model(result: dict) -> dict:
         windows.append(f"{row.get('symbol')} {window.get('from')}..{window.get('to')} {window.get('bars')} bars")
         for text in [window.get("moved"), window.get("clipped"), *(row.get("notes") or [])]:
             if text:
-                said.setdefault(str(text)[:200], []).append(str(row.get("symbol")))
+                symbols = said.setdefault(str(text)[:200], [])
+                if str(row.get("symbol")) not in symbols:  # the worker puts a moved start in the notes as well as in the window: one entry each
+                    symbols.append(str(row.get("symbol")))
     columns = ["symbol", "rule", "return", "buy_hold", "excess", "yearly", "drawdown", "sharpe", "trades", "win_rate", "window_differs"]
     keys = ["symbol", "rule", "total_return", "benchmark_total_return", "excess_return", "cagr", "max_drawdown", "sharpe", "trades", "win_rate", "window_differs"]
     table = [[round(value, 3) if isinstance(value, float) else value for value in (row.get(key) for key in keys)] for row in data.get("comparison", []) if isinstance(row, dict)]

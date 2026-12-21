@@ -311,8 +311,8 @@ def test_backtest_stops_starting_symbols_after_its_deadline(monkeypatch):
     clock = [1000.0]
 
     def slow(world):
-        def fetch(symbol):  # each symbol takes five minutes of the fake clock
-            clock[0] += 300
+        def fetch(symbol):  # each symbol takes 200 s of the fake clock
+            clock[0] += 200
             return world.fetch_bars(symbol)
 
         return replace(world, fetch_bars=fetch)
@@ -322,7 +322,7 @@ def test_backtest_stops_starting_symbols_after_its_deadline(monkeypatch):
     assert t_backtest.TOOL_DEADLINE_SECONDS == 480
     got = run_tool({"symbols": ["SBIN", "TCS", "SBILIFE"]})
     assert got["ok"] is True, got
-    assert [s["symbol"] for s in got["data"]["symbols"]] == ["SBIN", "TCS"]  # the second started at 300 s, the third would start at 600 s
+    assert [s["symbol"] for s in got["data"]["symbols"]] == ["SBIN", "TCS"]  # the second started at 200 s and ends at 400 s; a third would end at 600 s, after the 480 s limit
     assert got["data"]["not_run"] == ["SBILIFE"] and "SBILIFE" in got["data"]["text"] and "Not run" in got["data"]["text"]
 
 

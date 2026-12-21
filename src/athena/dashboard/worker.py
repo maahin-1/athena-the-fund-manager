@@ -4,7 +4,7 @@ one JSON request per line on stdin with one JSON line on stdout.
     python -m athena.dashboard.worker
 
     in:   {"id": 1, "op": "view", "query": "TCS", "relatives": false}
-          {"id": 2, "op": "backtest", "symbols": ["TCS", "SBIN"], "from": "2019-01-01", "to": "2023-12-31", "deadline_seconds": 270}
+          {"id": 2, "op": "backtest", "symbols": ["TCS", "SBIN"], "from": "2019-01-01", "to": "2023-12-31", "deadline_unix_ms": 1767225600000}
                 (up to 10 symbols; `symbol` names one; the built-in rules unless `rule`, `preset`, `strategy` (a tree) or `saved` choose;
                 no dates is today's eight-year run; the reply is `athena.backtest.request.report_json` with curves)
     out:  {"ready": true}                                         (once, when the service is built)
