@@ -8,7 +8,9 @@
 //! cannot be confirmed gone is held (`Held` for new requests) until its exit is confirmed later or a person resolves it (`/api/work`).
 use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 
+use chrono::NaiveDate;
 use serde_json::{json, Value};
 
 use crate::bounded::{Limits, Outcome, Pool, PoolView, ProcessLauncher, Refusal};
@@ -34,10 +36,133 @@ pub enum AnalyseError {
     Unconfirmed(u64),
     /// The service is shutting down.
     Closed,
+    /// A request the terminal itself refuses before the worker hears of it; the text says what to change and is answered as 400 `{"error": ...}`.
+    BadRequest(&'static str),
 }
 
 /// The most a strategy tree may weigh as JSON (the strategy model's own limits keep a valid one far below this).
 pub const MAX_STRATEGY_BYTES: usize = 20_000;
+
+/// The most symbols one backtest takes (the worker's `MAX_SYMBOLS`).
+pub const MAX_BACKTEST_SYMBOLS: usize = 10;
+/// How much sooner than the job's deadline the worker stops starting symbols.
+const WORKER_MARGIN: Duration = Duration::from_secs(30);
+
+/// The route's JSON body as it arrives: nothing is checked yet.
+#[derive(serde::Deserialize, Debug, Default)]
+pub struct BacktestBody {
+    /// One symbol (the earlier form of the request).
+    #[serde(default)]
+    pub symbol: Option<String>,
+    /// One to ten symbols.
+    #[serde(default)]
+    pub symbols: Option<Vec<String>>,
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub to: Option<String>,
+    #[serde(default)]
+    pub rule: Option<String>,
+    #[serde(default)]
+    pub preset: Option<String>,
+    /// The user's own strategy as a tree; absent for the built-in rules.
+    #[serde(default)]
+    pub strategy: Option<Value>,
+    /// The name of a saved strategy.
+    #[serde(default)]
+    pub saved: Option<String>,
+}
+
+/// A backtest request that passed `backtest_request`.
+#[derive(Debug, PartialEq, Clone)]
+pub struct BacktestRequest {
+    pub symbols: Vec<String>,
+    pub from: Option<NaiveDate>,
+    pub to: Option<NaiveDate>,
+    pub rule: Option<String>,
+    pub preset: Option<String>,
+    pub strategy: Option<Value>,
+    pub saved: Option<String>,
+}
+
+/// A ticker as the engine writes it: upper case letters and digits with `&`, `.` and `-`, at most 20 characters.
+fn ticker_ok(symbol: &str) -> bool {
+    let mut chars = symbol.chars();
+    chars.next().is_some_and(|c| c.is_ascii_digit() || c.is_ascii_uppercase())
+        && symbol.chars().count() <= 20
+        && chars.all(|c| c.is_ascii_digit() || c.is_ascii_uppercase() || "&.-".contains(c))
+}
+
+/// A preset's or a saved strategy's name: 1 to 60 letters, digits, spaces, `_` and `-`.
+fn name_ok(name: &str) -> bool {
+    !name.trim().is_empty() && name.chars().count() <= 60 && name.chars().all(|c| c.is_alphanumeric() || " _-".contains(c))
+}
+
+fn day(text: &str, bad: &'static str) -> Result<NaiveDate, AnalyseError> {
+    if text.len() != 10 {
+        return Err(AnalyseError::BadRequest(bad));
+    }
+    NaiveDate::parse_from_str(text, "%Y-%m-%d").map_err(|_| AnalyseError::BadRequest(bad))
+}
+
+/// A blank option is an option that was not given.
+fn given(value: Option<String>) -> Option<String> {
+    value.map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
+}
+
+/// Check the body before the worker hears of it. The worker checks everything again, so this guards the queue and the wire: the shapes, the sizes and the dates.
+pub fn backtest_request(body: BacktestBody) -> Result<BacktestRequest, AnalyseError> {
+    let listed = match (given(body.symbol), body.symbols) {
+        (Some(_), Some(_)) => return Err(AnalyseError::BadRequest("give symbol or symbols, not both")),
+        (Some(one), None) => vec![one],
+        (None, Some(many)) => many,
+        (None, None) => return Err(AnalyseError::BadRequest("give at least one symbol, for example SBIN")),
+    };
+    if listed.is_empty() {
+        return Err(AnalyseError::BadRequest("give at least one symbol, for example SBIN"));
+    }
+    if listed.len() > MAX_BACKTEST_SYMBOLS {
+        return Err(AnalyseError::BadRequest("a backtest takes at most 10 symbols"));
+    }
+    let mut symbols = Vec::with_capacity(listed.len());
+    for item in listed {
+        let symbol = item.trim().to_uppercase();
+        if !query_ok(&symbol) || !ticker_ok(&symbol) {
+            return Err(AnalyseError::BadRequest("every symbol must be a ticker such as SBIN or M&M"));
+        }
+        symbols.push(symbol);
+    }
+    let from = given(body.from).map(|t| day(&t, "from must be a date written like 2024-01-31")).transpose()?;
+    let to = given(body.to).map(|t| day(&t, "to must be a date written like 2024-01-31")).transpose()?;
+    if let (Some(a), Some(b)) = (from, to) {
+        if a > b {
+            return Err(AnalyseError::BadRequest("the start date is after the end date"));
+        }
+    }
+    let rule = given(body.rule);
+    if rule.as_deref().is_some_and(|r| !["trend", "persona", "both"].contains(&r)) {
+        return Err(AnalyseError::BadRequest("rule must be trend, persona or both"));
+    }
+    let preset = given(body.preset);
+    if preset.as_deref().is_some_and(|n| !name_ok(n)) {
+        return Err(AnalyseError::BadRequest("a preset name is 1 to 60 letters, digits, spaces, _ or -"));
+    }
+    let saved = given(body.saved);
+    if saved.as_deref().is_some_and(|n| !name_ok(n)) {
+        return Err(AnalyseError::BadRequest("a saved strategy's name is 1 to 60 letters, digits, spaces, _ or -"));
+    }
+    let strategy = match body.strategy {
+        None | Some(Value::Null) => None,
+        Some(tree) if tree.is_object() && tree.to_string().len() <= MAX_STRATEGY_BYTES => Some(tree),
+        Some(_) => return Err(AnalyseError::BadRequest("strategy must be a strategy tree (a JSON object) of at most 20000 bytes")),
+    };
+    Ok(BacktestRequest { symbols, from, to, rule, preset, strategy, saved })
+}
+
+/// The job's deadline for a backtest of `symbols` symbols: five minutes for the first and one more for each other, at most fifteen (decision BT6). It covers the wait in the queue.
+pub fn backtest_deadline(symbols: usize) -> Duration {
+    Duration::from_secs((300 + 60 * symbols.saturating_sub(1) as u64).min(900))
+}
 
 pub struct AnalyseWorker {
     pool: Arc<Pool<ProcessLauncher>>,
@@ -85,24 +210,36 @@ impl AnalyseWorker {
         self.call("view", json!({"op": "view", "query": query.trim(), "relatives": relatives})).await
     }
 
-    /// The built-in rules replayed over the symbol's history, each against buy and hold, with the numbers of each curve; or, with a `strategy` (the tree
-    /// the formula language writes), that strategy alone. The worker validates the tree again, so what is checked here is only its size and that it is an object.
-    pub async fn backtest(&self, symbol: &str, strategy: Option<Value>) -> Result<Value, AnalyseError> {
-        if !query_ok(symbol) {
-            return Err(AnalyseError::BadQuery);
+    /// A backtest of one to ten symbols, optionally between two dates, with the built-in rules or the rule, preset, strategy tree or saved strategy chosen
+    /// (the request is checked by `backtest_request`; the worker checks it again). The job's deadline grows with the symbols (`backtest_deadline`) and the
+    /// worker is told to stop starting symbols 30 s before it.
+    pub async fn backtest(&self, request: BacktestRequest) -> Result<Value, AnalyseError> {
+        let deadline = backtest_deadline(request.symbols.len());
+        let mut payload = json!({"op": "backtest", "symbols": request.symbols, "deadline_seconds": deadline.saturating_sub(WORKER_MARGIN).as_secs()});
+        if let Some(day) = request.from {
+            payload["from"] = json!(day.to_string());
         }
-        let mut payload = json!({"op": "backtest", "symbol": symbol.trim()});
-        if let Some(tree) = strategy {
-            if !tree.is_object() || tree.to_string().len() > MAX_STRATEGY_BYTES {
-                return Err(AnalyseError::BadQuery);
+        if let Some(day) = request.to {
+            payload["to"] = json!(day.to_string());
+        }
+        for (key, value) in [("rule", &request.rule), ("preset", &request.preset), ("saved", &request.saved)] {
+            if let Some(text) = value {
+                payload[key] = json!(text);
             }
+        }
+        if let Some(tree) = request.strategy {
             payload["strategy"] = tree;
         }
-        self.call("backtest", payload).await
+        self.call_within("backtest", payload, Some(deadline)).await
     }
 
     async fn call(&self, kind: &'static str, payload: Value) -> Result<Value, AnalyseError> {
-        let ticket = match self.pool.enqueue(kind, payload, None) {
+        self.call_within(kind, payload, None).await
+    }
+
+    /// As `call`, with the job's own deadline (wait in the queue, start and answer together) instead of the pool's.
+    async fn call_within(&self, kind: &'static str, payload: Value, deadline: Option<Duration>) -> Result<Value, AnalyseError> {
+        let ticket = match self.pool.enqueue(kind, payload, deadline) {
             Ok(t) => t,
             Err(Refusal::QueueFull { .. }) => return Err(AnalyseError::Busy),
             Err(Refusal::Held { .. }) => return Err(AnalyseError::Held),
@@ -166,37 +303,124 @@ for line in sys.stdin:
         assert_eq!(w.view("INFY", false).await.unwrap()["query"], "INFY"); // the same process went on
     }
 
-    #[tokio::test]
-    async fn a_backtest_goes_through_the_same_worker() {
-        let script = r#"
+    fn body(json: Value) -> BacktestBody {
+        serde_json::from_value(json).unwrap()
+    }
+
+    const BACKTEST_ECHO: &str = r#"
 import json, sys
 print(json.dumps({"ready": True}), flush=True)
 for line in sys.stdin:
     r = json.loads(line)
-    print(json.dumps({"id": r["id"], "ok": True, "result": {"op": r["op"], "symbol": r.get("symbol")}}), flush=True)
+    print(json.dumps({"id": r["id"], "ok": True, "result": r}), flush=True)
 "#;
-        let Some(w) = fake(script) else { return };
-        assert_eq!(w.backtest("SBIN", None).await.unwrap(), json!({"op": "backtest", "symbol": "SBIN"}));
-        assert_eq!(w.view("TCS", false).await.unwrap()["op"], "view");
-        assert_eq!(w.backtest("a;b", None).await, Err(AnalyseError::BadQuery));
+
+    #[tokio::test]
+    async fn a_backtest_body_takes_symbols_dates_and_inputs_and_passes_them_whole() {
+        let Some(w) = fake(BACKTEST_ECHO) else { return };
+        let tree = json!({"version": 1, "name": "x", "entry": {"op": "gt", "left": {"price": "close"}, "right": {"const": 1}}});
+        let request = backtest_request(body(json!({
+            "symbols": ["sbin", " M&M "], "from": "2019-01-01", "to": "2023-12-31", "rule": "trend", "preset": "golden_cross", "strategy": tree, "saved": "My cross"
+        })))
+        .unwrap();
+        assert_eq!(request.symbols, vec!["SBIN", "M&M"]);
+        assert_eq!((request.from, request.to), (NaiveDate::from_ymd_opt(2019, 1, 1), NaiveDate::from_ymd_opt(2023, 12, 31)));
+        let sent = w.backtest(request).await.unwrap();
+        assert_eq!(sent["op"], "backtest");
+        assert_eq!(
+            (sent["symbols"].clone(), sent["from"].clone(), sent["to"].clone(), sent["rule"].clone(), sent["preset"].clone(), sent["saved"].clone()),
+            (json!(["SBIN", "M&M"]), json!("2019-01-01"), json!("2023-12-31"), json!("trend"), json!("golden_cross"), json!("My cross"))
+        );
+        assert_eq!(sent["strategy"], tree, "the tree goes on whole");
+        assert_eq!(sent["deadline_seconds"], 360 - 30, "two symbols: 360 s for the job, 30 s less for the worker");
+        // what is not given is not sent
+        let bare = w.backtest(backtest_request(body(json!({"symbols": ["TCS"]}))).unwrap()).await.unwrap();
+        for key in ["from", "to", "rule", "preset", "strategy", "saved", "symbol"] {
+            assert!(bare.get(key).is_none(), "{key} was not given: {bare}");
+        }
+        assert_eq!(bare["deadline_seconds"], 270);
     }
 
     #[tokio::test]
-    async fn a_strategy_is_passed_on_whole_and_a_bad_or_huge_one_is_refused_before_the_worker_hears_of_it() {
+    async fn a_single_symbol_body_is_still_accepted() {
+        let Some(w) = fake(BACKTEST_ECHO) else { return };
+        let request = backtest_request(body(json!({"symbol": " sbin "}))).unwrap();
+        assert_eq!(request, BacktestRequest { symbols: vec!["SBIN".into()], from: None, to: None, rule: None, preset: None, strategy: None, saved: None });
+        assert_eq!(w.backtest(request).await.unwrap()["symbols"], json!(["SBIN"]));
+        // null and empty options are options that were not given
+        assert!(backtest_request(body(json!({"symbol": "SBIN", "from": null, "to": "", "rule": "", "strategy": null}))).is_ok());
+    }
+
+    #[test]
+    fn bad_dates_a_start_after_the_end_too_many_or_bad_symbols_are_400_with_a_reason_before_the_worker() {
+        let tree = json!({"name": "x".repeat(MAX_STRATEGY_BYTES)});
+        let eleven: Vec<String> = (0..11).map(|n| format!("S{n}")).collect();
+        let cases: Vec<(Value, &str)> = vec![
+            (json!({}), "at least one symbol"),
+            (json!({"symbols": []}), "at least one symbol"),
+            (json!({"symbol": "SBIN", "symbols": ["TCS"]}), "not both"),
+            (json!({"symbols": eleven}), "at most 10"),
+            (json!({"symbols": ["SBIN", "a;b"]}), "ticker"),
+            (json!({"symbols": ["Tata Consultancy Services"]}), "ticker"),
+            (json!({"symbols": ["X".repeat(21)]}), "ticker"),
+            (json!({"symbols": [""]}), "ticker"),
+            (json!({"symbol": "SBIN", "from": "2024-13-01"}), "from must be a date"),
+            (json!({"symbol": "SBIN", "from": "2024-1-5"}), "from must be a date"),
+            (json!({"symbol": "SBIN", "to": "yesterday"}), "to must be a date"),
+            (json!({"symbol": "SBIN", "from": "2024-02-01", "to": "2024-01-31"}), "after the end"),
+            (json!({"symbol": "SBIN", "rule": "momentum"}), "trend, persona or both"),
+            (json!({"symbol": "SBIN", "preset": "a;b"}), "preset name"),
+            (json!({"symbol": "SBIN", "preset": "x".repeat(61)}), "preset name"),
+            (json!({"symbol": "SBIN", "saved": "../etc"}), "saved strategy"),
+            (json!({"symbol": "SBIN", "strategy": "close > 1"}), "strategy tree"),
+            (json!({"symbol": "SBIN", "strategy": [1]}), "strategy tree"),
+            (json!({"symbol": "SBIN", "strategy": tree}), "strategy tree"),
+        ];
+        for (input, reason) in cases {
+            match backtest_request(body(input.clone())) {
+                Err(AnalyseError::BadRequest(text)) => assert!(text.contains(reason), "{input}: {text}"),
+                other => panic!("{input} should be refused with {reason:?}: {other:?}"),
+            }
+        }
+        // a start equal to the end, and ten symbols, are fine
+        assert!(backtest_request(body(json!({"symbol": "SBIN", "from": "2024-01-31", "to": "2024-01-31"}))).is_ok());
+        assert!(backtest_request(body(json!({"symbols": (0..10).map(|n| format!("S{n}")).collect::<Vec<_>>()}))).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_refused_body_never_reaches_the_worker() {
+        // a worker that cannot start would answer Unavailable: the refusal comes first, from the checks alone
+        let w = AnalyseWorker::new(vec!["no-such-program-xyz".into()]);
+        let refused = backtest_request(body(json!({"symbols": ["SBIN", "a;b"]})));
+        assert!(matches!(refused, Err(AnalyseError::BadRequest(_))));
+        assert_eq!(w.pool_view().status()["recent"].as_array().unwrap().len(), 0, "nothing was queued");
+    }
+
+    #[test]
+    fn the_backtest_deadline_grows_with_the_symbols_and_is_capped_at_fifteen_minutes() {
+        let secs = |n| backtest_deadline(n).as_secs();
+        assert_eq!((secs(0), secs(1), secs(2), secs(5), secs(10)), (300, 300, 360, 540, 840));
+        assert_eq!((secs(11), secs(100)), (900, 900), "capped");
+        assert!((1..=MAX_BACKTEST_SYMBOLS).all(|n| secs(n) < secs(n + 1) && secs(n) <= 900), "each symbol adds a minute until the cap");
+    }
+
+    #[tokio::test]
+    async fn a_backtest_job_has_its_own_deadline_not_the_pools() {
+        // the pool's deadline is 1 s, the backtest's is 300 s: a 1.2 s answer is still an answer
         let script = r#"
-import json, sys
+import json, sys, time
 print(json.dumps({"ready": True}), flush=True)
 for line in sys.stdin:
     r = json.loads(line)
-    print(json.dumps({"id": r["id"], "ok": True, "result": {"strategy": r.get("strategy")}}), flush=True)
+    time.sleep(1.2)
+    print(json.dumps({"id": r["id"], "ok": True, "result": {"slept": True}}), flush=True)
 "#;
-        let Some(w) = fake(script) else { return };
-        let tree = json!({"version": 1, "name": "x", "entry": {"op": "gt", "left": {"price": "close"}, "right": {"const": 1}}});
-        assert_eq!(w.backtest("SBIN", Some(tree.clone())).await.unwrap(), json!({"strategy": tree}));
-        assert_eq!(w.backtest("SBIN", Some(json!("close > 1"))).await, Err(AnalyseError::BadQuery)); // text is not a tree
-        assert_eq!(w.backtest("SBIN", Some(json!([1]))).await, Err(AnalyseError::BadQuery));
-        let huge = json!({"name": "x".repeat(MAX_STRATEGY_BYTES)});
-        assert_eq!(w.backtest("SBIN", Some(huge)).await, Err(AnalyseError::BadQuery));
+        let python = ["../.venv/Scripts/python.exe", "../.venv/bin/python"].into_iter().find(|p| std::path::Path::new(p).exists());
+        let Some(python) = python else { return };
+        let w = AnalyseWorker::with_limits(vec![python.into(), "-c".into(), script.into()], Limits { workers: 1, capacity: 2, deadline: Duration::from_millis(1_000), start_limit: Duration::from_secs(20), grace: Duration::from_millis(300), recheck: Duration::from_secs(5), history: 50 });
+        w.warm().await;
+        assert_eq!(w.backtest(backtest_request(body(json!({"symbol": "SBIN"}))).unwrap()).await.unwrap(), json!({"slept": true}));
+        assert!(matches!(w.view("TCS", false).await, Err(AnalyseError::TimedOut(_))), "the pool's own deadline still applies to a view");
     }
 
     #[tokio::test]

@@ -336,6 +336,7 @@ pub fn analyse_error_response(error: crate::analyse_worker::AnalyseError) -> Res
     use crate::analyse_worker::AnalyseError;
     match error {
         AnalyseError::BadQuery => StatusCode::BAD_REQUEST.into_response(),
+        AnalyseError::BadRequest(reason) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": reason}))).into_response(),
         AnalyseError::Unavailable => (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": "the analysis service did not answer; try again"}))).into_response(),
         AnalyseError::Failed(message) => (StatusCode::UNPROCESSABLE_ENTITY, Json(serde_json::json!({"error": message}))).into_response(),
         AnalyseError::Busy => (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "10")], Json(serde_json::json!({"error": "the analysis queue is full; try again shortly", "reason": "queue_full"}))).into_response(),
@@ -390,17 +391,14 @@ async fn api_work_resolve(State(state): State<AppState>, Json(body): Json<WorkRe
     }
 }
 
-#[derive(serde::Deserialize)]
-struct BacktestBody {
-    symbol: String,
-    /// The user's own strategy as a tree; absent for the built-in rules.
-    #[serde(default)]
-    strategy: Option<serde_json::Value>,
-}
-
-/// The built-in rules replayed over the symbol's history (up to eight years), each against buy and hold. Takes a few seconds to a minute.
-async fn api_backtest(State(state): State<AppState>, Json(body): Json<BacktestBody>) -> Response {
-    match state.analyse.backtest(&body.symbol, body.strategy).await {
+/// A backtest of one to ten symbols, optionally between two dates, each rule against buy and hold. The body is checked here (`backtest_request`) and again by the worker;
+/// a refusal is 400 with the reason. The job's deadline grows with the symbols (five minutes, a minute more each, at most fifteen) and the route is private.
+async fn api_backtest(State(state): State<AppState>, Json(body): Json<crate::analyse_worker::BacktestBody>) -> Response {
+    let request = match crate::analyse_worker::backtest_request(body) {
+        Ok(request) => request,
+        Err(e) => return analyse_error_response(e),
+    };
+    match state.analyse.backtest(request).await {
         Ok(view) => Json(view).into_response(),
         Err(e) => analyse_error_response(e),
     }
@@ -2706,6 +2704,30 @@ for line in sys.stdin:
         assert_eq!(r.status(), 403);
         assert_eq!(r.text().await.unwrap(), "", "the Origin refusal, not the token's");
         assert_eq!(post().header("Sec-Fetch-Site", "cross-site").send().await.unwrap().status(), 403);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn the_backtest_route_still_needs_the_launch_token() {
+        let (port, _state, stop) = start().await;
+        let url = format!("http://127.0.0.1:{port}/api/backtest");
+        let origin = format!("http://127.0.0.1:{port}");
+        let dated = serde_json::json!({"symbols": ["SBIN", "TCS"], "from": "2019-01-01", "to": "2023-12-31"});
+        // no token (or a wrong one): 403 before the body is looked at, so a bad body and a good one are refused alike
+        for body in [dated.clone(), serde_json::json!({"symbols": ["a;b"], "from": "nonsense"})] {
+            let plain = reqwest::Client::new().post(&url).header("Origin", &origin).json(&body).send().await.unwrap();
+            assert_eq!(plain.status(), 403);
+            assert_eq!(plain.json::<serde_json::Value>().await.unwrap()["code"], "token");
+            let wrong = reqwest::Client::new().post(&url).header("Origin", &origin).header(TOKEN_HEADER, "f".repeat(64)).json(&body).send().await.unwrap();
+            assert_eq!(wrong.status(), 403);
+        }
+        // with the token a refused body is 400 with its reason, before the worker is asked; a good one reaches the worker (here one that cannot start: 502)
+        let ask = |body: serde_json::Value| with_token(reqwest::Client::new().post(&url)).header("Origin", &origin).json(&body).send();
+        let bad = ask(serde_json::json!({"symbols": ["SBIN"], "from": "2024-02-01", "to": "2024-01-01"})).await.unwrap();
+        assert_eq!(bad.status(), 400);
+        assert_eq!(bad.json::<serde_json::Value>().await.unwrap(), serde_json::json!({"error": "the start date is after the end date"}));
+        assert_eq!(ask(serde_json::json!({"symbols": ["a;b"]})).await.unwrap().status(), 400);
+        assert_eq!(ask(dated).await.unwrap().status(), 502);
         stop.cancel();
     }
 

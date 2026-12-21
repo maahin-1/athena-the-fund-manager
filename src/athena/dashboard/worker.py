@@ -4,8 +4,9 @@ one JSON request per line on stdin with one JSON line on stdout.
     python -m athena.dashboard.worker
 
     in:   {"id": 1, "op": "view", "query": "TCS", "relatives": false}
-          {"id": 2, "op": "backtest", "symbol": "TCS"}      (the built-in rules over up to eight years, each against buy and hold)
-          {"id": 3, "op": "backtest", "symbol": "TCS", "strategy": {...}}   (the user's own strategy tree instead of the built-in rules)
+          {"id": 2, "op": "backtest", "symbols": ["TCS", "SBIN"], "from": "2019-01-01", "to": "2023-12-31", "deadline_seconds": 270}
+                (up to 10 symbols; `symbol` names one; the built-in rules unless `rule`, `preset`, `strategy` (a tree) or `saved` choose;
+                no dates is today's eight-year run; the reply is `athena.backtest.request.report_json` with curves)
     out:  {"ready": true}                                         (once, when the service is built)
           {"id": 1, "ok": true, "result": {...the DashboardView...}}
           {"id": 1, "ok": false, "error": "..."}   (only the project's own messages; any other failure says "the analysis failed (ClassName)")
@@ -17,25 +18,37 @@ from __future__ import annotations
 import dataclasses
 import json
 import sys
+import time
 from collections.abc import Iterable
 from typing import Any, TextIO
 
 from athena.contracts import AthenaError
 
 MAX_QUERY = 60
+MAX_DEADLINE_SECONDS = 3600
 
 
-def backtest_json(report: Any) -> dict[str, Any]:
-    """The first symbol of a `BacktestReport` in the shape the page reads: its tables and curves, without the plotting figure. The report's own
-    JSON (`request.report_json`) is what the page moves to when it takes several symbols."""
-    from athena.backtest.request import report_json
+def _saved_lookup() -> Any:
+    """How a saved strategy's name becomes its strategy. None until the shared strategy store exists (Task 9); a request naming one is refused."""
+    return None
 
-    symbol = report_json(report)["symbols"][0]
-    keys = ("rule", "description", "rows", "facts", "blinded_identical", "curve")
-    return {
-        "identifier": symbol["identifier"], "assumptions": symbol["assumptions"], "notes": symbol["notes"],
-        "panels": [{key: panel[key] for key in keys} for panel in symbol["panels"]],
-    }
+
+def _deadline(request: dict[str, Any]) -> float | None:
+    """The `time.monotonic()` instant after which no new symbol is started, from the request's `deadline_seconds` (the terminal sends its own
+    deadline less 30 s); None when none was given."""
+    seconds = request.get("deadline_seconds")
+    if seconds is None:
+        return None
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 0 < seconds <= MAX_DEADLINE_SECONDS:
+        raise ValueError(f"deadline_seconds must be a number from 1 to {MAX_DEADLINE_SECONDS}")
+    return time.monotonic() + float(seconds)
+
+
+def _all_failed(report: Any) -> str:
+    """One message with each symbol's reason, for a report in which no symbol ran."""
+    reasons = [f"{symbol.symbol}: {symbol.error}" for symbol in report.symbols if symbol.error]
+    reasons += [f"{name}: not run, the time limit came first" for name in report.not_run]
+    return "; ".join(reasons) or "the backtest did not run"
 
 
 def handle(service: Any, request: dict[str, Any]) -> dict[str, Any]:
@@ -50,16 +63,14 @@ def handle(service: Any, request: dict[str, Any]) -> dict[str, Any]:
             view = service.view(query, None, bool(request.get("relatives")))
             reply.update(ok=True, result=dataclasses.asdict(view))
         elif op == "backtest":
-            from athena.backtest.request import parse_request
+            from athena.backtest.request import parse_request, report_json
 
-            symbol = str(request.get("symbol", "")).strip()
-            if not symbol or len(symbol) > MAX_QUERY:
-                raise ValueError(f"the symbol must be 1 to {MAX_QUERY} characters")
-            # the user's own strategy arrives as the tree the formula language writes; parse_request validates it, whatever the page checked
-            report = service.backtest(parse_request({"symbol": symbol, "strategy": request.get("strategy")}))
+            # the symbols, dates, rules and strategy trees are validated here, whatever the page or the terminal checked
+            parsed = parse_request(request, _saved_lookup())
+            report = service.backtest(parsed, _deadline(request))
             if not report.ok:
-                raise ValueError(report.symbols[0].error if report.symbols else "the backtest did not run")
-            reply.update(ok=True, result=backtest_json(report))
+                raise ValueError(_all_failed(report))
+            reply.update(ok=True, result=report_json(report, curves=True))
         else:
             raise ValueError(f"unknown operation {op!r}")
     except (AthenaError, ValueError) as exc:  # the project's own messages are written to be shown
