@@ -1,4 +1,5 @@
 import { CHAT_FOOTER, DEFAULT_WIDE_PX, liveCardId, messageToSend, MESSAGE_MAX, noticeFor, POLL_MS, readHistory, readJob, stepText, STRIP_PX, type ChatCard, type ChatEntry, type JobStatus } from '../chat';
+import { HELP_TEXT, renderHelp } from '../helptext';
 import { el, Panel, type AppContext } from './base';
 import { SettingsView } from './settingsview';
 
@@ -44,6 +45,7 @@ export class ChatPanel extends Panel {
   private readonly send = el('button', 'btn chat-send', 'Send');
   private readonly collapse = el('button', 'gbtn chat-collapse');
   private readonly settingsButton = el('button', 'btn chat-settings-btn', 'Settings');
+  private readonly helpButton = el('button', 'btn chat-help-btn', 'Help');
   private readonly clearButton = el('button', 'btn chat-clear-btn', 'Clear');
   private readonly side = el('div', 'chat-side');
   private readonly footer = el('div', 'note chat-footer', CHAT_FOOTER);
@@ -80,13 +82,14 @@ export class ChatPanel extends Panel {
       this.ctx.changed();
       this.paint();
     });
-    for (const b of [this.settingsButton, this.clearButton, this.send]) b.type = 'button';
+    for (const b of [this.settingsButton, this.helpButton, this.clearButton, this.send]) b.type = 'button';
+    this.helpButton.addEventListener('click', () => this.showView(this.view === 'help' ? 'chat' : 'help'));
     this.settingsButton.addEventListener('click', () => this.showView(this.view === 'settings' ? 'chat' : 'settings'));
     this.clearButton.addEventListener('click', () => {
       this.confirmingClear = true;
       this.paint();
     });
-    this.head.append(el('span', 'chat-title', 'Chat'), this.settingsButton, this.clearButton, this.collapse);
+    this.head.append(el('span', 'chat-title', 'Chat'), this.settingsButton, this.helpButton, this.clearButton, this.collapse);
     this.input.rows = 2;
     this.input.maxLength = MESSAGE_MAX;
     this.input.placeholder = 'Ask about a stock or ask Athena to run something';
@@ -231,6 +234,7 @@ export class ChatPanel extends Panel {
       this.settings = null;
       this.side.replaceChildren();
     }
+    if (view === 'help') this.side.replaceChildren(renderHelp(HELP_TEXT)); // the same text as docs/help.md
     this.state.view = view;
     this.ctx.changed();
     this.paint();
@@ -249,6 +253,9 @@ export class ChatPanel extends Panel {
     this.collapse.setAttribute('aria-label', shrunk ? 'expand chat' : 'collapse chat');
     this.collapse.setAttribute('aria-expanded', String(!shrunk));
     this.settingsButton.textContent = view === 'settings' ? 'Back' : 'Settings';
+    this.settingsButton.hidden = view === 'help';
+    this.helpButton.textContent = view === 'help' ? 'Back' : 'Help';
+    this.helpButton.hidden = view === 'settings';
     this.clearButton.disabled = this.running;
     this.clearButton.hidden = view !== 'chat';
     this.main.hidden = view !== 'chat';

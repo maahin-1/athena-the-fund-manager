@@ -255,6 +255,17 @@ describe('the chat panel', () => {
     expect(q(p, '.settings')).toBeNull(); // dropped, so no key field outlives it
   });
 
+  it('Help shows the help text in the column and Back returns', async () => {
+    const r = rig();
+    const p = await open(r);
+    q(p, '.chat-help-btn').click();
+    expect(r.states['chat-1']!.view).toBe('help');
+    expect(q(p, '.chat-side').textContent).toContain('Using Athena safely');
+    expect(q(p, '.chat-main').hidden).toBe(true);
+    q(p, '.chat-help-btn').click();
+    expect(r.states['chat-1']!.view).toBe('chat');
+  });
+
   it('the strip says working while a turn runs', async () => {
     server.job = { ...idle, state: 'running' };
     const p = await open(rig({ 'chat-1': { type: 'chat', group: 'none', shrunk: true } }));

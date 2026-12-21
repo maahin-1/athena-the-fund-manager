@@ -812,3 +812,14 @@ abbr.fact { text-decoration: underline dotted; cursor: help; }
 .set-warning-text { color: var(--label); }
 .set-agent { border-top: 1px solid var(--border); padding-top: 4px; }
 .set-reason, .set-hint, .set-check-result { flex-basis: 100%; }
+/* first-run screen and help text */
+.firstrun { position: fixed; inset: 0; z-index: 1000; display: flex; align-items: center; justify-content: center; background: rgba(0, 0, 0, 0.6); padding: 12px; }
+.firstrun-card { background: var(--bg-panel); color: var(--fg); border: 1px solid var(--border); border-radius: 6px; max-width: 560px; max-height: 100%; width: 100%; overflow-y: auto; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; }
+.firstrun-title { margin: 0; font-size: 16px; }
+.firstrun-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+.help-text { overflow-wrap: anywhere; line-height: 1.45; }
+.help-text h2 { margin: 0 0 6px; font-size: 14px; }
+.help-text p { margin: 0 0 8px; }
+.help-text ul { margin: 0 0 8px; padding-left: 18px; }
+.help-text code { font-family: Consolas, monospace; }
+.chat-side .help-text { font-size: 11px; }

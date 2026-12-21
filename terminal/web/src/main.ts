@@ -4,6 +4,7 @@ import './style.css';
 import { installApiToken, RELOAD_TEXT } from './apitoken';
 import { chartCredit } from './chartcredit';
 import { STRIP_PX as CHAT_STRIP_PX } from './chat';
+import { maybeShowFirstRun } from './firstrun';
 import { parse, type Command } from './command';
 import { attachSuggest, commandContext, commandFor, searchInstruments } from './suggest';
 import { Feed } from './feed';
@@ -165,6 +166,17 @@ class App implements AppContext {
       /* storage can be blocked */
     }
     this.setView(view === 'lab' || view === 'grid' || view === 'options' || view === 'fund' || view === 'research' || view === 'sentiment' || view === 'screen' || view === 'ipo' ? view : 'terminal');
+    // the first-run screen (shown until dismissed, and again when a model or a broker is first set up); not awaited, so a slow setup read never holds the page
+    let storage: Storage | null = null;
+    try {
+      storage = localStorage;
+    } catch {
+      /* storage can be blocked: the screen is then shown every time */
+    }
+    void maybeShowFirstRun(document, storage ?? { getItem: () => null, setItem: () => undefined }, async () => {
+      const r = await fetch('/api/setup');
+      return r.ok ? r.json() : null;
+    });
   }
 
   showSymbol(symbol: string): void {
