@@ -76,12 +76,19 @@ def _own_file(text: str) -> str:
     try:
         # a relative path is relative to the root, where every tool runs; ``resolve`` follows links and ``..``: what is checked is where the file really is
         resolved = (paths.ROOT / text).resolve()
-        resolved.relative_to(paths.ROOT.resolve())
+        inside = resolved.relative_to(paths.ROOT.resolve())
     except ValueError:  # outside the folder, or a text that is not a path at all
         raise ValueError("a strategy file must be inside the Athena folder; give the strategy as JSON text instead") from None
     except OSError:
         raise ValueError("the strategy file path cannot be used") from None
+    if _private(inside.parts):  # the same words whether or not the file exists
+        raise ValueError("a strategy file cannot be in a private folder (.athena, logs) or be an environment file; give the strategy as JSON text instead")
     return str(resolved)
+
+
+def _private(parts: tuple[str, ...]) -> bool:
+    """Whether a path below the root is in the private data (``.athena``, ``logs``) or is an environment-type file: never read as a strategy."""
+    return any(part.lower() in (".athena", "logs") or part.lower().startswith(".env") or part.lower().endswith(".env") for part in parts)
 
 
 def _strategy_tree(text: str) -> tuple[Any, bool]:

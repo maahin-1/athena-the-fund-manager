@@ -387,6 +387,27 @@ def test_strategies_list_shows_presets_and_saved_with_their_kind(lists):
     assert [row["kind"] for row in damaged["data"]] == ["preset"] * len(PRESETS) and damaged["note"] and "oops" not in json.dumps(damaged)
 
 
+def test_a_strategy_file_in_a_private_folder_or_of_an_environment_name_is_refused_alike(fake_world, lists, tmp_path, monkeypatch):
+    monkeypatch.setattr(paths, "ROOT", tmp_path)
+    for folder in (".athena", "logs", "sub/.athena/x", "sub/logs"):
+        (tmp_path / folder).mkdir(parents=True, exist_ok=True)
+    for name in (".athena/mine.json", "logs/mine.json", "sub/.athena/x/mine.json", "sub/logs/mine.json"):
+        (tmp_path / name).write_text(json.dumps(SWING), encoding="utf-8")
+    # names only: nothing is created for the environment-type ones, the refusal comes before any read
+    names = [".athena/mine.json", "logs/mine.json", "sub/.athena/x/mine.json", "sub/logs/mine.json", ".athena/none.json", "logs/none.json",
+             ".env", "settings.env", ".envrc", ".env.local", "sub/.env.production"]
+    answers = set()
+    for name in names:
+        for tool, args in (("backtest", {"symbols": ["SBIN"], "strategy": name}), ("strategies_save", {"name": "Mine", "strategy": name})):
+            got = tools.call(tool, args)
+            assert got["ok"] is False and "private" in got["error"], (tool, name)
+            answers.add(got["error"])
+    assert len(answers) == 1  # present or not, the same words
+    assert fake_world["built"] == 0 and not lists.exists()
+    (tmp_path / "ok.json").write_text(json.dumps(SWING), encoding="utf-8")
+    assert tools.call("backtest", {"symbols": ["SBIN"], "strategy": "ok.json"})["ok"] is True
+
+
 def test_strategies_show_finds_a_saved_strategy(lists):
     put_doc(lists, {"name": "Agent swing", "form": {}, "tree": SWING, "description": "Buy when ...", "source": "agent"})
     got = tools.call("strategies_show", {"name": "agent SWING"})
