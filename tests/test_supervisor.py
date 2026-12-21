@@ -1087,3 +1087,13 @@ def test_a_running_field_left_by_a_dead_process_is_cleared_and_not_listed(tmp_pa
     Supervisor([Task("a", ("x",), 6), Task("b", ("x",), 6)], alive=lambda pid: pid == 998, **kw).recover()
     tasks = json.loads((tmp_path / "s.json").read_text())["tasks"]
     assert "running" not in tasks["a"] and tasks["b"]["running"]["pid"] == 998
+
+
+def test_every_budget_is_below_its_tasks_time_limit():
+    budgeted = 0
+    for task in sup.TASKS:
+        if "--budget-minutes" in task.argv:
+            budgeted += 1
+            budget = float(task.argv[task.argv.index("--budget-minutes") + 1])
+            assert budget <= task.max_hours * 60 - 30, task.name
+    assert budgeted >= 1 and next(t for t in sup.TASKS if t.name == "prices").argv == ("athena.warehouse.build", "--budget-minutes", "150")

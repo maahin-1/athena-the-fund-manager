@@ -95,3 +95,29 @@ def test_status_counts_the_statements_by_outcome():
     w.put_statement("A", "ok", GOOD, "", NOW)
     w.put_statement("B", "empty", None, "", NOW)
     assert w.status()["statements"] == {"ok": 1, "empty": 1}
+
+
+def test_a_budget_stopped_statement_queue_resumes_where_it_stopped():
+    w = seeded(*[f"S{i}" for i in range(10)])
+    fetched = []
+    stop_after = {"n": 4}
+
+    def fetch(symbol):
+        fetched.append(symbol)
+        return GOOD
+
+    first = refresh_statements(w, fetch, NOW, 10, sleep=lambda s: None, should_stop=lambda: len(fetched) >= stop_after["n"])
+    assert first["stopped"] is True and first["reason"] == "time budget" and first["ok"] == 4 and len(fetched) == 4
+    second = refresh_statements(w, fetch, NOW, 10, sleep=lambda s: None)
+    assert second["stopped"] is False and second["ok"] == 6 and len(fetched) == 10 and len(set(fetched)) == 10  # the rest, none twice
+    assert "reason" not in second
+
+
+def test_five_failures_in_a_row_still_stop_the_queue_without_calling_it_a_budget():
+    w = seeded("A", "B", "C", "D", "E", "F")
+
+    def boom(symbol):
+        raise RuntimeError("refused")
+
+    summary = refresh_statements(w, boom, NOW, 6, sleep=lambda s: None)
+    assert summary["stopped"] is True and "reason" not in summary

@@ -38,8 +38,9 @@ class Clock:
         self.now += seconds
 
 
-def simulate(monkeypatch, tmp_path, yahoo_seconds=YAHOO_SECONDS, store_busy=False):
+def simulate(monkeypatch, tmp_path, yahoo_seconds=YAHOO_SECONDS, store_busy=False, budget_minutes=None, prices_minutes=12):
     clock = Clock()
+    fixed_seconds = {**FIXED_SECONDS, "prices": prices_minutes * 60}
     warehouse = Warehouse(":memory:")
     warehouse.set_universe([(f"S{i}", "stock", f"Stock {i}", "") for i in range(STOCKS)], NOW)
     path = tmp_path / "fund.duckdb"
@@ -47,7 +48,7 @@ def simulate(monkeypatch, tmp_path, yahoo_seconds=YAHOO_SECONDS, store_busy=Fals
 
     def fixed(name, result):
         def work(*args, **kwargs):
-            clock.sleep(FIXED_SECONDS[name])
+            clock.sleep(fixed_seconds[name])
             return result
 
         return work
@@ -63,8 +64,8 @@ def simulate(monkeypatch, tmp_path, yahoo_seconds=YAHOO_SECONDS, store_busy=Fals
 
     real_open_read, real_connect = fund_store.open_read, duckdb.connect
 
-    def open_read(p):
-        return real_open_read(p, sleep=clock.sleep)  # the real tries and pauses
+    def open_read(p, **kwargs):
+        return real_open_read(p, sleep=clock.sleep, **kwargs)  # the real tries and pauses
 
     def connect(database, *args, **kwargs):
         if str(database) == str(path):
@@ -79,7 +80,7 @@ def simulate(monkeypatch, tmp_path, yahoo_seconds=YAHOO_SECONDS, store_busy=Fals
         monkeypatch.setattr(packet_source, "open_read", open_read)
         monkeypatch.setattr(duckdb, "connect", connect)
     else:
-        def free(p):
+        def free(p, **kwargs):
             clock.sleep(FREE_STORE_SECONDS)
             return Free()
 
@@ -94,26 +95,49 @@ def simulate(monkeypatch, tmp_path, yahoo_seconds=YAHOO_SECONDS, store_busy=Fals
         return {"failed": []}
 
     monkeypatch.setattr(build, "build_packets", packets)
+    deadline = None if budget_minutes is None else clock() + budget_minutes * 60
     outcome = build.run_build(warehouse, NOW, FIRST, lambda url: b"[]", object(), lambda: ({}, {}), lambda symbol: {"annual": {"income": {"Net Income": {"2025-03-31": 1.0}}}} if clock.sleep(yahoo_seconds) is None else None,
-                              STATEMENTS, clock=clock, renames_fetch=lambda: None, members_get=lambda url: None, events_get=lambda url: None)
+                              STATEMENTS, clock=clock, renames_fetch=lambda: None, members_get=lambda url: None, events_get=lambda url: None, deadline=deadline)
     minutes = {s["name"]: s["seconds"] / 60 for s in outcome["steps"]}
     return minutes, clock.now / 60, outcome
 
 
-@pytest.mark.parametrize("scenario", ["normal", "busy_store", "yahoo_throttled"])
-def test_simulated_minutes_per_step_in_three_scenarios(monkeypatch, tmp_path, scenario):
-    minutes, total, outcome = simulate(monkeypatch, tmp_path, yahoo_seconds=YAHOO_THROTTLED_SECONDS if scenario == "yahoo_throttled" else YAHOO_SECONDS, store_busy=scenario == "busy_store")
+SCENARIOS = {"normal": {}, "busy_store": {"store_busy": True}, "yahoo_throttled": {"yahoo_seconds": YAHOO_THROTTLED_SECONDS}}
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_simulated_build_stays_inside_the_budget_in_every_scenario(monkeypatch, tmp_path, scenario):
+    minutes, total, outcome = simulate(monkeypatch, tmp_path, budget_minutes=150, **SCENARIOS[scenario])
     assert set(minutes) == {"prices", "actions", "renames", "members", "events", "indices", "universe", "statements", "packets"}
     assert sum(minutes.values()) == pytest.approx(total, abs=0.1)  # every simulated minute belongs to a step
-    assert outcome["steps"][-1]["seconds"] == pytest.approx(minutes["packets"] * 60, abs=0.1)
-    assert minutes["statements"] == pytest.approx(STATEMENTS * (GAP_SECONDS + (YAHOO_THROTTLED_SECONDS if scenario == "yahoo_throttled" else YAHOO_SECONDS)) / 60, abs=0.5)
-    per_symbol = minutes["packets"] * 60 / STOCKS
-    if scenario == "busy_store":
-        assert per_symbol >= 1.5  # five tries, four pauses of 0.4 s, for every symbol: the store is opened once per symbol
-        assert minutes["packets"] > 60
+    assert total <= 150 and outcome["ok"] is True
+    if scenario == "yahoo_throttled":  # three hours of throttled Yahoo requests, cut at its own cap and picked up by the next run
+        statements = next(s for s in outcome["steps"] if s["name"] == "statements")
+        assert statements["detail"]["stopped"] is True and statements["detail"]["reason"] == "time budget" and statements["ok"] is True
+        assert minutes["statements"] <= build.STATEMENTS_MAX_MINUTES + 1
     else:
-        assert per_symbol < 0.1
-    if scenario == "yahoo_throttled":
-        assert minutes["statements"] > 180  # this step alone is longer than the job's three hours
-    else:
-        assert total < 180
+        assert minutes["statements"] == pytest.approx(STATEMENTS * (GAP_SECONDS + YAHOO_SECONDS) / 60, abs=0.5)
+
+
+def test_without_a_budget_throttled_yahoo_alone_is_longer_than_the_three_hours_of_the_job(monkeypatch, tmp_path):
+    """The finding of the simulation, before the budget: the 300 fetches at 41 s each are 205 minutes (the statement cap is the only bound, so it is lifted here)."""
+    monkeypatch.setattr(build, "STATEMENTS_MAX_MINUTES", 10_000)
+    minutes, total, _ = simulate(monkeypatch, tmp_path, yahoo_seconds=YAHOO_THROTTLED_SECONDS)
+    assert minutes["statements"] > 180 and total > 180
+
+
+def test_a_busy_fundamentals_store_costs_one_wait_not_one_per_symbol(monkeypatch, tmp_path):
+    minutes, _, outcome = simulate(monkeypatch, tmp_path, store_busy=True)
+    packets = next(s for s in outcome["steps"] if s["name"] == "packets")
+    wait = 4 * 0.4  # open_read's five tries, four pauses, paid once
+    assert packets["seconds"] == pytest.approx(wait + STOCKS * PACKET_SECONDS, abs=1.0) and packets["seconds"] / STOCKS < 0.1
+    assert "warehouse holds" in packets["detail"]["note"]  # and the run says that it used the warehouse's own statements
+
+
+def test_a_slow_price_step_is_never_cut_and_the_later_steps_are_skipped(monkeypatch, tmp_path):
+    minutes, total, outcome = simulate(monkeypatch, tmp_path, budget_minutes=150, prices_minutes=149)
+    by_name = {s["name"]: s for s in outcome["steps"]}
+    assert minutes["prices"] == pytest.approx(149) and by_name["prices"]["ok"] is True
+    for name in ("statements", "packets"):
+        assert by_name[name]["detail"] == "skipped: time budget" and by_name[name]["ok"] is True
+    assert outcome["ok"] is True and total < 155

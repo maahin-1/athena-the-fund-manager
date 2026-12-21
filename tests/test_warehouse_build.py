@@ -184,3 +184,63 @@ def test_long_loops_report_every_hundred_items():
     packet_lines = []
     build_packets(w, NOW, on_progress=packet_lines.append, clock=ticks)
     assert [line.split(" min")[0] for line in packet_lines if line.startswith("packets: ")][:2] == ["packets: 100 of 250 looked at, 0.0", "packets: 200 of 250 looked at, 0.0"]
+
+
+# ---- the time budget
+def two_days():
+    return Store({date(2026, 10, 8): {"TCS": ROW}, date(2026, 10, 9): {"TCS": ROW}})
+
+
+def test_the_build_stops_starting_steps_when_the_budget_is_spent_and_still_exits_zero(monkeypatch, tmp_path):
+    ticks = Ticker()
+    monkeypatch.setattr("athena.warehouse.build.ingest_prices", lambda *a, **k: ticks.__setattr__("now", ticks.now + 1000.0) or {"stopped": False, "failed": []})
+    lines = []
+    outcome = run_build(Warehouse(":memory:"), NOW, FIRST, archive, two_days(), lists, lambda s: GOOD, 5, on_progress=lines.append, clock=ticks, deadline=900.0)
+    skipped = [s["name"] for s in outcome["steps"] if s["detail"] == "skipped: time budget"]
+    assert skipped == ["actions", "indices", "universe", "statements", "packets"] and all(s["ok"] for s in outcome["steps"]) and outcome["ok"] is True
+    assert "actions: started" not in lines and any("skipped" in line for line in lines)
+    # and the command exits 0 for it
+    import athena.warehouse.build as build_module
+
+    monkeypatch.setattr(build_module, "run_build", lambda *a, **k: outcome)
+    monkeypatch.setattr(build_module, "write_build_status", lambda *a, **k: tmp_path / "r.md")
+    assert build_module.main(["--db", str(tmp_path / "w.duckdb"), "--budget-minutes", "150"]) == 0
+
+
+def test_the_price_step_is_never_cut_by_the_budget():
+    w = Warehouse(":memory:")
+    outcome = run_build(w, NOW, FIRST, archive, two_days(), lists, lambda s: GOOD, 5, clock=Ticker(), deadline=-1.0)  # the budget was spent before the build began
+    by_name = {s["name"]: s for s in outcome["steps"]}
+    assert by_name["prices"]["ok"] is True and w.last_loaded_day() == date(2026, 10, 9) and w.bars("TCS") and len(w.bars("TCS")) == 2  # every ready day is loaded
+    assert [n for n, s in by_name.items() if s["detail"] == "skipped: time budget"] == ["actions", "indices", "universe", "statements", "packets"]
+    assert outcome["ok"] is True
+
+
+def test_a_real_failure_still_fails_the_run(monkeypatch, tmp_path):
+    outcome = run_build(Warehouse(":memory:"), NOW, FIRST, archive, Store({}, fail=[date(2026, 10, 8), date(2026, 10, 9)]), lists, lambda s: GOOD, 0, clock=Ticker(), deadline=10_000.0)
+    assert outcome["ok"] is False and [s["name"] for s in outcome["steps"] if not s["ok"]] == ["prices"]
+    import athena.warehouse.build as build_module
+
+    monkeypatch.setattr(build_module, "run_build", lambda *a, **k: outcome)
+    monkeypatch.setattr(build_module, "write_build_status", lambda *a, **k: tmp_path / "r.md")
+    assert build_module.main(["--db", str(tmp_path / "w.duckdb"), "--budget-minutes", "150"]) == 1
+
+
+def test_the_statement_queue_has_its_own_cap_whatever_is_left_of_the_budget(monkeypatch):
+    from athena.warehouse import build as build_module
+
+    w = Warehouse(":memory:")
+    w.upsert_day(date(2026, 10, 9), {"S0": ROW}, NOW)
+    w.set_universe([(f"S{i}", "stock", f"Stock {i}", "") for i in range(200)], NOW)
+    ticks = Ticker()
+    real = build_module.refresh_statements
+    monkeypatch.setattr(build_module, "refresh_statements", lambda *a, **k: real(*a, sleep=lambda s: None, **k))
+
+    def fetch(symbol):
+        ticks.now += 60.0  # a minute a stock
+        return GOOD
+
+    many = lambda: ({f"S{i}": {"name": f"Stock {i}", "isin": f"INE{i:09d}"} for i in range(200)}, {})  # noqa: E731
+    outcome = run_build(w, NOW, FIRST, archive, Store({date(2026, 10, 9): {"TCS": ROW}}), many, fetch, 200, clock=ticks, deadline=ticks.now + 100 * 3600.0)
+    step = next(s for s in outcome["steps"] if s["name"] == "statements")
+    assert step["detail"]["stopped"] is True and step["detail"]["reason"] == "time budget" and step["detail"]["ok"] == build_module.STATEMENTS_MAX_MINUTES and step["ok"] is True

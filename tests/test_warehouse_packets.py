@@ -129,3 +129,18 @@ def test_the_next_results_date_is_the_announced_meeting_else_last_years_filing_d
     assert with_next_results({"earnings_dates": []}, [], today)["earnings_dates"] == []
     held = {"earnings_dates": [{"date": "2026-11-20", "reported": None}], "filing_dates": filed}
     assert with_next_results(held, [date(2026, 11, 3)], today) is held  # a future date already held is kept
+
+
+def test_a_budget_stopped_packet_step_keeps_what_it_built_and_the_rest_of_the_screen():
+    w = market()
+    build_packets(w, NOW)  # a full build first: the screen holds both stocks
+    before = {r["symbol"] for r in w.screen_rows()}
+    seen = []
+
+    def stop_after_first():
+        seen.append(1)
+        return len(seen) > 1
+
+    summary = build_packets(w, NOW + timedelta(days=1), should_stop=stop_after_first)
+    assert summary["stopped"] is True and summary["reason"] == "time budget" and summary["technical"] <= 1
+    assert {r["symbol"] for r in w.screen_rows()} == before  # a partial build does not drop the others from the screen

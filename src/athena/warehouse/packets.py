@@ -82,11 +82,13 @@ def build_packets(
     filings: Callable[[str], tuple[dict[str, Any], datetime] | None] | None = None,
     valuations: Mapping[str, Mapping[str, Any]] | None = None,
     clock: Callable[[], float] = monotonic,
+    should_stop: Callable[[], bool] = lambda: False,
 ) -> dict[str, Any]:
     """Technical packets for every stock and ETF with enough recent prices; fundamentals packets for every stock whose statements
     are held. `industry(symbol, day)` (optional) gives a stock's industry benchmarks for its fundamentals packet. `filings(symbol)` (optional) gives the statements
     from the exchange's filings as `(payload, filed)`; a stock it has none for falls back to the statements the warehouse holds. `valuations` (optional) is each stock's last recorded
-    valuation range, for the screen's value columns. Returns what was built and why anything was left out."""
+    valuation range, for the screen's value columns. `should_stop` is asked before each stock; when it says yes the step ends with `stopped: True, reason: "time budget"`, what was built is
+    kept and the screen's other rows are left as they were. Returns what was built and why anything was left out."""
     last = warehouse.last_loaded_day()
     summary: dict[str, Any] = {"technical": 0, "fundamentals": 0, "no_prices": 0, "inactive": 0, "no_statements": 0, "failed": []}
     if last is None:
@@ -99,6 +101,10 @@ def build_packets(
     entries = warehouse.universe()
     began = clock()
     for seen, entry in enumerate(entries):
+        if should_stop():
+            summary["stopped"], summary["reason"] = True, "time budget"
+            on_progress(f"packets: stopped at the time budget after {seen} of {len(entries)}; the next run builds the rest")
+            break
         if seen and seen % PROGRESS_EVERY == 0:
             on_progress(f"packets: {seen} of {len(entries)} looked at, {(clock() - began) / 60:.1f} min so far")
         symbol, kind = entry["symbol"], entry["kind"]
@@ -138,5 +144,5 @@ def build_packets(
             summary["failed"].append(f"{symbol}: {type(exc).__name__}: {str(exc)[:80]}")
             on_progress(f"{symbol}: packet failed ({type(exc).__name__})")
     warehouse.put_packets(rows, now)
-    summary["screen"] = warehouse.put_screen(screen, now, replace_all=chosen is None)
+    summary["screen"] = warehouse.put_screen(screen, now, replace_all=chosen is None and not summary.get("stopped"))
     return summary

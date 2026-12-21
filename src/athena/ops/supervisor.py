@@ -83,7 +83,7 @@ def job_lock(name: str) -> str:
 
 
 TASKS: tuple[Task, ...] = (
-    Task("prices", ("athena.warehouse.build",), 6, ("nse", "writer:warehouse.duckdb"), 3),
+    Task("prices", ("athena.warehouse.build", "--budget-minutes", "150"), 6, ("nse", "writer:warehouse.duckdb"), 3),
     Task("derivs", ("athena.derivs.ingest", "--since", "2020-01-01"), 6, ("nse", "writer:derivs.duckdb"), 3),
     Task("events", ("athena.warehouse.events",), 12, ("nse", "writer:warehouse.duckdb"), 1),
     Task("evidence", ("athena.evidence.collect",), 1, (), 0.3, ("writer:evidence.duckdb",)),  # takes its own writer lock

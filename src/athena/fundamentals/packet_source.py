@@ -105,17 +105,53 @@ def payload_from_store(
     return payload, read if read.tzinfo else read.replace(tzinfo=timezone.utc)
 
 
-def packet_filings(path: str | Path = DEFAULT_PATH) -> Callable[[str], tuple[dict[str, Any], datetime] | None] | None:
-    """A `symbol -> (payload, read time)` function for `build_packets`, reading the fundamentals store; None when there is no store yet. The store is opened for each
-    call and closed again, so the fetch jobs that write to it are not held up, and a store that is busy or unreadable for one symbol gives None for it."""
-    if not Path(path).exists():
-        return None
+class PacketFilings:
+    """The filings for the packet step: `with packet_filings() as find:` opens the fundamentals store once, read-only, for the whole step and gives `find(symbol)`, which reads the
+    statements of one company from that connection. The store's waits (`open_read`: five tries, 0.4 s apart) are paid once, not once per symbol; a store that stays busy leaves
+    `find` giving None for every symbol, so the packets use the warehouse's own statements for this run, and `note` says so. Calling the object itself reads one symbol on a
+    connection of its own (the older use)."""
 
-    def find(symbol: str) -> tuple[dict[str, Any], datetime] | None:
+    def __init__(self, path: str | Path, sleep: Callable[[float], None] | None = None):
+        self.path, self._sleep = path, sleep
+        self.note = ""
+        self._cm: Any = None
+        self._store: FundamentalsStore | None = None
+
+    def _open(self) -> Any:
+        return open_read(self.path) if self._sleep is None else open_read(self.path, sleep=self._sleep)
+
+    def __call__(self, symbol: str) -> tuple[dict[str, Any], datetime] | None:
         try:
-            with open_read(path) as store:
+            with self._open() as store:
                 return payload_from_store(store, symbol)
         except Exception:
             return None
 
-    return find
+    def _find(self, symbol: str) -> tuple[dict[str, Any], datetime] | None:
+        if self._store is None:
+            return None
+        try:
+            return payload_from_store(self._store, symbol)
+        except Exception:  # one company's odd rows must not stop the market's packets
+            return None
+
+    def __enter__(self) -> Callable[[str], tuple[dict[str, Any], datetime] | None]:
+        try:
+            self._cm = self._open()
+            self._store = self._cm.__enter__()
+        except Exception as exc:  # busy or unreadable: this run reads no filings
+            self._cm = self._store = None
+            self.note = f"the fundamentals store could not be opened ({type(exc).__name__}); every stock uses the statements the warehouse holds this run"
+        return self._find
+
+    def __exit__(self, *exc: Any) -> None:
+        if self._cm is not None:
+            self._cm.__exit__(*exc)
+        self._cm = self._store = None
+
+
+def packet_filings(path: str | Path = DEFAULT_PATH, sleep: Callable[[float], None] | None = None) -> PacketFilings | None:
+    """The filings for `build_packets` (see `PacketFilings`), or None when there is no store yet."""
+    if not Path(path).exists():
+        return None
+    return PacketFilings(path, sleep)

@@ -56,8 +56,10 @@ def refresh_statements(
     sleep: Callable[[float], None] = time.sleep,
     on_progress: Callable[[str], None] = lambda text: None,
     clock: Callable[[], float] = time.monotonic,
+    should_stop: Callable[[], bool] = lambda: False,
 ) -> dict[str, Any]:
-    """Fetch up to `budget` due stocks. Returns what happened. Never raises for one stock's failure."""
+    """Fetch up to `budget` due stocks. Returns what happened. Never raises for one stock's failure. `should_stop` is asked before each fetch; when it says yes the queue ends with
+    `stopped: True, reason: "time budget"`, and the next run resumes with the stocks not yet tried (each one tried is recorded as it is)."""
     last_day = warehouse.last_loaded_day()
     todo = queue(warehouse, now, last_day)
     summary: dict[str, Any] = {"due": len(todo), "ok": 0, "empty": 0, "error": 0, "stopped": False}
@@ -65,6 +67,10 @@ def refresh_statements(
     work = todo[:budget]
     began = clock()
     for done, symbol in enumerate(work):
+        if should_stop():
+            summary["stopped"], summary["reason"] = True, "time budget"
+            on_progress(f"statements: stopped at the time budget after {done} of {len(work)}; the next run resumes here")
+            break
         if done and done % PROGRESS_EVERY == 0:
             on_progress(f"statements: {done} of {len(work)} tried, {(clock() - began) / 60:.1f} min so far")
         try:
