@@ -7,13 +7,28 @@ async function openBuilder(page: Page): Promise<void> {
   await expect(page.getByLabel('entry formula')).toBeVisible();
 }
 
-const result = (rule: string) => ({
-  identifier: 'SBIN', assumptions: 'costs of 0.1% a side are assumed', notes: [],
+const symbolResult = (identifier: string, rule: string, from = '2019-01-01', moved: string | null = null) => ({
+  symbol: identifier, identifier, ok: true, error: null,
+  window: { requested_from: null, requested_to: null, from, to: '2023-12-29', bars: 1200, warmup_bars: 330, moved, clipped: null },
+  notes: [], assumptions: 'costs of 0.1% a side are assumed',
   panels: [{ rule, description: 'Your strategy.', rows: [['Total return', '+12.0%', '+31.0%']], facts: [], blinded_identical: true, curve: null }],
 });
 
+const report = (symbols: string[], rule: string, from = '2019-01-01') => ({
+  version: 1,
+  request: { symbols, from: null, to: null, rule: null, presets: [], strategies: [], saved: [] },
+  symbols: symbols.map((s, i) => symbolResult(s, rule, i === 1 ? '2020-06-01' : from, i === 1 ? 'The start 2019-01-01 was moved to 2020-06-01: too little history.' : null)),
+  comparison: symbols.map((s, i) => ({
+    symbol: s, rule, from: i === 1 ? '2020-06-01' : from, to: '2023-12-29', total_return: 0.12, benchmark_total_return: 0.31, excess_return: -0.19,
+    cagr: 0.03, max_drawdown: -0.2, sharpe: 0.4, trades: 7, win_rate: 0.5, window_differs: i === 1,
+  })),
+  not_run: [], limitations: ['Prices are adjusted with every action known today.'], disclaimer: 'Not advice.',
+});
+
+const result = (rule: string) => report(['SBIN'], rule);
+
 test('a strategy written as formulas is sent to the backtest as the tree the engine reads, and its result is drawn', async ({ page }) => {
-  let sent: { symbol: string; strategy: Record<string, unknown> } | null = null;
+  let sent: { symbols: string[]; strategy: Record<string, unknown> } | null = null;
   await page.route('**/api/backtest', async (route) => {
     sent = route.request().postDataJSON();
     await route.fulfill({ json: result(String((sent?.strategy as { name?: string })?.name)) });
@@ -27,7 +42,7 @@ test('a strategy written as formulas is sent to the backtest as the tree the eng
   await page.getByRole('button', { name: /^Run on / }).click();
   await expect(page.locator('.backtest .btpanel[data-rule="E2E trend"]')).toBeVisible();
   await expect(page.locator('.backtest .bttable')).toContainText('+12.0%');
-  expect(sent!.symbol).toBe('SBIN');
+  expect(sent!.symbols).toEqual(['SBIN']);
   expect(sent!.strategy).toMatchObject({
     version: 1, name: 'E2E trend', stop_atr: 2,
     entry: { all: [{ op: 'gt', left: { price: 'close' }, right: { ind: 'sma', params: { length: 200 }, line: 'value' } }, { op: 'lt', left: { ind: 'rsi', params: { length: 14 }, line: 'value' }, right: { const: 70 } }] },
@@ -84,4 +99,28 @@ test('a strategy is saved by name, comes back after a reload, and is deleted', a
   await page.locator('.sbuilder').getByRole('button', { name: 'Delete', exact: true }).click();
   await expect(page.locator('.sb-message')).toContainText('Deleted "E2E keeper"');
   await expect(page.getByLabel('saved strategies').locator('option', { hasText: 'E2E keeper' })).toHaveCount(0);
+});
+
+test('a dated backtest on two symbols sends one request and draws the comparison and both cards', async ({ page }) => {
+  const sent: Record<string, unknown>[] = [];
+  await page.route('**/api/backtest', async (route) => {
+    sent.push(route.request().postDataJSON());
+    await route.fulfill({ json: report(['SBIN', 'TCS'], 'trend') });
+  });
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Research', exact: true }).click();
+  await page.getByLabel('backtest from').fill('2019-01-01');
+  await page.getByLabel('backtest to').fill('2023-12-31');
+  await page.getByLabel('compare with').fill('tcs');
+  await page.getByRole('button', { name: 'Backtest', exact: true }).click();
+  await expect(page.locator('.btcompare')).toBeVisible();
+  await expect(page.locator('.backtest')).toHaveCount(2);
+  await expect(page.locator('.btcompare tr.btdiffers')).toHaveCount(1);
+  await expect(page.locator('.btmoved')).toContainText('was moved to 2020-06-01');
+  expect(sent).toHaveLength(1);
+  expect(sent[0]).toEqual({ symbols: ['SBIN', 'TCS'], from: '2019-01-01', to: '2023-12-31' });
+  await page.getByLabel('compare with').fill('A1 B1 C1 D1 E1 F1 G1 H1 I1 J1');
+  await page.getByRole('button', { name: 'Backtest', exact: true }).click();
+  await expect(page.locator('.livebar .note')).toContainText('at most 10');
+  expect(sent).toHaveLength(1);
 });
