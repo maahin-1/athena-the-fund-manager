@@ -1,5 +1,6 @@
 import { CHAT_FOOTER, DEFAULT_WIDE_PX, liveCardId, messageToSend, MESSAGE_MAX, noticeFor, POLL_MS, readHistory, readJob, stepText, STRIP_PX, type ChatCard, type ChatEntry, type JobStatus } from '../chat';
 import { el, Panel, type AppContext } from './base';
+import { SettingsView } from './settingsview';
 
 export { POLL_MS, STRIP_PX, DEFAULT_WIDE_PX };
 
@@ -30,6 +31,7 @@ export class ChatPanel extends Panel {
   private echo = ''; // the message just sent, shown until the history that holds it is loaded
   private notes: string[] = []; // what this page says about a refused click or a failed turn (not part of the stored chat)
   private confirmingClear = false;
+  private settings: SettingsView | null = null; // made when the settings area is opened, dropped when it is closed (a key field never outlives it)
   private timer: ReturnType<typeof setTimeout> | null = null;
   private readonly head = el('div', 'chat-head');
   private readonly strip = el('div', 'chat-strip');
@@ -224,6 +226,11 @@ export class ChatPanel extends Panel {
   }
 
   private showView(view: View): void {
+    if (view !== 'settings' && this.settings) {
+      this.settings.dispose();
+      this.settings = null;
+      this.side.replaceChildren();
+    }
     this.state.view = view;
     this.ctx.changed();
     this.paint();
@@ -246,6 +253,10 @@ export class ChatPanel extends Panel {
     this.clearButton.hidden = view !== 'chat';
     this.main.hidden = view !== 'chat';
     this.side.hidden = view === 'chat';
+    if (view === 'settings' && !this.settings) {
+      this.settings = new SettingsView();
+      this.side.replaceChildren(this.settings.element);
+    }
     this.input.disabled = this.running || this.sending;
     this.send.disabled = this.running || this.sending;
     this.strip.replaceChildren(el('span', 'chat-strip-k', 'Chat'));
@@ -326,6 +337,7 @@ export class ChatPanel extends Panel {
   dispose(): void {
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
+    this.settings?.dispose();
     super.dispose();
   }
 }

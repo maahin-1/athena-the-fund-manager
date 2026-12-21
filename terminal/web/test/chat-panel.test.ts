@@ -241,6 +241,20 @@ describe('the chat panel', () => {
     expect(r.sizeColumn).toHaveBeenLastCalledWith('chat-1', DEFAULT_WIDE_PX);
   });
 
+  it('Settings switches the view and Back returns to the conversation', async () => {
+    const r = rig();
+    const p = await open(r);
+    q(p, '.chat-settings-btn').click();
+    await settle();
+    expect(r.states['chat-1']!.view).toBe('settings');
+    expect(q(p, '.chat-main').hidden).toBe(true);
+    expect(q(p, '.settings')).not.toBeNull();
+    q(p, '.chat-settings-btn').click();
+    expect(r.states['chat-1']!.view).toBe('chat');
+    expect(q(p, '.chat-main').hidden).toBe(false);
+    expect(q(p, '.settings')).toBeNull(); // dropped, so no key field outlives it
+  });
+
   it('the strip says working while a turn runs', async () => {
     server.job = { ...idle, state: 'running' };
     const p = await open(rig({ 'chat-1': { type: 'chat', group: 'none', shrunk: true } }));
