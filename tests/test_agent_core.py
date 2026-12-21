@@ -528,3 +528,19 @@ def test_a_key_store_replaced_with_one_of_the_same_size_and_time_is_read_again(s
     assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
 
     assert "other-value-1234567890" not in tools.redact(text)
+
+
+def test_schema_module_needs_no_mcp_sdk(monkeypatch):
+    """The chat describes its tools with this module, and must work where the MCP SDK is not installed."""
+    import importlib
+    import sys
+
+    tools.load_all()
+    from athena.agent import mcp as mcp_server
+
+    expected = mcp_server.input_schema(tools.REGISTRY["backtest"])
+    monkeypatch.setitem(sys.modules, "mcp", None)  # None in sys.modules makes the import raise
+    monkeypatch.setitem(sys.modules, "mcp_types", None)
+    monkeypatch.delitem(sys.modules, "athena.agent.schema", raising=False)
+    schema = importlib.import_module("athena.agent.schema")
+    assert schema.input_schema(tools.REGISTRY["backtest"]) == expected

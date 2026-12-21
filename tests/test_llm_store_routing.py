@@ -12,12 +12,12 @@ from athena.contracts import AthenaError
 from athena.llm import router as routing
 from athena.llm import store
 from athena.llm.agent_client import AGENTS, AgentClient, RunResult
-from athena.llm.cache import ReplyCache
+from athena.llm.cache import CachedLLM, ReplyCache
 from athena.llm.cache import key as cache_key
 from athena.llm.probe import probe_models
 from athena.llm.router import PROVIDERS, TIERS, build_router
 from athena.llm.store import ModelSettings
-from llm_fakes import FakeResponse
+from llm_fakes import FakePost, FakeResponse
 
 ALL_KEYS = {"NVIDIA_API_KEY": "k1", "OPENROUTER_API_KEY": "k2", "OPENAI_API_KEY": "k3"}
 SECRET = "sk-test-do-not-show-1234567890"
@@ -144,7 +144,7 @@ def test_order_moves_providers_within_each_tier_and_keeps_their_models_in_order(
     assert providers(router)["judge"] == ["openai", "nvidia", "openrouter"]
 
 
-LEADS = ("specialist", "judge")
+LEADS = ("specialist", "judge", "chat")
 BACKGROUND = ("resolver", "reader", "reader_retry")
 
 
@@ -471,3 +471,93 @@ def test_the_guard_covers_the_record_of_checks():
     assert store.CHECKS_PATH.parent == store.SETTINGS_PATH.parent
     with pytest.raises(AssertionError, match="owner's"):
         store.record_check("claude-code", "agent", VERSION)
+
+
+def test_chat_role_uses_the_mid_tier_and_a_chosen_agent_leads_it(build, settings_path, installed):
+    assert routing.ROLE_TIERS["chat"] == "mid" and "chat" in routing.LEAD_ROLES
+    assert build().client_for("chat").names == build().client_for("specialist").names
+    choose(settings_path, enabled={"claude-code": True}, agent="claude-code")
+
+    assert build().client_for("chat").names[0] == "claude-code:default"
+
+
+def test_chat_client_built_without_a_cache_is_never_cached(build):
+    client = build(cache=None).client_for("chat")
+
+    assert not isinstance(client, CachedLLM) and isinstance(client, routing.FallbackLLM)
+
+
+PREFERENCES = {"data_collection": "deny", "zdr": True}
+
+
+def sent_by(router, post):
+    """Ask every model of the chat chain once; the URL and body of each request."""
+    for client in router.client_for("chat").clients:
+        client.complete("s", "u")
+    return [(call["url"], call["json"]) for call in post.calls]
+
+
+def test_private_router_sends_the_provider_preferences_to_openrouter_only(build):
+    post = FakePost(FakeResponse())
+
+    sent = sent_by(build(private=True, allow_free_private=True, post=post), post)
+
+    assert {("openrouter.ai" in url, "provider" in body) for url, body in sent} == {(True, True), (False, False)}
+    assert all(body["provider"] == PREFERENCES for url, body in sent if "openrouter.ai" in url)
+
+
+def test_private_router_leaves_out_free_models_unless_allowed(build):
+    without = build(private=True).client_for("chat").names
+
+    assert without and not [name for name in without if name.endswith(":free")]
+    assert {name.split(":")[0] for name in without} == {"openai"}  # NVIDIA's catalogue is a free tier too: left out with the free OpenRouter models
+    assert build(private=True, allow_free_private=True).client_for("chat").names == build().client_for("chat").names
+
+
+def test_private_router_with_only_free_models_has_none_for_chat(build):
+    router = build(environ={"OPENROUTER_API_KEY": "k"}, private=True)
+
+    with pytest.raises(AthenaError, match="no models configured"):
+        router.client_for("chat")
+
+
+def test_private_data_reaches_only_providers_that_are_switched_on(build, settings_path):
+    choose(settings_path, enabled={"openai": False, "openrouter": False})
+
+    private = build(private=True, allow_free_private=True).client_for("chat").names
+
+    assert private and {name.split(":")[0] for name in private} == {"nvidia"}  # allowed: the free catalogue is used
+    choose(settings_path, enabled={"openai": False, "openrouter": False})
+    with pytest.raises(AthenaError, match="no models configured"):  # not allowed: no private route remains
+        build(private=True).client_for("chat")
+
+
+def test_a_private_chain_without_free_models_has_no_openrouter_model_in_the_mid_tier(build):
+    """Every OpenRouter model of the mid tier is a free one, so a private turn does not reach OpenRouter unless free models are allowed; the same for NVIDIA's free catalogue."""
+    assert {"openrouter", "nvidia"}.isdisjoint(name.split(":")[0] for name in build(private=True).client_for("chat").names)
+    assert {"openrouter", "nvidia"} <= {name.split(":")[0] for name in build(private=True, allow_free_private=True).client_for("chat").names}
+
+
+def test_without_private_the_payload_is_unchanged(build):
+    post = FakePost(FakeResponse())
+
+    sent = sent_by(build(post=post), post)
+
+    assert [body for url, body in sent if "provider" in body] == []
+    assert set(sent[0][1]) == {"model", "messages", "max_tokens", "temperature"}
+    assert build().client_for("chat").names == [f"{provider}:{model}" for provider, model in TIERS["mid"]]
+
+
+def test_a_private_refusal_does_not_mark_the_model_unusable_for_the_other_calls(build, tmp_path):
+    """OpenRouter answers 404 when no endpoint of a model fits the data policy; that says nothing about an ordinary call."""
+    health = tmp_path / "llm_health.json"
+    only = {"OPENROUTER_API_KEY": "k"}
+    private = build(environ=only, private=True, allow_free_private=True, health_path=health,
+                    post=FakePost(FakeResponse(404, text="no endpoints match your data policy")))
+
+    with pytest.raises(AthenaError):
+        private.client_for("chat").complete("s", "u")
+
+    ordinary = build(environ=only, post=FakePost(FakeResponse()), health_path=health).client_for("chat")
+    assert ordinary.complete("s", "u") == "hello"
+    assert ordinary.last_source == ordinary.names[0]

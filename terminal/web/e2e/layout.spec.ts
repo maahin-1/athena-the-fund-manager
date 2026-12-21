@@ -88,6 +88,7 @@ test('a layout saved in one window size fills a window of another size', async (
     await first.goto('/');
     await first.evaluate(() => window.localStorage.clear());
     await first.reload();
+    await first.locator('.firstrun-understand').click(); // the first-run screen covers the page until it is dismissed
     await first.getByRole('button', { name: 'Theme' }).click(); // a change, so the layout is saved
     await first.waitForTimeout(1200);
     await first.close();
@@ -139,7 +140,7 @@ test('a narrow window gets the one-column arrangement and does not overwrite the
   expect(await page.evaluate(() => window.localStorage.getItem('athena.terminal.current'))).toBeNull();
   await page.setViewportSize({ width: 1400, height: 800 });
   await page.reload();
-  await expect(page.locator('.dv-groupview')).toHaveCount(7); // layout A again: chart, watchlist, details, depth, quote, tape, portfolio
+  await expect(page.locator('.dv-groupview')).toHaveCount(8); // layout A again: chart, watchlist, details, depth, quote, tape, portfolio, chat
 });
 
 test('the Fundamentals search box is still there in a phone-width window', async ({ page }) => {
