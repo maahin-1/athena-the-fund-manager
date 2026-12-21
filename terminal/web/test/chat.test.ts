@@ -42,7 +42,7 @@ describe('readHistory', () => {
 
   it('a card entry carries its id, title and lines', () => {
     const h = readHistory({ entries: [entry({ role: 'card', card: { id: 'a'.repeat(16), kind: 'tool', title: 'Run a backtest?', lines: ['SBIN'] } })] })!;
-    expect(h.entries[0]!.card).toEqual({ id: 'a'.repeat(16), kind: 'tool', title: 'Run a backtest?', lines: ['SBIN'] });
+    expect(h.entries[0]!.card).toEqual({ id: 'a'.repeat(16), kind: 'tool', title: 'Run a backtest?', lines: ['SBIN'], open: null });
   });
 });
 
@@ -55,10 +55,14 @@ describe('the notice and the card', () => {
   });
 
   it('only a card that ends the day is live', () => {
-    const card: ChatEntry = { ...e(false), role: 'card', card: { id: 'b'.repeat(16), kind: 'tool', title: 't', lines: [] } };
+    const card: ChatEntry = { ...e(false), role: 'card', card: { id: 'b'.repeat(16), kind: 'tool', title: 't', lines: [], open: null } };
     expect(liveCardId([e(false), card])).toBe('b'.repeat(16));
     expect(liveCardId([card, e(false)])).toBeNull();
     expect(liveCardId([])).toBeNull();
+    // the server says: open true is live wherever it is, open false never is
+    const withOpen = (open: boolean): ChatEntry => ({ ...card, card: { ...card.card!, open } });
+    expect(liveCardId([withOpen(true), e(false)])).toBe('b'.repeat(16));
+    expect(liveCardId([e(false), withOpen(false)])).toBeNull();
   });
 
   it('messageToSend trims, and refuses an empty or a too long message', () => {

@@ -21,6 +21,7 @@ export interface ChatCard {
   kind: string;
   title: string;
   lines: string[];
+  open: boolean | null; // true only while the server says the card can still be clicked; null when the server does not say
 }
 
 export interface ChatEntry {
@@ -60,7 +61,7 @@ const num = (v: unknown, fallback = 0): number => (typeof v === 'number' && Numb
 export function readCard(v: unknown): ChatCard | null {
   if (!isObject(v) || typeof v.id !== 'string' || typeof v.title !== 'string') return null;
   const lines = Array.isArray(v.lines) ? v.lines.filter((l): l is string => typeof l === 'string') : [];
-  return { id: v.id, kind: typeof v.kind === 'string' ? v.kind : '', title: v.title, lines };
+  return { id: v.id, kind: typeof v.kind === 'string' ? v.kind : '', title: v.title, lines, open: typeof v.open === 'boolean' ? v.open : null };
 }
 
 function readEntry(v: unknown): ChatEntry | null {
@@ -129,8 +130,12 @@ export function messageToSend(raw: string): string | null {
   return text && text.length <= MESSAGE_MAX && !text.includes('\0') ? text : null;
 }
 
-/** A card is live (Run and Dismiss shown) only when it is the last thing in the day: a card ends its turn, so anything after it means it was run, dismissed or replaced. */
+/** A card is live (Run and Dismiss shown) when the server says it is `open`. A server that does not say is read as before: only a card that ends the day is live, because a card
+ * ends its turn, so anything after it means it was run, dismissed or replaced. */
 export function liveCardId(entries: readonly ChatEntry[]): string | null {
   const last = entries[entries.length - 1];
-  return last && last.role === 'card' && last.card ? last.card.id : null;
+  const open = [...entries].reverse().find((e) => e.role === 'card' && e.card?.open === true);
+  if (open?.card) return open.card.id;
+  if (entries.some((e) => e.role === 'card' && e.card?.open === false) && last?.card?.open === false) return null;
+  return last && last.role === 'card' && last.card && last.card.open === null ? last.card.id : null;
 }
