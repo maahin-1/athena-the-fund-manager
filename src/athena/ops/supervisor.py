@@ -4,7 +4,8 @@
     python -m athena.ops.supervisor --list                           the jobs, when each last ran and when it is next due
     python -m athena.ops.supervisor --clear-unresolved LOCK          the operator's decision that the process behind an unresolved lock is gone (see below)
 
-Nothing here is scheduled with the operating system: the person starts the software, the software starts this, and this ends with it (`--parent-pid` is the process to follow). Every job it runs is
+The operating system schedules nothing unless the person asks: the person starts the software, the software starts this, and this ends with it (`--parent-pid` is the process to follow). An optional operating-system task that runs `--once` while the software is closed exists, but it is registered only by `athena jobs schedule on` and is off by default.
+Every job it runs is
 one of the resumable jobs in this repository, started as a child process with the same command a person would type, so a job that dies, is refused by the exchange, or finds the language model down
 costs only its own turn. The jobs run sequentially, in the order below, which is the order they matter in; when one is not due the next is looked at.
 
@@ -15,7 +16,7 @@ How a job's end is read (its exit code):
     5   a store would not answer; try again in 30 minutes
     6   another job holds the lock (the person started one by hand); try again in 10 minutes
     other   a failure; backs off 30 minutes, doubling per failure in a row, up to 6 hours
-State is kept in `.athena/supervisor.json` so a restart of the software carries on where it was. `.athena/jobs.json` (written by hand) may hold
+State is kept in `.athena/supervisor.json` so a restart of the software carries on where it was. `.athena/jobs.json` is written only by `athena.ops.switches` (the dashboard, `athena jobs on|off|every` and the chat; a hand edit is still read) and may hold
     {"disabled": ["annual_reports"], "every_hours": {"derivs": 24}}
 to switch a job off or change its gap. The jobs that read the whole market go through the exchange, which is asked politely (the jobs keep their own spacing and share one lock)."""
 from __future__ import annotations
