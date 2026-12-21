@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page } from './fixtures';
 
 const title = (page: Page, text: string) => page.locator('.dv-tab', { hasText: text });
 const row = (page: Page, symbol: string) => page.locator(`.wl-row[data-symbol="${symbol}"]`);
@@ -267,18 +267,25 @@ test('a live analysis that cannot run says so and the page stays usable', async 
 test('the research page runs a backtest and draws each rule against buy and hold', async ({ page }) => {
   let asked = '';
   await page.route('**/api/backtest', async (route) => {
-    asked = (route.request().postDataJSON() as { symbol: string }).symbol;
+    asked = (route.request().postDataJSON() as { symbols: string[] }).symbols[0];
     await route.fulfill({
       json: {
-        identifier: asked, assumptions: 'costs of 0.1% a side are assumed', notes: ['Prices adjusted for 1 recorded split.'],
-        panels: [
-          {
-            rule: 'trend', description: 'Hold while the trend is aligned up.', rows: [['Total return', '+42.0%', '+31.0%'], ['Worst drawdown', '-12.0%', '-30.0%']],
-            facts: ['2018-10-16 to 2026-10-16 (1,960 trading days); excess over buy and hold +11.0%'], blinded_identical: true,
-            curve: { days: ['2026-10-12', '2026-10-13', '2026-10-14', '2026-10-15', '2026-10-16'], strategy: [100, 101, 103, 102, 106], buy_and_hold: [100, 99, 101, 103, 104], entries: ['2026-10-13'], exits: ['2026-10-15'] },
-          },
-          { rule: 'persona', description: 'A second rule.', rows: [['Total return', '+5.0%', '+31.0%']], facts: [], blinded_identical: false, curve: null },
-        ],
+        version: 1,
+        request: { symbols: [asked], from: null, to: null, rule: null, presets: [], strategies: [], saved: [] },
+        symbols: [{
+          symbol: asked, identifier: asked, ok: true, error: null,
+          window: { requested_from: null, requested_to: null, from: '2018-10-16', to: '2026-10-16', bars: 1960, warmup_bars: 330, moved: null, clipped: null },
+          assumptions: 'costs of 0.1% a side are assumed', notes: ['Prices adjusted for 1 recorded split.'],
+          panels: [
+            {
+              rule: 'trend', description: 'Hold while the trend is aligned up.', rows: [['Total return', '+42.0%', '+31.0%'], ['Worst drawdown', '-12.0%', '-30.0%']],
+              facts: ['2018-10-16 to 2026-10-16 (1,960 trading days); excess over buy and hold +11.0%'], blinded_identical: true,
+              curve: { days: ['2026-10-12', '2026-10-13', '2026-10-14', '2026-10-15', '2026-10-16'], strategy: [100, 101, 103, 102, 106], buy_and_hold: [100, 99, 101, 103, 104], entries: ['2026-10-13'], exits: ['2026-10-15'] },
+            },
+            { rule: 'persona', description: 'A second rule.', rows: [['Total return', '+5.0%', '+31.0%']], facts: [], blinded_identical: false, curve: null },
+          ],
+        }],
+        comparison: [], not_run: [], limitations: [], disclaimer: 'Not advice.',
       },
     });
   });

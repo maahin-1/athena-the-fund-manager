@@ -16,6 +16,15 @@ SIDES = ("BUY", "SELL")
 PRODUCTS = ("CNC",)
 STATUSES = ("open", "filled", "cancelled", "rejected")
 _SYMBOL = re.compile(r"^[A-Z0-9][A-Z0-9&-]{0,19}$")
+SERIES_SUFFIXES = ("-EQ", "-BE", "-BZ", "-SM", "-ST")  # the cash-market series a broker appends to a tradingsymbol (SBIN-EQ); the one list every reader of a broker's symbols uses
+
+
+def strip_series(symbol: str) -> str:
+    """The symbol without its series suffix (SBIN-EQ is SBIN). Only the series above, upper case: BAJAJ-AUTO and MCDOWELL-N are real names and stay as they are."""
+    for suffix in SERIES_SUFFIXES:
+        if symbol.endswith(suffix):
+            return symbol[: -len(suffix)]
+    return symbol
 
 
 class OrderError(ValueError):

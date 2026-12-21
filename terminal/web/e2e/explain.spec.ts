@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test } from './fixtures';
 
 test('Explain gives the facts sheet worked out in code, and says no model was used when none is available', async ({ page }) => {
   const errors: string[] = [];

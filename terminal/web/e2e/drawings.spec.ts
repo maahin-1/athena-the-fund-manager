@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page } from './fixtures';
 
 const command = (page: Page) => page.getByLabel('command line');
 const BLUE: [number, number, number] = [41, 98, 255]; // the default drawing colour #2962ff

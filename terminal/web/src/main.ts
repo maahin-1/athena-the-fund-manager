@@ -1,11 +1,15 @@
 import { createDockview, themeDark, themeLight, type DockviewApi, type DockviewGroupPanel, type IContentRenderer, type IHeaderActionsRenderer } from 'dockview-core';
 import './dockview.css';
 import './style.css';
+import { installApiToken, RELOAD_TEXT } from './apitoken';
+import { chartCredit } from './chartcredit';
+import { STRIP_PX as CHAT_STRIP_PX } from './chat';
+import { maybeShowFirstRun } from './firstrun';
 import { parse, type Command } from './command';
 import { attachSuggest, commandContext, commandFor, searchInstruments } from './suggest';
 import { Feed } from './feed';
 import {
-  deserialize, LayoutError, NARROW_PX, PRESET_NAMES, PRESETS, serialize, DEFAULT_WATCHLIST,
+  deserialize, LayoutError, markChatOffered, markPortfolioOffered, NARROW_PX, offerChat, offerPortfolio, PORTFOLIO_OFFER_WIDTH, PRESET_NAMES, PRESETS, serialize, DEFAULT_WATCHLIST,
   type LayoutModel, type PanelState, type PanelType, type PresetName,
 } from './layout';
 import { LinkBus } from './links';
@@ -34,15 +38,17 @@ import { NotesPanel } from './panels/notes';
 import { badge, readDataSources } from './provenance';
 import { TapePanel } from './panels/tape';
 import { VerdictPanel } from './panels/verdict';
+import { ChatPanel } from './panels/chat';
+import { PortfolioPanel } from './panels/portfolio';
 import { WatchlistPanel } from './panels/watchlist';
 
 const STORE_KEY = 'athena.terminal.current';
 const LAST_NAME = '_last';
 const VIEW_KEY = 'athena.terminal.view';
-const NEW_PANEL_TYPES: PanelType[] = ['chart', 'watchlist', 'depth', 'quote', 'details', 'analysis', 'verdict', 'notes', 'tape'];
+const NEW_PANEL_TYPES: PanelType[] = ['chart', 'watchlist', 'depth', 'quote', 'details', 'analysis', 'verdict', 'notes', 'portfolio', 'chat', 'tape'];
 type View = 'terminal' | 'lab' | 'grid' | 'options' | 'fund' | 'research' | 'sentiment' | 'screen' | 'ipo';
 const BUILDERS: Record<PanelType, new (id: string, ctx: AppContext) => Panel> = {
-  watchlist: WatchlistPanel, chart: ChartPanel, depth: DepthPanel, quote: QuotePanel, tape: TapePanel, analysis: AnalysisPanel, verdict: VerdictPanel, details: DetailsPanel, notes: NotesPanel,
+  watchlist: WatchlistPanel, chart: ChartPanel, depth: DepthPanel, quote: QuotePanel, tape: TapePanel, analysis: AnalysisPanel, verdict: VerdictPanel, details: DetailsPanel, notes: NotesPanel, portfolio: PortfolioPanel, chat: ChatPanel,
 };
 
 class App implements AppContext {
@@ -109,7 +115,7 @@ class App implements AppContext {
     this.fund = new FundamentalsView(this);
     this.lab = new ChartLabView(this);
     this.screen = new ScreenView(this);
-    root.append(this.buildBar(), host, this.lab.element, this.fund.element, this.research.element, this.screen.element);
+    root.append(this.buildBar(), host, this.lab.element, this.fund.element, this.research.element, this.screen.element, chartCredit());
     this.dock = createDockview(host, {
       theme: themeDark,
       createRightHeaderActionComponent: (group) => this.headerActions(group),
@@ -160,6 +166,17 @@ class App implements AppContext {
       /* storage can be blocked */
     }
     this.setView(view === 'lab' || view === 'grid' || view === 'options' || view === 'fund' || view === 'research' || view === 'sentiment' || view === 'screen' || view === 'ipo' ? view : 'terminal');
+    // the first-run screen (shown until dismissed, and again when a model or a broker is first set up); not awaited, so a slow setup read never holds the page
+    let storage: Storage | null = null;
+    try {
+      storage = localStorage;
+    } catch {
+      /* storage can be blocked: the screen is then shown every time */
+    }
+    void maybeShowFirstRun(document, storage ?? { getItem: () => null, setItem: () => undefined }, async () => {
+      const r = await fetch('/api/setup');
+      return r.ok ? r.json() : null;
+    });
   }
 
   showSymbol(symbol: string): void {
@@ -170,6 +187,14 @@ class App implements AppContext {
   retitle(id: string, text: string): void {
     this.titles.set(id, text);
     this.dock?.getPanel(id)?.api.setTitle(text);
+  }
+
+  sizeColumn(id: string, width: number): void {
+    this.dock.getPanel(id)?.group.api.setSize({ width });
+  }
+
+  columnWidth(id: string): number {
+    return this.dock.getPanel(id)?.group.api.width ?? 0;
   }
 
   linkChanged(_id: string): void {
@@ -258,7 +283,7 @@ class App implements AppContext {
     const paint = () => {
       const id = group.activePanel?.id;
       dot.dataset.group = (id && this.states[id]?.group) || 'none';
-      dot.hidden = !id || this.states[id]?.type === 'tape';
+      dot.hidden = !id || this.states[id]?.type === 'tape' || this.states[id]?.type === 'portfolio' || this.states[id]?.type === 'chat';
       const maximized = group.api.isMaximized();
       const floating = group.api.location.type === 'floating';
       max.textContent = maximized ? '⤡' : '⤢';
@@ -290,8 +315,8 @@ class App implements AppContext {
     while (this.states[`${type}-${n}`]) n++;
     const id = `${type}-${n}`;
     const symbol = this.bus.symbolOf('blue') ?? this.watchlist.items[0] ?? 'SBIN';
-    const state: PanelState = { type, group: type === 'tape' ? 'none' : 'blue' };
-    if (type !== 'watchlist' && type !== 'tape') state.symbol = symbol;
+    const state: PanelState = { type, group: type === 'tape' || type === 'portfolio' || type === 'chat' ? 'none' : 'blue' };
+    if (type !== 'watchlist' && type !== 'tape' && type !== 'portfolio' && type !== 'chat') state.symbol = symbol;
     if (type === 'chart') state.range = '6M';
     this.states[id] = state;
     const ref = this.dock.activePanel?.id;
@@ -321,7 +346,8 @@ class App implements AppContext {
           const horizontal = p.direction === 'left' || p.direction === 'right';
           this.dock.addPanel({
             id: p.id, component: p.type, title: TITLES[p.type],
-            ...(p.ref && p.direction ? { position: { referencePanel: p.ref, direction: p.direction } } : {}),
+            // a placement with no reference panel docks at the edge of the whole layout (the portfolio column is at the right edge, whatever the rest of the preset is)
+            ...(p.ref && p.direction ? { position: { referencePanel: p.ref, direction: p.direction } } : !p.ref && p.direction && p.direction !== 'within' ? { position: { direction: p.direction } } : {}),
             ...(p.size ? (horizontal ? { initialWidth: p.size } : { initialHeight: p.size }) : {}),
           });
         }
@@ -343,13 +369,40 @@ class App implements AppContext {
     const keep = localStorage.getItem(STORE_KEY);
     if (keep) {
       try {
-        this.load(deserialize(keep));
+        const saved = deserialize(keep);
+        this.load(saved);
+        if (offerPortfolio(saved, localStorage)) this.addPortfolioColumn();
+        if (offerChat(saved, localStorage)) this.addChatColumn();
         return;
       } catch (e) {
         this.say(`the saved layout could not be used (${e instanceof LayoutError ? e.message : 'unknown error'}); showing layout A`, true);
       }
     }
     this.loadPreset('A');
+  }
+
+  /** The portfolio column at the right edge of a saved layout that had none (offered once; see `offerPortfolio`). The panel that had the focus keeps it. */
+  private addPortfolioColumn(): void {
+    let n = 1;
+    while (this.states[`portfolio-${n}`]) n++;
+    const id = `portfolio-${n}`;
+    const before = this.dock.activePanel?.id;
+    this.states[id] = { type: 'portfolio', group: 'none' };
+    this.dock.addPanel({ id, component: 'portfolio', title: TITLES.portfolio, position: { direction: 'right' }, initialWidth: PORTFOLIO_OFFER_WIDTH });
+    if (before) this.dock.getPanel(before)?.api.setActive();
+    this.changed();
+  }
+
+  /** The chat column, as a strip at the right edge of a saved layout that had none (offered once; see `offerChat`). The panel that had the focus keeps it. */
+  private addChatColumn(): void {
+    let n = 1;
+    while (this.states[`chat-${n}`]) n++;
+    const id = `chat-${n}`;
+    const before = this.dock.activePanel?.id;
+    this.states[id] = { type: 'chat', group: 'none', shrunk: true };
+    this.dock.addPanel({ id, component: 'chat', title: TITLES.chat, position: { direction: 'right' }, initialWidth: CHAT_STRIP_PX });
+    if (before) this.dock.getPanel(before)?.api.setActive();
+    this.changed();
   }
 
   private loadPreset(name: PresetName): void {
@@ -360,6 +413,8 @@ class App implements AppContext {
 
   private async persist(): Promise<void> {
     if (this.narrow) return;
+    if (Object.values(this.states).some((s) => s.type === 'portfolio')) markPortfolioOffered(localStorage); // a layout that has had the column never has it added again behind the owner's back
+    if (Object.values(this.states).some((s) => s.type === 'chat')) markChatOffered(localStorage); // the same for the chat column
     const text = serialize(this.model());
     try {
       localStorage.setItem(STORE_KEY, text);
@@ -726,7 +781,7 @@ class App implements AppContext {
 
   /** The panel a typed symbol goes to: the active one if it shows a symbol, else the first chart. */
   private focusTarget(type: PanelType | null): string | null {
-    const withSymbol = Object.entries(this.states).filter(([, s]) => s.type !== 'watchlist' && s.type !== 'tape');
+    const withSymbol = Object.entries(this.states).filter(([, s]) => s.type !== 'watchlist' && s.type !== 'tape' && s.type !== 'portfolio' && s.type !== 'chat');
     if (type) return withSymbol.find(([, s]) => s.type === type)?.[0] ?? null;
     const active = this.dock.activePanel?.id;
     if (active && this.states[active] && withSymbol.some(([id]) => id === active)) return active;
@@ -734,7 +789,8 @@ class App implements AppContext {
   }
 
   private hotkeys(e: KeyboardEvent): void {
-    const typing = (e.target as HTMLElement | null)?.tagName === 'INPUT';
+    const tag = (e.target as HTMLElement | null)?.tagName;
+    const typing = tag === 'INPUT' || tag === 'TEXTAREA'; // the chat's message box is a text area
     if ((e.key === '/' && !typing) || (e.ctrlKey && e.key.toLowerCase() === 'k')) {
       e.preventDefault();
       this.command.focus();
@@ -758,6 +814,16 @@ class App implements AppContext {
     if (id) this.dock.getPanel(id)?.api.setActive();
   }
 }
+
+// before the app exists, so that every call it makes (and every fetcher it takes a hold of) carries the token
+installApiToken(window, () => {
+  const bar = el('div', 'reload-bar', RELOAD_TEXT);
+  bar.setAttribute('role', 'alert');
+  const reload = el('button', 'btn', 'Reload');
+  reload.onclick = () => window.location.reload();
+  bar.append(reload);
+  document.body.append(bar);
+});
 
 new App().start().catch((e) => {
   document.body.textContent = `Athena Terminal could not start: ${e instanceof Error ? e.message : 'unknown error'}`;

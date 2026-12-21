@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
 import requests
@@ -32,6 +32,7 @@ class OpenAICompatibleClient:
         retries: int = 2,
         post: Callable[..., Any] = requests.post,
         sleep: Callable[[float], None] = time.sleep,
+        extra_body: Mapping[str, Any] | None = None,  # fields one provider takes besides the OpenAI ones
     ):
         self.provider = provider
         self.model = model
@@ -44,6 +45,7 @@ class OpenAICompatibleClient:
         self.retries = retries
         self._post = post
         self._sleep = sleep
+        self.extra_body = dict(extra_body or {})
         self.calls = 0
         self.last_usage: dict[str, int] = {}  # tokens the provider says the last reply used: prompt, completion (reasoning included) and total
         self.last_attempts: list[dict[str, Any]] = []  # the HTTP requests the last `complete` made, each with its outcome (see `_attempt`)
@@ -63,7 +65,7 @@ class OpenAICompatibleClient:
         }
         if self.send_temperature:
             payload["temperature"] = 0
-        return payload
+        return {**payload, **self.extra_body}
 
     def _begin(self, n: int) -> dict[str, Any]:
         """Record a provider request as it is about to be sent, as `sent` with nothing known of its end. It is settled by `_end`; anything that stops the call in between (a reply of a shape nobody expected,

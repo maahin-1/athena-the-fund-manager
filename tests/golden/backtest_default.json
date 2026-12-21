@@ -1,0 +1,1592 @@
+{
+ "rules": [
+  "trend",
+  "persona",
+  "Golden cross"
+ ],
+ "symbols": {
+  "ZZTESTA": {
+   "bars_fetched": 2100,
+   "exit_code": 0,
+   "notes": [],
+   "runs": [
+    {
+     "blinded_identical": true,
+     "curve_first": [
+      [
+       "2019-12-23",
+       100.0,
+       99.850224663,
+       false
+      ],
+      [
+       "2019-12-24",
+       100.0,
+       99.9625541837,
+       false
+      ],
+      [
+       "2019-12-25",
+       100.0,
+       98.0596756128,
+       false
+      ],
+      [
+       "2019-12-26",
+       100.0,
+       98.1720051335,
+       false
+      ],
+      [
+       "2019-12-27",
+       100.0,
+       98.2843346541,
+       false
+      ],
+      [
+       "2019-12-30",
+       100.0,
+       98.3966641748,
+       false
+      ],
+      [
+       "2019-12-31",
+       100.0,
+       98.5089936954,
+       false
+      ],
+      [
+       "2020-01-01",
+       100.0,
+       98.6213232161,
+       false
+      ],
+      [
+       "2020-01-02",
+       100.0,
+       96.7184446452,
+       false
+      ],
+      [
+       "2020-01-03",
+       100.0,
+       96.8307741659,
+       false
+      ]
+     ],
+     "curve_last": [
+      [
+       "2026-09-21",
+       147.150719612,
+       168.42184714,
+       false
+      ],
+      [
+       "2026-09-22",
+       146.930324125,
+       168.534176661,
+       true
+      ],
+      [
+       "2026-09-23",
+       147.172025769,
+       168.811416827,
+       true
+      ],
+      [
+       "2026-09-24",
+       145.800613629,
+       167.238359548,
+       true
+      ],
+      [
+       "2026-09-25",
+       145.966807425,
+       167.68051036,
+       false
+      ],
+      [
+       "2026-09-28",
+       145.966807425,
+       168.122661173,
+       false
+      ],
+      [
+       "2026-09-29",
+       145.966807425,
+       168.564811985,
+       false
+      ],
+      [
+       "2026-09-30",
+       145.966807425,
+       169.006962797,
+       false
+      ],
+      [
+       "2026-10-01",
+       145.748185147,
+       169.449113609,
+       true
+      ],
+      [
+       "2026-10-02",
+       145.909299376,
+       169.636427525,
+       true
+      ]
+     ],
+     "days": 1770,
+     "description": "own it while the daily, weekly and monthly trends are all up; leave when they are no longer aligned",
+     "summary": {
+      "average_trade": 0.0178373149206,
+      "bars": 1770,
+      "benchmark_cagr": 0.0811139162661,
+      "benchmark_max_drawdown": -0.0764024091818,
+      "benchmark_sharpe": 0.316682022674,
+      "benchmark_total_return": 0.696364275248,
+      "cagr": 0.0573400162918,
+      "end": "2026-10-02",
+      "excess_return": -0.237271281491,
+      "index_total_return": 1.33007518797,
+      "max_drawdown": -0.062990272407,
+      "rule": "trend",
+      "sharpe": 0.0856867219295,
+      "start": "2019-12-23",
+      "stops": 0,
+      "time_in_market": 0.490960451977,
+      "total_return": 0.459092993757,
+      "trades": 22,
+      "volatility": 0.064087653524,
+      "win_rate": 0.5,
+      "worst_trade": -0.0160758255738
+     },
+     "trades": [
+      {
+       "entry_day": "2020-04-21",
+       "entry_price": 126.710638298,
+       "exit_day": "2020-04-22",
+       "exit_price": 127.465711948,
+       "net_return": 0.0029456820321,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2020-04-23",
+       "entry_price": 128.220785597,
+       "exit_day": "2020-10-02",
+       "exit_price": 139.190671031,
+       "net_return": 0.0823028714989,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2020-10-28",
+       "entry_price": 141.492962357,
+       "exit_day": "2020-10-30",
+       "exit_price": 140.033878887,
+       "net_return": -0.0132766737402,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2020-11-04",
+       "entry_price": 141.745253682,
+       "exit_day": "2020-11-09",
+       "exit_price": 140.856628478,
+       "net_return": -0.00924589819058,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2020-11-11",
+       "entry_price": 141.997545008,
+       "exit_day": "2020-11-13",
+       "exit_price": 143.138461538,
+       "net_return": 0.00501518743835,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2021-05-04",
+       "entry_price": 139.980523732,
+       "exit_day": "2021-07-02",
+       "exit_price": 144.248690671,
+       "net_return": 0.0274043053423,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2021-07-05",
+       "entry_price": 145.003764321,
+       "exit_day": "2021-10-20",
+       "exit_price": 153.555564648,
+       "net_return": 0.0558042312652,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2021-10-25",
+       "entry_price": 153.990343699,
+       "exit_day": "2021-10-29",
+       "exit_price": 151.9700491,
+       "net_return": -0.0160758255738,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2022-04-19",
+       "entry_price": 153.34893617,
+       "exit_day": "2022-09-30",
+       "exit_price": 164.552373159,
+       "net_return": 0.0698441053011,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2022-10-18",
+       "entry_price": 164.708510638,
+       "exit_day": "2022-10-19",
+       "exit_price": 165.278968903,
+       "net_return": 0.000457559840319,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2022-10-25",
+       "entry_price": 167.560801964,
+       "exit_day": "2022-10-28",
+       "exit_price": 166.672176759,
+       "net_return": -0.00828292068998,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2022-11-01",
+       "entry_price": 167.81309329,
+       "exit_day": "2022-11-07",
+       "exit_price": 167.49492635,
+       "net_return": -0.00488578753988,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2022-11-08",
+       "entry_price": 168.065384615,
+       "exit_day": "2022-11-11",
+       "exit_price": 168.500163666,
+       "net_return": -0.000416292298132,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2023-05-02",
+       "entry_price": 166.618821604,
+       "exit_day": "2023-10-18",
+       "exit_price": 178.917266776,
+       "net_return": 0.0705952495649,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2024-04-16",
+       "entry_price": 179.987234043,
+       "exit_day": "2024-09-27",
+       "exit_price": 189.914075286,
+       "net_return": 0.0519923115721,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2024-10-07",
+       "entry_price": 190.52405892,
+       "exit_day": "2024-10-08",
+       "exit_price": 191.094517185,
+       "net_return": -1.03223133895e-05,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2024-10-14",
+       "entry_price": 193.376350245,
+       "exit_day": "2024-10-16",
+       "exit_price": 191.917266776,
+       "net_return": -0.0105182093533,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2024-10-21",
+       "entry_price": 193.628641571,
+       "exit_day": "2024-10-25",
+       "exit_price": 193.310474632,
+       "net_return": -0.00463376575807,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2024-10-28",
+       "entry_price": 193.880932897,
+       "exit_day": "2024-11-07",
+       "exit_price": 193.716939444,
+       "net_return": -0.00383881921739,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2025-04-29",
+       "entry_price": 193.257119476,
+       "exit_day": "2025-10-15",
+       "exit_price": 204.278968903,
+       "net_return": 0.0538657019582,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2026-04-14",
+       "entry_price": 205.774468085,
+       "exit_day": "2026-09-17",
+       "exit_price": 217.006219313,
+       "net_return": 0.0514238123583,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2026-09-22",
+       "entry_price": 217.440998363,
+       "exit_day": "2026-09-25",
+       "exit_price": 216.339607201,
+       "net_return": -0.0080455752442,
+       "reason": "signal"
+      }
+     ]
+    },
+    {
+     "blinded_identical": true,
+     "curve_first": [
+      [
+       "2019-12-23",
+       100.0,
+       99.850224663,
+       false
+      ],
+      [
+       "2019-12-24",
+       100.0,
+       99.9625541837,
+       false
+      ],
+      [
+       "2019-12-25",
+       100.0,
+       98.0596756128,
+       false
+      ],
+      [
+       "2019-12-26",
+       100.0,
+       98.1720051335,
+       false
+      ],
+      [
+       "2019-12-27",
+       100.0,
+       98.2843346541,
+       false
+      ],
+      [
+       "2019-12-30",
+       100.0,
+       98.3966641748,
+       false
+      ],
+      [
+       "2019-12-31",
+       100.0,
+       98.5089936954,
+       false
+      ],
+      [
+       "2020-01-01",
+       100.0,
+       98.6213232161,
+       false
+      ],
+      [
+       "2020-01-02",
+       100.0,
+       96.7184446452,
+       false
+      ],
+      [
+       "2020-01-03",
+       100.0,
+       96.8307741659,
+       false
+      ]
+     ],
+     "curve_last": [
+      [
+       "2026-09-21",
+       100.0,
+       168.42184714,
+       false
+      ],
+      [
+       "2026-09-22",
+       100.0,
+       168.534176661,
+       false
+      ],
+      [
+       "2026-09-23",
+       100.0,
+       168.811416827,
+       false
+      ],
+      [
+       "2026-09-24",
+       100.0,
+       167.238359548,
+       false
+      ],
+      [
+       "2026-09-25",
+       100.0,
+       167.68051036,
+       false
+      ],
+      [
+       "2026-09-28",
+       100.0,
+       168.122661173,
+       false
+      ],
+      [
+       "2026-09-29",
+       100.0,
+       168.564811985,
+       false
+      ],
+      [
+       "2026-09-30",
+       100.0,
+       169.006962797,
+       false
+      ],
+      [
+       "2026-10-01",
+       100.0,
+       169.449113609,
+       false
+      ],
+      [
+       "2026-10-02",
+       100.0,
+       169.636427525,
+       false
+      ]
+     ],
+     "days": 1770,
+     "description": "the Quant/Technical persona's long setup: all three trends up, volume ratio above 1 and reward:risk of at least 2 (a pullback with room back to the 60-day high); leave when the trends stop being aligned",
+     "summary": {
+      "average_trade": null,
+      "bars": 1770,
+      "benchmark_cagr": 0.0811139162661,
+      "benchmark_max_drawdown": -0.0764024091818,
+      "benchmark_sharpe": 0.316682022674,
+      "benchmark_total_return": 0.696364275248,
+      "cagr": 0.0,
+      "end": "2026-10-02",
+      "excess_return": -0.696364275248,
+      "index_total_return": 1.33007518797,
+      "max_drawdown": 0.0,
+      "rule": "persona",
+      "sharpe": -27618034236100.0,
+      "start": "2019-12-23",
+      "stops": 0,
+      "time_in_market": 0.0,
+      "total_return": 0.0,
+      "trades": 0,
+      "volatility": 0.0,
+      "win_rate": null,
+      "worst_trade": null
+     },
+     "trades": []
+    },
+    {
+     "blinded_identical": true,
+     "curve_first": [
+      [
+       "2019-12-23",
+       100.0,
+       99.850224663,
+       false
+      ],
+      [
+       "2019-12-24",
+       100.0,
+       99.9625541837,
+       false
+      ],
+      [
+       "2019-12-25",
+       100.0,
+       98.0596756128,
+       false
+      ],
+      [
+       "2019-12-26",
+       100.0,
+       98.1720051335,
+       false
+      ],
+      [
+       "2019-12-27",
+       100.0,
+       98.2843346541,
+       false
+      ],
+      [
+       "2019-12-30",
+       100.0,
+       98.3966641748,
+       false
+      ],
+      [
+       "2019-12-31",
+       100.0,
+       98.5089936954,
+       false
+      ],
+      [
+       "2020-01-01",
+       100.0,
+       98.6213232161,
+       false
+      ],
+      [
+       "2020-01-02",
+       100.0,
+       96.7184446452,
+       false
+      ],
+      [
+       "2020-01-03",
+       100.0,
+       96.8307741659,
+       false
+      ]
+     ],
+     "curve_last": [
+      [
+       "2026-09-21",
+       134.037609477,
+       168.42184714,
+       true
+      ],
+      [
+       "2026-09-22",
+       134.127006314,
+       168.534176661,
+       true
+      ],
+      [
+       "2026-09-23",
+       134.34764639,
+       168.811416827,
+       true
+      ],
+      [
+       "2026-09-24",
+       133.095737325,
+       167.238359548,
+       true
+      ],
+      [
+       "2026-09-25",
+       133.44762064,
+       167.68051036,
+       true
+      ],
+      [
+       "2026-09-28",
+       133.799503955,
+       168.122661173,
+       true
+      ],
+      [
+       "2026-09-29",
+       134.15138727,
+       168.564811985,
+       true
+      ],
+      [
+       "2026-09-30",
+       134.503270585,
+       169.006962797,
+       true
+      ],
+      [
+       "2026-10-01",
+       134.8551539,
+       169.449113609,
+       true
+      ],
+      [
+       "2026-10-02",
+       135.004226659,
+       169.636427525,
+       true
+      ]
+     ],
+     "days": 1770,
+     "description": "Buy when the simple moving average (length 50) crosses above the simple moving average (length 200). Sell when the simple moving average (length 50) crosses below the simple moving average (length 200). No protective stop.",
+     "summary": {
+      "average_trade": 0.0400982155514,
+      "bars": 1770,
+      "benchmark_cagr": 0.0811139162661,
+      "benchmark_max_drawdown": -0.0764024091818,
+      "benchmark_sharpe": 0.316682022674,
+      "benchmark_total_return": 0.696364275248,
+      "cagr": 0.045288352645,
+      "end": "2026-10-02",
+      "excess_return": -0.346322008655,
+      "index_total_return": 1.33007518797,
+      "max_drawdown": -0.0764024091818,
+      "rule": "Golden cross",
+      "sharpe": -0.0588136964787,
+      "start": "2019-12-23",
+      "stops": 0,
+      "time_in_market": 0.742372881356,
+      "total_return": 0.350042266593,
+      "trades": 6,
+      "volatility": 0.0779504232037,
+      "win_rate": 1.0,
+      "worst_trade": 0.0248308659434
+     },
+     "trades": [
+      {
+       "entry_day": "2020-05-20",
+       "entry_price": 128.809738134,
+       "exit_day": "2021-02-25",
+       "exit_price": 134.152373159,
+       "net_return": 0.0383571984397,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2021-05-18",
+       "entry_price": 142.331260229,
+       "exit_day": "2022-02-24",
+       "exit_price": 150.34386252,
+       "net_return": 0.0531313094936,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2022-05-18",
+       "entry_price": 154.171440262,
+       "exit_day": "2023-02-24",
+       "exit_price": 161.361129296,
+       "net_return": 0.0434991764533,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2023-05-16",
+       "entry_price": 168.969558101,
+       "exit_day": "2024-02-22",
+       "exit_price": 175.705564648,
+       "net_return": 0.0367502845677,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2024-05-15",
+       "entry_price": 179.53314239,
+       "exit_day": "2025-02-21",
+       "exit_price": 187.999427169,
+       "net_return": 0.0440204584105,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2025-05-13",
+       "entry_price": 195.607855974,
+       "exit_day": "2026-02-19",
+       "exit_price": 201.067266776,
+       "net_return": 0.0248308659434,
+       "reason": "signal"
+      }
+     ]
+    }
+   ],
+   "source": "synthetic",
+   "text": "Backtest ZZTESTA  rule: trend  2019-12-23 to 2026-10-02 (1770 trading days)\n  own it while the daily, weekly and monthly trends are all up; leave when they are no longer aligned\n                      strategy    buy and hold\n  total return            45.9%        69.6%\n  yearly return            5.7%         8.1%\n  worst drawdown          -6.3%        -7.6%\n  Sharpe                   0.09         0.32\n  excess over buy and hold: -23.7%   market (NIFTY 50): 133.0%\n  in the market 49.1% of days; 22 trades (0 stopped out), win rate 50.0%, average trade 1.8%, worst -1.6%\n  Cash earns nothing between trades. Past results do not predict future ones.\n\nBacktest ZZTESTA  rule: persona  2019-12-23 to 2026-10-02 (1770 trading days)\n  the Quant/Technical persona's long setup: all three trends up, volume ratio above 1 and reward:risk of at least 2 (a pullback with room back to the 60-day high); leave when the trends stop being aligned\n                      strategy    buy and hold\n  total return             0.0%        69.6%\n  yearly return            0.0%         8.1%\n  worst drawdown           0.0%        -7.6%\n  Sharpe              -27618034236129.63         0.32\n  excess over buy and hold: -69.6%   market (NIFTY 50): 133.0%\n  in the market 0.0% of days; 0 trades (0 stopped out), win rate n/a, average trade n/a, worst n/a\n  Cash earns nothing between trades. Past results do not predict future ones.\n\nBacktest ZZTESTA  rule: Golden cross  2019-12-23 to 2026-10-02 (1770 trading days)\n  Buy when the simple moving average (length 50) crosses above the simple moving average (length 200). Sell when the simple moving average (length 50) crosses below the simple moving average (length 200). No protective stop.\n                      strategy    buy and hold\n  total return            35.0%        69.6%\n  yearly return            4.5%         8.1%\n  worst drawdown          -7.6%        -7.6%\n  Sharpe                  -0.06         0.32\n  excess over buy and hold: -34.6%   market (NIFTY 50): 133.0%\n  in the market 74.2% of days; 6 trades (0 stopped out), win rate 100.0%, average trade 4.0%, worst 2.5%\n  Cash earns nothing between trades. Past results do not predict future ones.\n\nBlinding check (ticker removed, dates shifted 28 years, prices rescaled to 100): trend: same trades, persona: same trades, Golden cross: same trades.\nAssumed costs 15 bps per side and a stop that depends on the rule (trend: a stop 2 x ATR below the entry fill; persona: a stop 2 x ATR below the entry fill; Golden cross: no protective stop); decisions at the close, fills at the next open; cash earns nothing, while the Sharpe ratio still subtracts the overnight rate, which penalises time in cash. Prices are adjusted only for corporate actions on record (splits, bonuses and demergers confirmed by the price gap), never for dividends, and a large overnight break no record explains is left as it is; the NIFTY 50 comparison is a price index; and a position still open at the end counts in the total return but not in the trade statistics.\nA stylized analytical framework, not financial advice; not a registered investment adviser."
+  },
+  "ZZTESTB": {
+   "bars_fetched": 2100,
+   "exit_code": 0,
+   "notes": [
+    "Prices adjusted for 1 recorded split or bonus event(s), each confirmed by the price gap: 2024-06-17 (x0.5, synthetic)."
+   ],
+   "runs": [
+    {
+     "blinded_identical": true,
+     "curve_first": [
+      [
+       "2019-12-23",
+       100.0,
+       99.850224663,
+       false
+      ],
+      [
+       "2019-12-24",
+       100.0,
+       100.003051197,
+       false
+      ],
+      [
+       "2019-12-25",
+       100.0,
+       98.0495594035,
+       false
+      ],
+      [
+       "2019-12-26",
+       100.0,
+       98.2023859375,
+       false
+      ],
+      [
+       "2019-12-27",
+       100.0,
+       98.3552124715,
+       false
+      ],
+      [
+       "2019-12-30",
+       100.0,
+       98.5080390055,
+       false
+      ],
+      [
+       "2019-12-31",
+       100.0,
+       98.7936724958,
+       false
+      ],
+      [
+       "2020-01-01",
+       100.0,
+       99.2121129424,
+       false
+      ],
+      [
+       "2020-01-02",
+       100.0,
+       97.5242350616,
+       false
+      ],
+      [
+       "2020-01-03",
+       100.0,
+       97.9426755083,
+       false
+      ]
+     ],
+     "curve_last": [
+      [
+       "2026-09-21",
+       88.4834417719,
+       139.570728936,
+       true
+      ],
+      [
+       "2026-09-22",
+       88.6598529113,
+       139.848993782,
+       true
+      ],
+      [
+       "2026-09-23",
+       88.8362640508,
+       140.127258629,
+       true
+      ],
+      [
+       "2026-09-24",
+       87.6773357784,
+       138.299205148,
+       true
+      ],
+      [
+       "2026-09-25",
+       87.8537469179,
+       138.577469994,
+       true
+      ],
+      [
+       "2026-09-28",
+       88.0301580573,
+       138.85573484,
+       true
+      ],
+      [
+       "2026-09-29",
+       88.2065691967,
+       139.133999686,
+       true
+      ],
+      [
+       "2026-09-30",
+       88.3829803362,
+       139.412264533,
+       true
+      ],
+      [
+       "2026-10-01",
+       88.5593914756,
+       139.690529379,
+       true
+      ],
+      [
+       "2026-10-02",
+       88.6026989111,
+       139.758841034,
+       true
+      ]
+     ],
+     "days": 1770,
+     "description": "own it while the daily, weekly and monthly trends are all up; leave when they are no longer aligned",
+     "summary": {
+      "average_trade": -0.00255121850492,
+      "bars": 1770,
+      "benchmark_cagr": 0.0506412765672,
+      "benchmark_max_drawdown": -0.0904440366121,
+      "benchmark_sharpe": 0.0291768298574,
+      "benchmark_total_return": 0.397588410339,
+      "cagr": -0.0176993215813,
+      "end": "2026-10-02",
+      "excess_return": -0.511561421228,
+      "index_total_return": 1.33007518797,
+      "max_drawdown": -0.155686642279,
+      "rule": "trend",
+      "sharpe": -1.05436827652,
+      "start": "2019-12-23",
+      "stops": 0,
+      "time_in_market": 0.342372881356,
+      "total_return": -0.113973010889,
+      "trades": 47,
+      "volatility": 0.06229660307,
+      "win_rate": 0.31914893617,
+      "worst_trade": -0.0166120081794
+     },
+     "trades": [
+      {
+       "entry_day": "2020-08-04",
+       "entry_price": 122.651099947,
+       "exit_day": "2020-08-10",
+       "exit_price": 121.425039662,
+       "net_return": -0.0129618879158,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2020-08-11",
+       "entry_price": 121.76852459,
+       "exit_day": "2020-08-19",
+       "exit_price": 121.229434162,
+       "net_return": -0.00740941896509,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2020-08-20",
+       "entry_price": 121.57291909,
+       "exit_day": "2020-08-27",
+       "exit_price": 120.690343733,
+       "net_return": -0.0102333982301,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2020-09-01",
+       "entry_price": 121.720798519,
+       "exit_day": "2020-09-02",
+       "exit_price": 122.064283448,
+       "net_return": -0.000182051509918,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2020-10-01",
+       "entry_price": 123.631565309,
+       "exit_day": "2020-11-26",
+       "exit_price": 127.016864093,
+       "net_return": 0.0243046256328,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2020-11-30",
+       "entry_price": 127.70383395,
+       "exit_day": "2020-12-07",
+       "exit_price": 126.98519302,
+       "net_return": -0.00860605275726,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2020-12-10",
+       "entry_price": 128.999254363,
+       "exit_day": "2020-12-15",
+       "exit_price": 128.413315706,
+       "net_return": -0.0075240869746,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2020-12-16",
+       "entry_price": 129.084669487,
+       "exit_day": "2021-02-17",
+       "exit_price": 132.024410365,
+       "net_return": 0.0197100157352,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2021-10-14",
+       "entry_price": 131.018397673,
+       "exit_day": "2021-10-20",
+       "exit_price": 129.792337388,
+       "net_return": -0.0123253996055,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2021-10-26",
+       "entry_price": 131.166277102,
+       "exit_day": "2021-10-29",
+       "exit_price": 129.596731888,
+       "net_return": -0.0149257350385,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2021-12-02",
+       "entry_price": 134.794468535,
+       "exit_day": "2021-12-06",
+       "exit_price": 133.537176097,
+       "net_return": -0.0122950442025,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2021-12-07",
+       "entry_price": 134.208529878,
+       "exit_day": "2022-01-28",
+       "exit_price": 135.923252247,
+       "net_return": 0.00974277381689,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2022-02-01",
+       "entry_price": 136.610222105,
+       "exit_day": "2022-02-07",
+       "exit_price": 135.548096245,
+       "net_return": -0.0107470808011,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2022-02-10",
+       "entry_price": 137.562157589,
+       "exit_day": "2022-04-20",
+       "exit_price": 141.361507139,
+       "net_return": 0.0245409076325,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2022-05-17",
+       "entry_price": 140.58840825,
+       "exit_day": "2022-05-18",
+       "exit_price": 141.104923321,
+       "net_return": 0.000667439966917,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2022-06-16",
+       "entry_price": 143.496002115,
+       "exit_day": "2022-06-17",
+       "exit_price": 143.684648334,
+       "net_return": -0.00168480034292,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2022-12-20",
+       "entry_price": 140.611755685,
+       "exit_day": "2022-12-22",
+       "exit_price": 138.698725542,
+       "net_return": -0.0165598039696,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2022-12-28",
+       "entry_price": 140.072665256,
+       "exit_day": "2022-12-30",
+       "exit_price": 138.159635114,
+       "net_return": -0.0166120081794,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2023-01-05",
+       "entry_price": 139.533574828,
+       "exit_day": "2023-01-10",
+       "exit_price": 137.964029614,
+       "net_return": -0.0142103246275,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2023-01-17",
+       "entry_price": 137.901126388,
+       "exit_day": "2023-01-18",
+       "exit_price": 138.572480169,
+       "net_return": 0.00185828056282,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2023-01-23",
+       "entry_price": 140.586541512,
+       "exit_day": "2023-01-24",
+       "exit_price": 141.257895293,
+       "net_return": 0.00176556589972,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2023-01-31",
+       "entry_price": 142.014664199,
+       "exit_day": "2023-03-31",
+       "exit_price": 144.486155473,
+       "net_return": 0.014355433176,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2023-04-04",
+       "entry_price": 145.173125331,
+       "exit_day": "2023-04-11",
+       "exit_price": 144.782353252,
+       "net_return": -0.00567920950501,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2023-04-13",
+       "entry_price": 146.125060814,
+       "exit_day": "2023-04-19",
+       "exit_price": 146.210475939,
+       "net_return": -0.00241272331987,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2023-04-20",
+       "entry_price": 146.88182972,
+       "exit_day": "2023-06-22",
+       "exit_price": 150.887250132,
+       "net_return": 0.0241924861947,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2023-06-27",
+       "entry_price": 151.453188789,
+       "exit_day": "2023-06-30",
+       "exit_price": 149.419127446,
+       "net_return": -0.0163855734328,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2023-07-18",
+       "entry_price": 149.925505024,
+       "exit_day": "2023-07-19",
+       "exit_price": 150.442020095,
+       "net_return": 0.000439318088157,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2023-08-15",
+       "entry_price": 152.455806452,
+       "exit_day": "2023-08-24",
+       "exit_price": 151.176329984,
+       "net_return": -0.0113628088243,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2024-04-10",
+       "entry_price": 152.005690111,
+       "exit_day": "2024-06-03",
+       "exit_price": 153.392543628,
+       "net_return": 0.00610085791982,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2024-06-05",
+       "entry_price": 154.079513485,
+       "exit_day": "2024-06-11",
+       "exit_price": 153.345256478,
+       "net_return": -0.00774667396845,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2024-06-14",
+       "entry_price": 155.359317821,
+       "exit_day": "2024-08-22",
+       "exit_price": 159.914669487,
+       "net_return": 0.0262380541618,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2024-08-23",
+       "entry_price": 160.258154416,
+       "exit_day": "2024-09-02",
+       "exit_price": 158.944870439,
+       "net_return": -0.011165761979,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2024-09-09",
+       "entry_price": 158.76351137,
+       "exit_day": "2024-09-10",
+       "exit_price": 159.280026441,
+       "net_return": 0.000248109142441,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2024-09-16",
+       "entry_price": 161.346086727,
+       "exit_day": "2024-09-19",
+       "exit_price": 160.295631941,
+       "net_return": -0.00948657301044,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2024-09-24",
+       "entry_price": 161.845177155,
+       "exit_day": "2024-09-27",
+       "exit_price": 160.794722369,
+       "net_return": -0.00946655617026,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2024-10-01",
+       "entry_price": 161.827752512,
+       "exit_day": "2024-10-02",
+       "exit_price": 162.344267583,
+       "net_return": 0.000186690621315,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2024-10-07",
+       "entry_price": 161.293812797,
+       "exit_day": "2024-10-25",
+       "exit_price": 160.702072977,
+       "net_return": -0.00665322459868,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2024-11-01",
+       "entry_price": 159.045304072,
+       "exit_day": "2024-11-04",
+       "exit_price": 159.233950291,
+       "net_return": -0.00181294351359,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2025-06-17",
+       "entry_price": 163.254008461,
+       "exit_day": "2025-06-19",
+       "exit_price": 161.996716023,
+       "net_return": -0.0106738861053,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2025-06-20",
+       "entry_price": 162.668069804,
+       "exit_day": "2025-08-04",
+       "exit_price": 161.955446854,
+       "net_return": -0.00736322490869,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2025-08-07",
+       "entry_price": 162.985901639,
+       "exit_day": "2025-08-13",
+       "exit_price": 162.579513485,
+       "net_return": -0.00548143228244,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2025-08-15",
+       "entry_price": 163.922221047,
+       "exit_day": "2025-10-24",
+       "exit_price": 168.821057641,
+       "net_return": 0.0268001003789,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2025-10-27",
+       "entry_price": 169.16454257,
+       "exit_day": "2025-11-03",
+       "exit_price": 168.281967213,
+       "net_return": -0.00819713814063,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2025-11-07",
+       "entry_price": 170.184093072,
+       "exit_day": "2025-11-12",
+       "exit_price": 169.133638287,
+       "net_return": -0.0091494787271,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2025-11-17",
+       "entry_price": 170.683183501,
+       "exit_day": "2025-11-20",
+       "exit_price": 169.632728715,
+       "net_return": -0.00913148405151,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2025-11-24",
+       "entry_price": 170.665758858,
+       "exit_day": "2025-12-26",
+       "exit_price": 170.039169751,
+       "net_return": -0.00665594899019,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2026-01-02",
+       "entry_price": 170.982400846,
+       "exit_day": "2026-01-06",
+       "exit_price": 168.759693284,
+       "net_return": -0.0159561940135,
+       "reason": "signal"
+      }
+     ]
+    },
+    {
+     "blinded_identical": true,
+     "curve_first": [
+      [
+       "2019-12-23",
+       100.0,
+       99.850224663,
+       false
+      ],
+      [
+       "2019-12-24",
+       100.0,
+       100.003051197,
+       false
+      ],
+      [
+       "2019-12-25",
+       100.0,
+       98.0495594035,
+       false
+      ],
+      [
+       "2019-12-26",
+       100.0,
+       98.2023859375,
+       false
+      ],
+      [
+       "2019-12-27",
+       100.0,
+       98.3552124715,
+       false
+      ],
+      [
+       "2019-12-30",
+       100.0,
+       98.5080390055,
+       false
+      ],
+      [
+       "2019-12-31",
+       100.0,
+       98.7936724958,
+       false
+      ],
+      [
+       "2020-01-01",
+       100.0,
+       99.2121129424,
+       false
+      ],
+      [
+       "2020-01-02",
+       100.0,
+       97.5242350616,
+       false
+      ],
+      [
+       "2020-01-03",
+       100.0,
+       97.9426755083,
+       false
+      ]
+     ],
+     "curve_last": [
+      [
+       "2026-09-21",
+       100.0,
+       139.570728936,
+       false
+      ],
+      [
+       "2026-09-22",
+       100.0,
+       139.848993782,
+       false
+      ],
+      [
+       "2026-09-23",
+       100.0,
+       140.127258629,
+       false
+      ],
+      [
+       "2026-09-24",
+       100.0,
+       138.299205148,
+       false
+      ],
+      [
+       "2026-09-25",
+       100.0,
+       138.577469994,
+       false
+      ],
+      [
+       "2026-09-28",
+       100.0,
+       138.85573484,
+       false
+      ],
+      [
+       "2026-09-29",
+       100.0,
+       139.133999686,
+       false
+      ],
+      [
+       "2026-09-30",
+       100.0,
+       139.412264533,
+       false
+      ],
+      [
+       "2026-10-01",
+       100.0,
+       139.690529379,
+       false
+      ],
+      [
+       "2026-10-02",
+       100.0,
+       139.758841034,
+       false
+      ]
+     ],
+     "days": 1770,
+     "description": "the Quant/Technical persona's long setup: all three trends up, volume ratio above 1 and reward:risk of at least 2 (a pullback with room back to the 60-day high); leave when the trends stop being aligned",
+     "summary": {
+      "average_trade": null,
+      "bars": 1770,
+      "benchmark_cagr": 0.0506412765672,
+      "benchmark_max_drawdown": -0.0904440366121,
+      "benchmark_sharpe": 0.0291768298574,
+      "benchmark_total_return": 0.397588410339,
+      "cagr": 0.0,
+      "end": "2026-10-02",
+      "excess_return": -0.397588410339,
+      "index_total_return": 1.33007518797,
+      "max_drawdown": 0.0,
+      "rule": "persona",
+      "sharpe": -27618034236100.0,
+      "start": "2019-12-23",
+      "stops": 0,
+      "time_in_market": 0.0,
+      "total_return": 0.0,
+      "trades": 0,
+      "volatility": 0.0,
+      "win_rate": null,
+      "worst_trade": null
+     },
+     "trades": []
+    },
+    {
+     "blinded_identical": true,
+     "curve_first": [
+      [
+       "2019-12-23",
+       100.0,
+       99.850224663,
+       false
+      ],
+      [
+       "2019-12-24",
+       100.0,
+       100.003051197,
+       false
+      ],
+      [
+       "2019-12-25",
+       100.0,
+       98.0495594035,
+       false
+      ],
+      [
+       "2019-12-26",
+       100.0,
+       98.2023859375,
+       false
+      ],
+      [
+       "2019-12-27",
+       100.0,
+       98.3552124715,
+       false
+      ],
+      [
+       "2019-12-30",
+       100.0,
+       98.5080390055,
+       false
+      ],
+      [
+       "2019-12-31",
+       100.0,
+       98.7936724958,
+       false
+      ],
+      [
+       "2020-01-01",
+       100.0,
+       99.2121129424,
+       false
+      ],
+      [
+       "2020-01-02",
+       100.0,
+       97.5242350616,
+       false
+      ],
+      [
+       "2020-01-03",
+       100.0,
+       97.9426755083,
+       false
+      ]
+     ],
+     "curve_last": [
+      [
+       "2026-09-21",
+       123.429024368,
+       139.570728936,
+       true
+      ],
+      [
+       "2026-09-22",
+       123.675107187,
+       139.848993782,
+       true
+      ],
+      [
+       "2026-09-23",
+       123.921190007,
+       140.127258629,
+       true
+      ],
+      [
+       "2026-09-24",
+       122.304555492,
+       138.299205148,
+       true
+      ],
+      [
+       "2026-09-25",
+       122.550638311,
+       138.577469994,
+       true
+      ],
+      [
+       "2026-09-28",
+       122.796721131,
+       138.85573484,
+       true
+      ],
+      [
+       "2026-09-29",
+       123.04280395,
+       139.133999686,
+       true
+      ],
+      [
+       "2026-09-30",
+       123.28888677,
+       139.412264533,
+       true
+      ],
+      [
+       "2026-10-01",
+       123.534969589,
+       139.690529379,
+       true
+      ],
+      [
+       "2026-10-02",
+       123.59538083,
+       139.758841034,
+       true
+      ]
+     ],
+     "days": 1770,
+     "description": "Buy when the simple moving average (length 50) crosses above the simple moving average (length 200). Sell when the simple moving average (length 50) crosses below the simple moving average (length 200). No protective stop.",
+     "summary": {
+      "average_trade": 0.0439616421789,
+      "bars": 1770,
+      "benchmark_cagr": 0.0506412765672,
+      "benchmark_max_drawdown": -0.0904440366121,
+      "benchmark_sharpe": 0.0291768298574,
+      "benchmark_total_return": 0.397588410339,
+      "cagr": 0.0317567059392,
+      "end": "2026-10-02",
+      "excess_return": -0.161634602037,
+      "index_total_return": 1.33007518797,
+      "max_drawdown": -0.0726433918588,
+      "rule": "Golden cross",
+      "sharpe": -0.220831518214,
+      "start": "2019-12-23",
+      "stops": 0,
+      "time_in_market": 0.575706214689,
+      "total_return": 0.235953808302,
+      "trades": 5,
+      "volatility": 0.0777741006049,
+      "win_rate": 1.0,
+      "worst_trade": 0.0109275765703
+     },
+     "trades": [
+      {
+       "entry_day": "2020-09-10",
+       "entry_price": 121.52519302,
+       "exit_day": "2021-06-23",
+       "exit_price": 129.323881544,
+       "net_return": 0.0609856917866,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2021-11-19",
+       "entry_price": 131.352284506,
+       "exit_day": "2022-08-29",
+       "exit_price": 140.210523533,
+       "net_return": 0.0642412691221,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2023-01-31",
+       "entry_price": 142.014664199,
+       "exit_day": "2023-11-03",
+       "exit_price": 149.013680592,
+       "net_return": 0.0461406217862,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2024-04-15",
+       "entry_price": 154.019751454,
+       "exit_day": "2025-01-10",
+       "exit_price": 160.277615019,
+       "net_return": 0.0375130516291,
+       "reason": "signal"
+      },
+      {
+       "entry_day": "2025-06-24",
+       "entry_price": 164.010777366,
+       "exit_day": "2026-03-27",
+       "exit_price": 166.301173982,
+       "net_return": 0.0109275765703,
+       "reason": "signal"
+      }
+     ]
+    }
+   ],
+   "source": "synthetic",
+   "text": "Backtest ZZTESTB  rule: trend  2019-12-23 to 2026-10-02 (1770 trading days)\n  own it while the daily, weekly and monthly trends are all up; leave when they are no longer aligned\n                      strategy    buy and hold\n  total return           -11.4%        39.8%\n  yearly return           -1.8%         5.1%\n  worst drawdown         -15.6%        -9.0%\n  Sharpe                  -1.05         0.03\n  excess over buy and hold: -51.2%   market (NIFTY 50): 133.0%\n  in the market 34.2% of days; 47 trades (0 stopped out), win rate 31.9%, average trade -0.3%, worst -1.7%\n  Cash earns nothing between trades. Past results do not predict future ones.\n\nBacktest ZZTESTB  rule: persona  2019-12-23 to 2026-10-02 (1770 trading days)\n  the Quant/Technical persona's long setup: all three trends up, volume ratio above 1 and reward:risk of at least 2 (a pullback with room back to the 60-day high); leave when the trends stop being aligned\n                      strategy    buy and hold\n  total return             0.0%        39.8%\n  yearly return            0.0%         5.1%\n  worst drawdown           0.0%        -9.0%\n  Sharpe              -27618034236129.63         0.03\n  excess over buy and hold: -39.8%   market (NIFTY 50): 133.0%\n  in the market 0.0% of days; 0 trades (0 stopped out), win rate n/a, average trade n/a, worst n/a\n  Cash earns nothing between trades. Past results do not predict future ones.\n\nBacktest ZZTESTB  rule: Golden cross  2019-12-23 to 2026-10-02 (1770 trading days)\n  Buy when the simple moving average (length 50) crosses above the simple moving average (length 200). Sell when the simple moving average (length 50) crosses below the simple moving average (length 200). No protective stop.\n                      strategy    buy and hold\n  total return            23.6%        39.8%\n  yearly return            3.2%         5.1%\n  worst drawdown          -7.3%        -9.0%\n  Sharpe                  -0.22         0.03\n  excess over buy and hold: -16.2%   market (NIFTY 50): 133.0%\n  in the market 57.6% of days; 5 trades (0 stopped out), win rate 100.0%, average trade 4.4%, worst 1.1%\n  Cash earns nothing between trades. Past results do not predict future ones.\n\nPrices adjusted for 1 recorded split or bonus event(s), each confirmed by the price gap: 2024-06-17 (x0.5, synthetic).\nBlinding check (ticker removed, dates shifted 28 years, prices rescaled to 100): trend: same trades, persona: same trades, Golden cross: same trades.\nAssumed costs 15 bps per side and a stop that depends on the rule (trend: a stop 2 x ATR below the entry fill; persona: a stop 2 x ATR below the entry fill; Golden cross: no protective stop); decisions at the close, fills at the next open; cash earns nothing, while the Sharpe ratio still subtracts the overnight rate, which penalises time in cash. Prices are adjusted only for corporate actions on record (splits, bonuses and demergers confirmed by the price gap), never for dividends, and a large overnight break no record explains is left as it is; the NIFTY 50 comparison is a price index; and a position still open at the end counts in the total return but not in the trade statistics.\nA stylized analytical framework, not financial advice; not a registered investment adviser."
+  }
+ },
+ "version": 1
+}

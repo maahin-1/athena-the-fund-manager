@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "strategies": [
+    {
+      "name": "Panel cross",
+      "form": {
+        "name": "Panel cross",
+        "entry": "sma(50) crosses above sma(200)",
+        "exit": "sma(50) crosses below sma(200)",
+        "stop_atr": "2"
+      },
+      "tree": {
+        "version": 1,
+        "name": "Panel cross",
+        "entry": {"op": "crosses_above", "left": {"ind": "sma", "params": {"length": 50}}, "right": {"ind": "sma", "params": {"length": 200}}},
+        "exit": {"op": "crosses_below", "left": {"ind": "sma", "params": {"length": 50}}, "right": {"ind": "sma", "params": {"length": 200}}},
+        "stop_atr": 2
+      },
+      "source": "panel"
+    },
+    {
+      "name": "Old panel entry",
+      "form": {"name": "Old panel entry", "entry": "rsi(14) < 30", "exit": "rsi(14) > 55"}
+    },
+    {
+      "name": "Agent rsi",
+      "form": {},
+      "tree": {
+        "version": 1,
+        "name": "Agent rsi",
+        "entry": {"op": "lt", "left": {"ind": "rsi", "params": {"length": 14}}, "right": {"const": 30}},
+        "exit": {"op": "gt", "left": {"ind": "rsi", "params": {"length": 14}}, "right": {"const": 55}}
+      },
+      "description": "Buy when the 14-day RSI is below 30; sell when it is above 55.",
+      "source": "agent"
+    }
+  ]
+}
