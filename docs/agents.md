@@ -35,8 +35,9 @@ Every answer is one JSON object: `{ok, data, as_of}` when it worked (with a `dis
 | `screen` | The stored screen rows for every stock, or only the given kinds (stock, etf, ...) | read-only |
 | `search` | Find a ticker from part of a name, a ticker or an ISIN (up to 10 candidates) | read-only |
 | `status` | Is the dashboard up, how are the background jobs, is the data fresh, which keys are set | read-only |
-| `strategies_list` | The ready-made strategies, each with a one-line description | read-only |
-| `strategies_show` | One ready-made strategy in words and as its JSON definition | read-only |
+| `strategies_list` | The ready-made strategies and the saved ones, each with a one-line description, its kind (preset or saved) and whether it can run | read-only |
+| `strategies_show` | One ready-made or saved strategy in words and as its JSON definition | read-only |
+| `strategies_save` | Save a strategy under a name in the dashboard's saved strategies (checked by the backtest engine first), so that backtest can run it by name and the panel can open it | changes state |
 | `tools` | List every tool: its name, what it does, whether it only reads and whether it calls a model | read-only |
 | `trade_book` | Funds and holdings at the broker in use | read-only |
 | `trade_cancel` | Cancel one open order | changes state |
