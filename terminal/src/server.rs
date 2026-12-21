@@ -336,6 +336,12 @@ pub fn analyse_error_response(error: crate::analyse_worker::AnalyseError) -> Res
     use crate::analyse_worker::AnalyseError;
     match error {
         AnalyseError::BadQuery => StatusCode::BAD_REQUEST.into_response(),
+        AnalyseError::BacktestFailed(rows) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({"error": "no symbol could be backtested; each reason is under symbols", "symbols": rows.into_iter().map(|(symbol, error)| serde_json::json!({"symbol": symbol, "error": error})).collect::<Vec<_>>()})),
+        )
+            .into_response(),
+        AnalyseError::BadRequest(reason) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": reason}))).into_response(),
         AnalyseError::Unavailable => (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": "the analysis service did not answer; try again"}))).into_response(),
         AnalyseError::Failed(message) => (StatusCode::UNPROCESSABLE_ENTITY, Json(serde_json::json!({"error": message}))).into_response(),
         AnalyseError::Busy => (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "10")], Json(serde_json::json!({"error": "the analysis queue is full; try again shortly", "reason": "queue_full"}))).into_response(),
@@ -390,17 +396,35 @@ async fn api_work_resolve(State(state): State<AppState>, Json(body): Json<WorkRe
     }
 }
 
-#[derive(serde::Deserialize)]
-struct BacktestBody {
-    symbol: String,
-    /// The user's own strategy as a tree; absent for the built-in rules.
-    #[serde(default)]
-    strategy: Option<serde_json::Value>,
-}
-
-/// The built-in rules replayed over the symbol's history (up to eight years), each against buy and hold. Takes a few seconds to a minute.
-async fn api_backtest(State(state): State<AppState>, Json(body): Json<BacktestBody>) -> Response {
-    match state.analyse.backtest(&body.symbol, body.strategy).await {
+/// A backtest of one to ten symbols, optionally between two dates, each rule against buy and hold. The body is checked here (`backtest_request`) and again by the worker;
+/// a refusal is 400 with the reason. The job's deadline grows with the symbols (five minutes, a minute more each, at most fifteen) and the route is private.
+async fn api_backtest(State(state): State<AppState>, body: Result<Json<crate::analyse_worker::BacktestBody>, axum::extract::rejection::JsonRejection>) -> Response {
+    let body = match body {
+        Ok(Json(body)) => body,
+        Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return (StatusCode::PAYLOAD_TOO_LARGE, Json(serde_json::json!({"error": "the request is too large"}))).into_response();
+        }
+        Err(_) => return analyse_error_response(crate::analyse_worker::AnalyseError::BadRequest("the body must be JSON: symbols a list of tickers, dates written like 2024-01-31, the others text")),
+    };
+    let request = match crate::analyse_worker::backtest_request(body) {
+        Ok(request) => request,
+        Err(e) => return analyse_error_response(e),
+    };
+    // a saved strategy is looked up in the lists folder this terminal runs with, so the worker (which has no say in where that is) reads no file of its own
+    let request = if request.saved.is_some() {
+        let document = match state.lists.get(STRATEGIES) {
+            Ok(text) => Some(text),
+            Err(LayoutError::Missing) => None,
+            Err(_) => return analyse_error_response(crate::analyse_worker::AnalyseError::BadRequest("the saved strategies could not be read")),
+        };
+        match crate::analyse_worker::resolve_saved(request, document.as_deref()) {
+            Ok(request) => request,
+            Err(e) => return analyse_error_response(e),
+        }
+    } else {
+        request
+    };
+    match state.analyse.backtest(request).await {
         Ok(view) => Json(view).into_response(),
         Err(e) => analyse_error_response(e),
     }
@@ -1353,7 +1377,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/pyind/run", axum::routing::post(pyind_run).layer(axum::extract::DefaultBodyLimit::max(crate::pyind::MAX_BODY + 64 * 1024)))
         .route("/api/drawings/:symbol", get(drawings_get).put(drawings_put))
         .route("/api/analyse", axum::routing::post(api_analyse))
-        .route("/api/backtest", axum::routing::post(api_backtest))
+        .route("/api/backtest", axum::routing::post(api_backtest).layer(axum::extract::DefaultBodyLimit::max(crate::analyse_worker::MAX_STRATEGY_BYTES + 16 * 1024)))
         .route("/api/work", get(api_work))
         .route("/api/work/resolve", axum::routing::post(api_work_resolve))
         .route("/api/fund-status", get(api_fund_status))
@@ -2453,6 +2477,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn all_failing_backtest_symbols_are_a_422_that_names_every_one() {
+        use crate::analyse_worker::AnalyseError;
+        use axum::body::to_bytes;
+        let body = |r: Response| async move { (r.status(), serde_json::from_slice::<serde_json::Value>(&to_bytes(r.into_body(), 1 << 20).await.unwrap()).unwrap()) };
+        let rows: Vec<(String, String)> = (0..10).map(|n| (format!("S{n}"), format!("reason {n}"))).collect();
+        let (status, v) = body(analyse_error_response(AnalyseError::BacktestFailed(rows))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let listed: Vec<(&str, &str)> = v["symbols"].as_array().unwrap().iter().map(|r| (r["symbol"].as_str().unwrap(), r["error"].as_str().unwrap())).collect();
+        assert_eq!(listed.len(), 10);
+        assert_eq!(listed[9], ("S9", "reason 9"));
+        assert!(v["error"].as_str().unwrap().contains("symbols"));
+    }
+
+    #[tokio::test]
     async fn the_work_status_says_what_kind_of_work_each_job_was_and_totals_each_kind() {
         let (port, _state, stop) = start().await;
         let origin = format!("http://127.0.0.1:{port}");
@@ -2706,6 +2744,56 @@ for line in sys.stdin:
         assert_eq!(r.status(), 403);
         assert_eq!(r.text().await.unwrap(), "", "the Origin refusal, not the token's");
         assert_eq!(post().header("Sec-Fetch-Site", "cross-site").send().await.unwrap().status(), 403);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_saved_strategy_is_looked_up_in_the_lists_folder_the_terminal_runs_with() {
+        let (port, state, stop) = start().await;
+        let url = format!("http://127.0.0.1:{port}/api/backtest");
+        let origin = format!("http://127.0.0.1:{port}");
+        let ask = |name: &str| with_token(reqwest::Client::new().post(&url)).header("Origin", &origin).json(&serde_json::json!({"symbols": ["SBIN"], "saved": name})).send();
+        let said = |r: reqwest::Response| async move { (r.status(), r.json::<serde_json::Value>().await.unwrap_or_default()["error"].as_str().unwrap_or("").to_string()) };
+        let (status, error) = said(ask("Mine").await.unwrap()).await;
+        assert_eq!(status, 400, "{error}");
+        assert!(error.contains("no saved strategy"), "this terminal's folder has none, whatever any other folder holds: {error}");
+        state.lists.put(STRATEGIES, br#"{"version":1,"strategies":[{"name":"Typed","form":{"entry":"close > 1"}},{"name":"Mine","form":{},"tree":{"name":"Mine"}}]}"#).unwrap();
+        let (status, error) = said(ask("typed").await.unwrap()).await;
+        assert_eq!(status, 400);
+        assert!(error.contains("no strategy tree"), "{error}");
+        let (status, error) = said(ask("mine").await.unwrap()).await;
+        assert_ne!(status, 400, "a saved strategy of this folder reaches the worker (which here cannot start): {error}");
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn the_backtest_route_still_needs_the_launch_token() {
+        let (port, _state, stop) = start().await;
+        let url = format!("http://127.0.0.1:{port}/api/backtest");
+        let origin = format!("http://127.0.0.1:{port}");
+        let dated = serde_json::json!({"symbols": ["SBIN", "TCS"], "from": "2019-01-01", "to": "2023-12-31"});
+        // no token (or a wrong one): 403 before the body is looked at, so a bad body and a good one are refused alike
+        for body in [dated.clone(), serde_json::json!({"symbols": ["a;b"], "from": "nonsense"})] {
+            let plain = reqwest::Client::new().post(&url).header("Origin", &origin).json(&body).send().await.unwrap();
+            assert_eq!(plain.status(), 403);
+            assert_eq!(plain.json::<serde_json::Value>().await.unwrap()["code"], "token");
+            let wrong = reqwest::Client::new().post(&url).header("Origin", &origin).header(TOKEN_HEADER, "f".repeat(64)).json(&body).send().await.unwrap();
+            assert_eq!(wrong.status(), 403);
+        }
+        // with the token a refused body is 400 with its reason, before the worker is asked; a good one reaches the worker (here one that cannot start: 502)
+        let ask = |body: serde_json::Value| with_token(reqwest::Client::new().post(&url)).header("Origin", &origin).json(&body).send();
+        let bad = ask(serde_json::json!({"symbols": ["SBIN"], "from": "2024-02-01", "to": "2024-01-01"})).await.unwrap();
+        assert_eq!(bad.status(), 400);
+        assert_eq!(bad.json::<serde_json::Value>().await.unwrap(), serde_json::json!({"error": "the start date is after the end date"}));
+        assert_eq!(ask(serde_json::json!({"symbols": ["a;b"]})).await.unwrap().status(), 400);
+        for wrong in [serde_json::json!({"symbols": "SBIN"}), serde_json::json!({"symbol": "SBIN", "from": 20240101}), serde_json::json!([1])] {
+            let r = ask(wrong.clone()).await.unwrap();
+            assert_eq!(r.status(), 400, "{wrong}");
+            assert!(r.json::<serde_json::Value>().await.unwrap()["error"].as_str().unwrap().contains("JSON"), "{wrong}"); // a reason in the usual shape, not a plain-text rejection
+        }
+        let huge = serde_json::json!({"symbol": "SBIN", "strategy": {"name": "x".repeat(200_000)}});
+        assert_eq!(ask(huge).await.unwrap().status(), 413, "the route's own body limit, not the framework's 2 MB");
+        assert_eq!(ask(dated).await.unwrap().status(), 502);
         stop.cancel();
     }
 

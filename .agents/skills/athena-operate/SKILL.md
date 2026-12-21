@@ -12,7 +12,7 @@ Athena is a free-data research desk and terminal for NSE stocks. It is research 
 | The user wants | Run | Needs |
 |---|---|---|
 | A full analysis of one stock | `python -m athena.cli SBIN` | A model key; this calls a model |
-| A backtest of rules or strategies on one stock | `python -m athena.backtest SBIN --preset <name> --years 5` | Network for prices; no model, no key |
+| A backtest of rules or strategies on one or more stocks, over all the history or between dates (see the `athena-backtest` skill) | `athena backtest SBIN TCS --from 2019-01-01 --to 2023-12-31 --preset golden_cross` (one stock: `python -m athena.backtest SBIN --preset <name> --years 5`) | Network for prices; no model, no key |
 | The rules, presets and options a backtest accepts | `python -m athena.backtest --help` | Nothing |
 | The background data jobs and when each last ran | `python -m athena.ops.supervisor --list` | Nothing; read-only |
 | Jobs and data gates checked | `python -m athena.ops check` | Nothing; read-only |

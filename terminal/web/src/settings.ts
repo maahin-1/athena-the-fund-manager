@@ -29,6 +29,8 @@ export interface AgentRow {
 export interface ModelsStatus {
   providers: ProviderRow[];
   order: string[];
+  /** Whether an order is saved. When false, `order` is the router's built-in order and a save sends none. */
+  orderSaved: boolean;
   agents: AgentRow[];
   warning: string | null;
   judgeOtherFamily: boolean;
@@ -63,6 +65,7 @@ export function readStatus(body: unknown): ModelsStatus | null {
   return {
     providers,
     order: body.order.filter((n): n is string => typeof n === 'string'),
+    orderSaved: body.order_saved === true,
     agents,
     warning: text(body.warning),
     judgeOtherFamily: body.judge_other_family === true,
