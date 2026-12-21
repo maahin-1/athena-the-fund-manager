@@ -25,19 +25,16 @@ from athena.contracts import AthenaError
 MAX_QUERY = 60
 
 
-def backtest_json(view: Any) -> dict[str, Any]:
-    """A `BacktestView` as plain data. The plotting figure stays behind; the page draws the `curve` itself."""
+def backtest_json(report: Any) -> dict[str, Any]:
+    """The first symbol of a `BacktestReport` in the shape the page reads: its tables and curves, without the plotting figure. The report's own
+    JSON (`request.report_json`) is what the page moves to when it takes several symbols."""
+    from athena.backtest.request import report_json
+
+    symbol = report_json(report)["symbols"][0]
+    keys = ("rule", "description", "rows", "facts", "blinded_identical", "curve")
     return {
-        "identifier": view.identifier,
-        "assumptions": view.assumptions,
-        "notes": list(view.notes),
-        "panels": [
-            {
-                "rule": p.rule, "description": p.description, "rows": [list(r) for r in p.rows], "facts": list(p.facts),
-                "blinded_identical": p.blinded_identical, "curve": dataclasses.asdict(p.curve) if p.curve else None,
-            }
-            for p in view.panels
-        ],
+        "identifier": symbol["identifier"], "assumptions": symbol["assumptions"], "notes": symbol["notes"],
+        "panels": [{key: panel[key] for key in keys} for panel in symbol["panels"]],
     }
 
 
@@ -53,16 +50,16 @@ def handle(service: Any, request: dict[str, Any]) -> dict[str, Any]:
             view = service.view(query, None, bool(request.get("relatives")))
             reply.update(ok=True, result=dataclasses.asdict(view))
         elif op == "backtest":
+            from athena.backtest.request import parse_request
+
             symbol = str(request.get("symbol", "")).strip()
             if not symbol or len(symbol) > MAX_QUERY:
                 raise ValueError(f"the symbol must be 1 to {MAX_QUERY} characters")
-            rules = None
-            if request.get("strategy") is not None:  # the user's own strategy, as the tree the formula language writes; validated here, whatever the page checked
-                from athena.strategies.compile import strategy_rule
-                from athena.strategies.parse import parse_strategy
-
-                rules = [strategy_rule(parse_strategy(request["strategy"]))]
-            reply.update(ok=True, result=backtest_json(service.backtest(symbol, rules)))
+            # the user's own strategy arrives as the tree the formula language writes; parse_request validates it, whatever the page checked
+            report = service.backtest(parse_request({"symbol": symbol, "strategy": request.get("strategy")}))
+            if not report.ok:
+                raise ValueError(report.symbols[0].error if report.symbols else "the backtest did not run")
+            reply.update(ok=True, result=backtest_json(report))
         else:
             raise ValueError(f"unknown operation {op!r}")
     except (AthenaError, ValueError) as exc:  # the project's own messages are written to be shown

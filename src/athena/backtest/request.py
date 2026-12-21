@@ -249,10 +249,12 @@ def run_request(
     *,
     deadline: float | None = None,
     now: Callable[[], float] = time.monotonic,
+    rules: Sequence[str | SeriesRule] | None = None,
 ) -> BacktestReport:
     """Run the request symbol by symbol, in order. A symbol that fails keeps its (redacted) reason and the others still run. No new symbol is
-    started once `now()` has reached `deadline`; those left are listed as not run."""
-    rules = rules_for(request)
+    started once `now()` has reached `deadline`; those left are listed as not run. `rules`, when given, replaces the request's own choice (the
+    old Streamlit page builds rule objects, not trees)."""
+    rules = rules_for(request) if rules is None else list(rules)
     reports: list[SymbolReport] = []
     not_run: list[str] = []
     for query in request.symbols:

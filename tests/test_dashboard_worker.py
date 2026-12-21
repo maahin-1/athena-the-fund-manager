@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 from dash_fakes import trend_runs
 
-from athena.dashboard.backtest_view import build_backtest_view
+from athena.backtest.request import BacktestReport, SymbolReport
 from athena.dashboard.worker import MAX_QUERY, handle, serve
 
 
@@ -51,10 +51,16 @@ def test_an_empty_or_long_query_is_refused_before_the_service_is_asked():
     assert service.calls == []
 
 
+def a_report(request, assumptions="assumed costs"):
+    """What the service answers for a request: the trend and persona runs of the shared fake, as the symbol's report."""
+    symbol = request.symbols[0]
+    return BacktestReport(request, (SymbolReport(symbol, symbol, None, None, tuple(trend_runs()), ("a note",), assumptions),), (), ())
+
+
 def test_a_backtest_request_returns_the_tables_and_the_curves_without_the_plotting_figure():
     class Service(FakeService):
-        def backtest(self, symbol, rules=None):
-            return build_backtest_view(symbol, list(trend_runs()), "assumed costs", ("a note",))
+        def backtest(self, request, deadline=None):
+            return a_report(request)
 
     reply = handle(Service(), {"id": 4, "op": "backtest", "symbol": "SBIN"})
     assert reply["ok"] and json.dumps(reply)  # plain data all the way down
@@ -70,24 +76,24 @@ def test_a_backtest_request_with_a_strategy_runs_that_strategy_and_nothing_else(
     seen = {}
 
     class Service(FakeService):
-        def backtest(self, symbol, rules=None):
-            seen["rules"] = rules
-            return build_backtest_view(symbol, list(trend_runs()), "assumed costs")
+        def backtest(self, request, deadline=None):
+            seen["request"] = request
+            return a_report(request)
 
     strategy = {"version": 1, "name": "My cross", "entry": {"op": "crosses_above", "left": {"ind": "sma", "params": {"length": 20}}, "right": {"ind": "sma", "params": {"length": 50}}},
                 "exit": {"op": "crosses_below", "left": {"ind": "sma", "params": {"length": 20}}, "right": {"ind": "sma", "params": {"length": 50}}}, "stop_atr": 2}
     reply = handle(Service(), {"id": 6, "op": "backtest", "symbol": "SBIN", "strategy": strategy})
     assert reply["ok"]
-    (rule,) = seen["rules"]
-    assert rule.name == "My cross" and "crosses above" in rule.description.lower()
+    (strategy,) = seen["request"].strategies
+    assert strategy.name == "My cross" and seen["request"].symbols == ("SBIN",) and seen["request"].presets == ()
 
 
 def test_a_strategy_that_is_not_valid_is_refused_with_the_engines_own_words_and_nothing_runs():
     ran = []
 
     class Service(FakeService):
-        def backtest(self, symbol, rules=None):
-            ran.append(rules)
+        def backtest(self, request, deadline=None):
+            ran.append(request)
 
     bad = {"version": 1, "name": "x", "entry": {"op": "gt", "left": {"price": "close"}, "right": {"ind": "nonsense"}}, "exit": {"op": "gt", "left": {"price": "close"}, "right": {"const": 1}}}
     reply = handle(Service(), {"id": 7, "op": "backtest", "symbol": "SBIN", "strategy": bad})

@@ -4,7 +4,7 @@ import argparse
 import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date
 
 from athena.adapters.prices import JugaadPriceAdapter, YahooPriceAdapter, ohlcv_chain
 from athena.backtest.blinding import blind_bars
@@ -13,13 +13,10 @@ from athena.backtest.rules import RULES, Rule, SeriesRule
 from athena.backtest.summary import Summary, format_summary, summarize
 from athena.clock import utc_now
 from athena.contracts import AthenaError, Bar
-from athena.dashboard.risk import refresh_risk_data, risk_world_from_store
 from athena.loaders.nse_holidays import DATASET as HOLIDAY_DATASET
 from athena.loaders.nse_holidays import NseHolidayLoader, load_calendar
 from athena.loaders.nse_masters import EQUITY_DATASET, ETF_DATASET, NseMasterLoader
 from athena.metrics.series import Series
-from athena.orchestrator.builders import history_fetcher
-from athena.price_integrity.history import CheckedHistory
 from athena.price_integrity.live import live_price_checks
 from athena.resolver import CLI_SHOWN, Ambiguity, InstrumentIndex, InstrumentResolver, more_candidates_line
 from athena.store import DataStore
@@ -46,8 +43,11 @@ class BacktestWorld:
 
 
 def live_world(years: int = BACKTEST_YEARS) -> BacktestWorld:
-    """Real sources: NSE master lists and holidays, jugaad-data then Yahoo prices, NIFTY 50 and overnight-rate series.
-    No language model and no API key is involved."""
+    """Real sources: NSE master lists and holidays, jugaad-data then Yahoo prices, NIFTY 50 and overnight-rate series. No language model and no
+    API key is involved. The world is built by `athena.backtest.world.build_world`, the same function the dashboard uses."""
+    from athena.backtest.world import build_world
+    from athena.warehouse.warehouse import DEFAULT_PATH as DEFAULT_WAREHOUSE
+
     store = DataStore()
     loader = NseMasterLoader(store)
     loader.refresh(EQUITY_DATASET)
@@ -57,11 +57,8 @@ def live_world(years: int = BACKTEST_YEARS) -> BacktestWorld:
     calendar = load_calendar(store, holiday_years) if holiday_years else TradingCalendar(frozenset())
     resolver = InstrumentResolver(InstrumentIndex.from_store(store, calendar=calendar), confirm_related=True, symbol_changes=SymbolChanges())
     chain = ohlcv_chain([JugaadPriceAdapter(), YahooPriceAdapter()], calendar)
-    refresh_risk_data(store, since=ist_date(utc_now()) - timedelta(days=365 * years))
-    market = risk_world_from_store(store)
     events, actions = live_price_checks()
-    history = CheckedHistory(history_fetcher(chain, days=365 * years), events, actions)
-    return BacktestWorld(resolver, history, market.rate, market.price_index, history.notes)
+    return build_world(store, resolver, chain, events, actions, DEFAULT_WAREHOUSE, years=years)
 
 
 @dataclass(frozen=True)
