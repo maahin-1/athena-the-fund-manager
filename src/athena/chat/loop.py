@@ -15,13 +15,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
-from athena.agent import schema, t_trade, tools
+from athena.agent import paths, schema, t_trade, tools
 from athena.agent.envelope import dumps, fail
 from athena.chat import history, policy, protocol
 from athena.chat.history import CHAT_DIR, ChatSettings, Entry, Pending
 from athena.contracts import AthenaError
-from athena.llm.budget import BudgetExceeded, BudgetUnavailable, Meter
-from athena.llm.router import ChatClient, build_router
+from athena.llm.agent_client import AGENTS
+from athena.llm.budget import BUDGET_PATH, USAGE_PATH, BudgetExceeded, BudgetUnavailable, Meter
+from athena.llm.router import HEALTH_PATH, ChatClient, build_router
 
 Emit = Callable[[dict], None]
 
@@ -76,10 +77,16 @@ class _LazyChat:
         self._settings = settings
         self._client: ChatClient | None = None
 
+    @property
+    def last_source(self) -> str:
+        return str(getattr(self._client, "last_source", ""))
+
     def complete(self, system: str, user: str) -> str:
         if self._client is None:
             try:
-                router = build_router(meter=Meter(), cache=None, private=self._settings.broker_tools,
+                # absolute: the ceiling, the ledger and the health list must not depend on the directory the job started in
+                meter = Meter(usage_path=paths.ROOT / USAGE_PATH, budget_path=paths.ROOT / BUDGET_PATH)
+                router = build_router(meter=meter, cache=None, health_path=paths.ROOT / HEALTH_PATH, private=self._settings.broker_tools,
                                       allow_free_private=self._settings.allow_free_private)
                 self._client = router.client_for("chat")
             except AthenaError as exc:
@@ -101,15 +108,17 @@ class _Turn:
             self.entries = entries
         else:  # not routed as private: nothing a broker tool returned, or a reply made from it, is sent again
             self.entries = [entry for entry in entries if entry.role == "user" or not entry.private]
-        self.private = settings.broker_tools and any(entry.private for entry in entries)
+        self.private = any(entry.private for entry in self.entries)  # the model is shown broker data, so what it says may repeat it
         # a rating anywhere in what the model is shown can be repeated, so the reply carries the notice
         self.disclaimer = any(entry.disclaimer for entry in self.entries)
         self.steps = 0
         self.notes: list[str] = []  # said under whatever reply ends the turn
 
     def add(self, role: str, text: str, **fields: object) -> None:
-        entry = history.cleaned(Entry(at=self.now().isoformat(), role=role, text=text,  # type: ignore[arg-type]
-                                      private=self.private and role != "user", **fields))
+        # privacy belongs to the data, not to the switch: any call that names a broker tool holds order or account fields
+        private = role != "user" and (self.private or _is_broker(fields.get("tool")))
+        entry = history.cleaned(Entry(at=self.now().isoformat(), role=role, text=text, private=private, **fields))  # type: ignore[arg-type]
+        self.private = self.private or private
         history.append(entry, self.root)
         self.entries.append(entry)
 
@@ -141,9 +150,11 @@ class _Turn:
         if rated:  # first, so that a long result that is cut for the model keeps it
             result = {"disclaimer": result["disclaimer"], **result}
             self.disclaimer = True
-        rule = policy.RULES.get(name)
-        if self.settings.broker_tools and rule is not None and (rule.broker or name == "trade_confirm"):
-            self.private = True
+        if name == "trade_preview":  # the token never leaves the call, however the answer is shaped
+            result, found = _without_token(result)
+            secret = secret or found
+        elif name == "research":
+            result = _research_for_the_model(result)
         text = dumps(result)
         if secret:
             text = text.replace(secret, TOKEN_KEPT)
@@ -151,18 +162,12 @@ class _Turn:
 
     def preview(self, args: dict, result: dict, steps_left: int) -> TurnResult | None:
         """``trade_preview``: the token leaves the answer here. In paper mode an order that passed becomes a card."""
+        result, token = _without_token(result)
+        self.record("trade_preview", args, result, secret=token)
         data = result.get("data")
         if not isinstance(data, dict):
-            self.record("trade_preview", args, result)
             return None
-        data = dict(data)
-        token = data.pop("token", None)
-        token = token if isinstance(token, str) and token else None
-        lines = [str(line) for line in data.get("lines") or []]
-        if token:
-            lines = [TOKEN_KEPT if token in line else line for line in lines]
-        data["lines"] = lines
-        self.record("trade_preview", args, {**result, "data": data}, secret=token)
+        lines = [str(line) for line in data["lines"]] if isinstance(data.get("lines"), list) else []
         if data.get("mode") == t_trade.LIVE_MODE and t_trade.CONFIRM_AT_CONSOLE not in self.notes:
             self.notes.append(t_trade.CONFIRM_AT_CONSOLE)
         if not (token and data.get("mode") == t_trade.PAPER_MODE and data.get("ok_to_send") is True):
@@ -182,6 +187,7 @@ class _Turn:
         while self.steps < budget:
             try:
                 answer = self.llm.complete(system, protocol.build_user(self.entries))
+                banner = str(getattr(self.llm, "last_source", "")).split(":", 1)[0] in AGENTS  # only a coding agent prints status lines
             except (BudgetExceeded, BudgetUnavailable):
                 return self.done(done + CEILING, "ceiling")
             except _NoModel:
@@ -189,7 +195,7 @@ class _Turn:
             except AthenaError:
                 return self.done(done + NO_ANSWER, "error")
             self.steps += 1
-            step = protocol.parse_step(answer)
+            step = protocol.parse_step(answer, banner)
             if isinstance(step, protocol.Reply):
                 self.step(used + self.steps, None, "")
                 return self.done(step.text)
@@ -208,6 +214,54 @@ class _Turn:
             else:
                 self.record(name, args, self.call(name, args))
         return self.done(done + STEP_LIMIT, "steps")
+
+
+def _is_broker(name: object) -> bool:
+    """Does a call of this tool hold account or order fields."""
+    rule = policy.RULES.get(name) if isinstance(name, str) else None
+    return name == "trade_confirm" or (rule is not None and rule.broker)
+
+
+def _without_token(result: dict) -> tuple[dict, str | None]:
+    """``result`` with every ``token`` key gone and every text that held the token replaced; and the token."""
+    found: list[str] = []
+
+    def collect(value: object) -> None:
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if isinstance(key, str) and key.lower() == "token" and isinstance(item, str) and item:
+                    found.append(item)
+                collect(item)
+        elif isinstance(value, list):
+            for item in value:
+                collect(item)
+
+    def strip(value: object) -> object:
+        if isinstance(value, dict):
+            return {key: strip(item) for key, item in value.items() if not (isinstance(key, str) and key.lower() == "token")}
+        if isinstance(value, list):
+            return [strip(item) for item in value]
+        if isinstance(value, str) and any(token in value for token in found):
+            return TOKEN_KEPT
+        return value
+
+    collect(result)
+    return strip(result), (found[0] if found else None)  # type: ignore[return-value]
+
+
+def _research_for_the_model(result: dict) -> dict:
+    """The verdict and the valuation first, then the rest; the long statements are left to the ``fundamentals`` tool, so the
+    verdict (the last part of the answer) is not cut off."""
+    data = result.get("data")
+    if result.get("ok") is not True or not isinstance(data, dict):
+        return result
+    parts = {name: data[name] for name in ("verdict", "valuation") if name in data}
+    parts.update({name: part for name, part in data.items() if name not in parts and name != "fundamentals"})
+    if "fundamentals" in data:
+        part = data["fundamentals"]
+        failed = isinstance(part, dict) and "error" in part
+        parts["fundamentals"] = part if failed else {"left_out": "the statements are long; call the fundamentals tool for them"}
+    return {**result, "data": parts}
 
 
 def _argument_lines(args: dict) -> list[str]:
@@ -242,6 +296,8 @@ def run_confirmed(action_id: str, decision: Literal["run", "dismiss"], *, llm: C
         refused = None if allowed else fail("broker tools are switched off, so no order was placed", "switch them on and preview again")
     else:
         refused = turn.refusal(name, card.args)
+        if refused is None and not policy.needs_confirm(name, card.args):  # a card exists because a click was needed
+            refused = fail(f"{name} does not need a card, so it is not run from one", "ask again")
     if refused is not None:
         turn.record(name, card.args, refused)
         return turn.done(str(refused["error"]), "error")

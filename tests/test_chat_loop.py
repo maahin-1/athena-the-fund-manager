@@ -176,10 +176,103 @@ def test_a_hand_edited_card_cannot_run_what_the_chat_does_not_offer(chat, tool, 
     history.save_pending(Pending("0123456789abcdef", "tool", tool, args, 99, NOW.isoformat()), chat.root)
     call = FakeCall()
 
-    result = chat.click("0123456789abcdef", FakeLLM(say("status")), call)
+    result = chat.click("0123456789abcdef", FakeLLM(reply("x")), call)
 
-    assert [name for name, _ in call.made if name != "status"] == []
-    assert result.steps <= protocol.MAX_STEPS
+    assert call.made == []
+    assert result.steps == 0 and result.stopped == "error"
+
+
+@pytest.mark.parametrize("tool,args", [("research", {"symbol": "SBIN"}), ("status", {}), ("verdict", {"symbol": "SBIN"}),
+                                       ("verdict", {"symbol": "SBIN", "fresh": False})])
+def test_a_stored_card_may_only_name_a_call_that_needs_a_click(chat, tool, args):
+    """A card is a promise that a click was needed: a tool that runs without one is not run from a card."""
+    history.save_pending(Pending("0123456789abcdef", "tool", tool, args, 99, NOW.isoformat()), chat.root)
+    call = FakeCall()
+
+    result = chat.click("0123456789abcdef", FakeLLM(reply("x")), call)
+
+    assert call.made == [] and result.stopped == "error"
+
+
+def test_a_fresh_verdict_card_runs(chat):
+    first = chat.send("go", FakeLLM(say("verdict", symbol="SBIN", fresh=True)))
+    call = FakeCall()
+
+    chat.click(first.card.id, FakeLLM(reply("done")), call)
+
+    assert call.made == [("verdict", {"symbol": "SBIN", "fresh": True})]
+
+
+def test_a_preview_result_is_token_stripped_whatever_its_shape(chat):
+    odd = {"ok": True, "data": {"ok_to_send": True, "token": TOKEN, "mode": "paper", "lines": "not a list", "more": {"token": TOKEN, "n": [TOKEN]}},
+           "as_of": "x"}
+    llm = FakeLLM(say("trade_preview", **ORDER), reply("done"))
+
+    chat.send("buy", llm, FakeCall(trade_preview=odd), broker_tools=True)
+
+    assert TOKEN not in everything_seen(chat, llm).replace(chat.files("pending.json"), "")
+    assert TOKEN not in chat.files()
+
+
+def test_broker_data_stays_private_after_the_switch_goes_off_before_a_click(chat):
+    """Privacy belongs to the data: a refused click on a card made with broker tools on still holds the order's fields."""
+    order = {**ORDER, "price": 812.35, "reason": "private-reason-xyz"}
+    first = chat.send("buy it", FakeLLM(say("trade_preview", **order)), FakeCall(trade_preview=preview()), broker_tools=True)
+    chat.click(first.card.id, FakeLLM(reply("x")), FakeCall(), broker_tools=False)  # refused: the switch is off now
+
+    ordinary = FakeLLM(reply("ok"))
+    chat.send("anything new?", ordinary)
+
+    seen = ordinary.sent[0][1]
+    for field in ("812.35", "private-reason-xyz", "BUY 5 SBIN", "trade_confirm", "trade_preview"):
+        assert field not in seen, field
+    assert "anything new?" in seen
+
+
+def test_a_refusal_of_a_broker_tool_with_the_switch_off_is_private_too(chat):
+    chat.send("go", FakeLLM(say("trade_preview", **{**ORDER, "reason": "private-reason-xyz"}), reply("no")))
+    ordinary = FakeLLM(reply("ok"))
+    chat.send("next", ordinary)
+
+    assert "private-reason-xyz" not in ordinary.sent[0][1]
+
+
+def test_research_reaches_the_model_with_the_verdict_first_and_the_bulk_left_out(chat):
+    bulky = {"ok": True, "data": {"fundamentals": {"quarters": ["q" * 50] * 200}, "valuation": {"base": 640},
+                                  "verdict": {"rating": "HOLD-RATING-7"}}, "as_of": "x", "disclaimer": NOTICE}
+    assert len(json.dumps(bulky["data"]["fundamentals"])) > protocol.RESULT_CHARS
+    llm = FakeLLM(say("research", symbol="SBIN"), reply("ok"))
+
+    chat.send("SBIN?", llm, FakeCall(research=bulky))
+
+    shown = llm.sent[1][1]
+    assert "HOLD-RATING-7" in shown and "640" in shown and "q" * 50 not in shown
+    assert shown.index("HOLD-RATING-7") < shown.index("fundamentals")
+    assert "fundamentals tool" in shown  # said where the rest is
+
+
+def test_a_failed_research_part_keeps_its_error(chat):
+    parts = {"ok": True, "data": {"fundamentals": {"error": "no data yet"}, "verdict": {"rating": "R1"}}, "as_of": "x"}
+    llm = FakeLLM(say("research", symbol="SBIN"), reply("ok"))
+
+    chat.send("SBIN?", llm, FakeCall(research=parts))
+
+    assert "no data yet" in llm.sent[1][1] and "R1" in llm.sent[1][1]
+
+
+def test_the_meter_and_the_router_use_absolute_paths_whatever_the_working_directory(tmp_path, monkeypatch):
+    from athena.agent import paths
+
+    built = {}
+    monkeypatch.setattr(loop, "build_router", lambda **options: built.update(options) or type("R", (), {"client_for": lambda s, r: FakeLLM(reply("x"))})())
+    monkeypatch.chdir(tmp_path)
+
+    loop.chat_llm(ChatSettings()).complete("s", "u")
+
+    meter = built["meter"]
+    for path in (meter._usage, meter._budget, built["health_path"]):
+        assert path.is_absolute() and paths.ROOT in path.parents, path
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_the_loop_stops_after_eight_steps(chat):

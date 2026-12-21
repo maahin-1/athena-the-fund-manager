@@ -6,6 +6,9 @@ show: nothing in free text runs a tool.
 
 The conversation is sent as one JSON object per line, so a headline or a filing inside a tool result cannot pose as a
 turn of its own.
+
+What the model is shown of a tool result is cut to ``RESULT_CHARS``, so the text of a long result in the prompt (and in the
+day file, which keeps up to the redaction limit) can be truncated JSON: it is read by the model, never parsed.
 """
 from __future__ import annotations
 
@@ -81,10 +84,12 @@ def _step(found: dict[str, Any]) -> Reply | Call | None:
     return Call(name, args, " ".join(say.split())[:SAY_CHARS] if isinstance(say, str) else "")
 
 
-def parse_step(text: str) -> Reply | Call:
-    """The step in ``text``. At most one line before and one after the object is passed over; never raises."""
+def parse_step(text: str, banner: bool = False) -> Reply | Call:
+    """The step in ``text``, bare or in a fenced block. With ``banner`` (the reply came from a coding agent, which prints
+    status lines around its answer) one line before and one after the object are passed over too; an API model's prose
+    around an object is prose. Never raises."""
     lines = text.strip().split("\n")
-    for head, tail in ((0, 0), (1, 0), (0, 1), (1, 1)):
+    for head, tail in ((0, 0), (1, 0), (0, 1), (1, 1)) if banner else ((0, 0),):
         if head + tail >= len(lines):
             continue
         dropped = [*lines[:head], *lines[len(lines) - tail:]]

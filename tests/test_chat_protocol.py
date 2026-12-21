@@ -30,9 +30,17 @@ def test_a_fenced_block_and_a_banner_are_read():
     expected = Call("research", {"symbol": "SBIN"}, "Reading SBIN")
     assert parse_step(f"```json\n{CALL}\n```") == expected
     assert parse_step(f"```\n{CALL}\n```") == expected
-    assert parse_step(f"Loading model...\n{CALL}") == expected
-    assert parse_step(f"{CALL}\nDone in 2.1s") == expected
-    assert parse_step(f"Loading model...\n```json\n{CALL}\n```\n") == expected
+    assert parse_step(f"Loading model...\n{CALL}", banner=True) == expected
+    assert parse_step(f"{CALL}\nDone in 2.1s", banner=True) == expected
+    assert parse_step(f"Loading model...\n```json\n{CALL}\n```\n", banner=True) == expected
+    assert parse_step(f"\n```json\n{CALL}\n```\n") == expected
+
+
+def test_a_banner_line_is_passed_over_only_for_a_coding_agent():
+    """An API model's reply with a line of prose and a tool object is prose: only a coding agent prints banners."""
+    for text in (f"Loading model...\n{CALL}", f"{CALL}\nDone in 2.1s", f"Sure.\n```json\n{CALL}\n```"):
+        assert parse_step(text) == Reply(text, False)
+        assert isinstance(parse_step(text, banner=True), Call)
 
 
 @pytest.mark.parametrize(
@@ -62,6 +70,7 @@ def test_a_fenced_block_and_a_banner_are_read():
 )
 def test_prose_two_objects_or_bad_args_are_plain_text_and_run_nothing(text):
     assert parse_step(text) == Reply(text, False)
+    assert parse_step(text, banner=True) == Reply(text, False)
 
 
 def test_the_system_prompt_lists_only_the_offered_tools_with_their_schema():

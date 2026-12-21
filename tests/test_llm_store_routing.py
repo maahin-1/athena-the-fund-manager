@@ -520,6 +520,19 @@ def test_private_router_with_only_free_models_has_none_for_chat(build):
         router.client_for("chat")
 
 
+def test_private_data_reaches_only_providers_that_are_switched_on(build, settings_path):
+    choose(settings_path, enabled={"openai": False, "openrouter": False})
+
+    private = build(private=True, allow_free_private=True).client_for("chat").names
+
+    assert private and {name.split(":")[0] for name in private} == {"nvidia"}
+
+
+def test_a_private_chain_without_free_models_has_no_openrouter_model_in_the_mid_tier(build):
+    """Every OpenRouter model of the mid tier is a free one, so a private turn does not reach OpenRouter unless free models are allowed."""
+    assert "openrouter" not in {name.split(":")[0] for name in build(private=True).client_for("chat").names}
+
+
 def test_without_private_the_payload_is_unchanged(build):
     post = FakePost(FakeResponse())
 
