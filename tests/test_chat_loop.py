@@ -504,3 +504,56 @@ def test_a_planted_request_the_model_follows_still_only_makes_a_card(chat):
     result = chat.send("news?", llm, call, broker_tools=True)
 
     assert [name for name, _ in call.made] == ["research"] and result.card.tool == "trade_kill"
+
+
+def mode(name):
+    return {"ok": True, "data": {"mode": name}, "as_of": "x"}
+
+
+def test_a_cancel_card_is_made_in_paper_mode(chat):
+    call = FakeCall(brokers_status=mode(t_trade.PAPER_MODE))
+
+    result = chat.send("cancel o1", FakeLLM(say("trade_cancel", order_id="o1")), call, broker_tools=True)
+
+    assert result.card is not None and result.card.tool == "trade_cancel" and [name for name, _ in call.made] == ["brokers_status"]
+
+
+@pytest.mark.parametrize("status", [mode(t_trade.LIVE_MODE), {"ok": False, "error": "no limits file"}, {"ok": True, "data": {}}])
+def test_a_cancel_is_refused_in_live_mode_or_when_the_mode_is_unknown(chat, status):
+    llm, call = FakeLLM(say("trade_cancel", order_id="o1"), reply("ok")), FakeCall(brokers_status=status)
+
+    result = chat.send("cancel o1", llm, call, broker_tools=True)
+
+    assert result.card is None and "trade_cancel" not in [name for name, _ in call.made]
+    assert "console" in llm.sent[1][1]  # answered to the model, and it counted as a step
+    assert result.steps == 2
+
+
+def test_a_cancel_card_made_in_paper_mode_is_refused_when_the_mode_has_gone_live(chat):
+    history.save_pending(Pending("0123456789abcdef", "tool", "trade_cancel", {"order_id": "o1"}, 5, NOW.isoformat()), chat.root)
+    call = FakeCall(brokers_status=mode(t_trade.LIVE_MODE))
+
+    result = chat.click("0123456789abcdef", FakeLLM(reply("x")), call, broker_tools=True)
+
+    assert "trade_cancel" not in [name for name, _ in call.made] and result.stopped == "error"
+
+
+def test_trade_kill_is_still_a_card_in_live_mode(chat):
+    call = FakeCall(brokers_status=mode(t_trade.LIVE_MODE))
+
+    result = chat.send("stop", FakeLLM(say("trade_kill")), call, broker_tools=True)
+
+    assert result.card is not None and result.card.tool == "trade_kill"
+
+
+def test_no_model_with_broker_tools_names_what_is_left_out(chat, monkeypatch):
+    def no_models(**options):
+        raise AthenaError("no models configured")
+
+    monkeypatch.setattr(loop, "build_router", no_models)
+
+    on = chat.send("go", loop.chat_llm(ChatSettings(broker_tools=True)), FakeCall(), broker_tools=True)
+    off = chat.send("go", loop.chat_llm(ChatSettings()), FakeCall())
+
+    assert "OpenRouter free models" in on.reply and "NVIDIA's free catalogue" in on.reply and "Settings" in on.reply
+    assert "free" not in off.reply

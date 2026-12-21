@@ -28,7 +28,8 @@ Emit = Callable[[dict], None]
 
 CEILING = "The monthly model ceiling is reached; see athena models status."
 NO_MODEL = "No model is set up for the chat. Add a provider key or a coding agent in Settings."
-NO_FREE_MODELS = " With broker tools on, free models are left out unless you allow them in Settings."
+NO_FREE_MODELS = " With broker tools on, OpenRouter free models and NVIDIA's free catalogue are left out unless you allow free models in Settings."
+CANCEL_AT_CONSOLE = "cancelling a real order is done at a console: the chat only works on the paper desk (live preview only)"
 NO_ANSWER = "No model answered. Check the models in Settings, or run athena models status."
 STEP_LIMIT = f"I stopped at the step limit ({protocol.MAX_STEPS} steps) before finishing. Send a message to carry on."
 NO_CARD = "That card is no longer waiting: it has run, was dismissed or has expired. Ask again."
@@ -142,7 +143,15 @@ class _Turn:
         """Why the chat will not run this call; None when it may."""
         if not policy.is_offered(name, self.settings.broker_tools):
             return fail(f"{name[:_NAME_CHARS]} is not available in the chat", "use one of the listed tools")
+        if name == "trade_cancel" and not self.paper_mode():  # live is preview only; an unreadable mode is not taken for paper. trade_kill stays: it only makes things safer
+            return fail(CANCEL_AT_CONSOLE, t_trade.CONFIRM_AT_CONSOLE)
         return schema.unknown_arguments(name, args)
+
+    def paper_mode(self) -> bool:
+        """Whether the trading mode is paper, read from ``brokers_status`` (limits only: no broker login)."""
+        status = self.call("brokers_status", {})
+        data = status.get("data") if status.get("ok") is True else None
+        return isinstance(data, dict) and data.get("mode") == t_trade.PAPER_MODE
 
     def record(self, name: str, args: dict, result: dict, secret: str | None = None) -> None:
         """Keep a tool's answer for the model and the page, without ``secret`` wherever it turns up."""

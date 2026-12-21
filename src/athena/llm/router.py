@@ -89,6 +89,8 @@ LEAD_ROLES = frozenset(("specialist", "judge", "chat"))  # interactive use: the 
 # (boolean), from openrouter.ai/docs/guides/routing/provider-selection and /guides/features/zdr, read 21 December 2026.
 PRIVATE_PREFERENCES: dict[str, Any] = {"provider": {"data_collection": "deny", "zdr": True}}
 FREE_SUFFIX = ":free"  # OpenRouter's free endpoints; a private call leaves them out unless the owner allows them
+# NVIDIA's API catalogue is a free tier too: its terms (as the compliance review read them) allow NVIDIA to use prompts and say the catalogue is for evaluation. A private call leaves it out like the free OpenRouter models.
+FREE_PROVIDERS = frozenset(("nvidia",))
 TIMEOUTS_BEFORE_SKIP = 2  # calls in a row that time out before a model is skipped
 SLOW_SKIP_SECONDS = 15 * 60
 
@@ -255,8 +257,8 @@ def build_router(
     A tier whose models the settings change keeps its cached replies apart, under its list of models.
     ``None`` for ``settings_path`` or ``keys_path`` reads no such file, and ``None`` for ``checks_path`` means no agent
     counts as checked. ``client_options`` go to the providers; of them the agent gets ``timeout`` only.
-    With ``private`` the prompts may hold broker data: OpenRouter is sent ``PRIVATE_PREFERENCES``, its free models are
-    left out unless ``allow_free_private``, and the list of unusable models is kept in a file of its own, since a model
+    With ``private`` the prompts may hold broker data: OpenRouter is sent ``PRIVATE_PREFERENCES``, its free models and NVIDIA's free
+    catalogue are left out unless ``allow_free_private``, and the list of unusable models is kept in a file of its own, since a model
     refused for the data policy is still usable for an ordinary call.
 
     Raises:
@@ -291,7 +293,7 @@ def build_router(
         clients: list[ChatClient] = []
         for provider, model in sorted(entries, key=lambda entry: rank.get(entry[0], len(rank))):  # a stable sort
             spec = PROVIDERS[provider]
-            if not keys.get(provider) or (private and not allow_free_private and model.endswith(FREE_SUFFIX)):
+            if not keys.get(provider) or (private and not allow_free_private and (model.endswith(FREE_SUFFIX) or provider in FREE_PROVIDERS)):
                 continue
             options: dict[str, Any] = dict(client_options)
             if private and provider == "openrouter":

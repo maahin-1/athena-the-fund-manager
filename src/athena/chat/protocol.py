@@ -102,7 +102,7 @@ def parse_step(text: str, banner: bool = False) -> Reply | Call:
     return Reply(text, False)
 
 
-_SYSTEM = """You are the chat of Athena, a fund manager program for Indian stocks that runs on the user's own computer.
+_SYSTEM = """You are the chat of Athena, open-source research software for Indian stocks that runs on the user's own computer.
 You answer questions about its data and run its tools for the user.
 
 Athena's ratings and figures are not investment advice and not a recommendation. When a tool result has a `disclaimer`

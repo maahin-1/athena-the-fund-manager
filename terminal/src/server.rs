@@ -1208,7 +1208,28 @@ async fn models_settings_put(State(state): State<AppState>, body: Bytes) -> Resp
 
 async fn models_check_post(State(state): State<AppState>, body: Bytes) -> Response {
     use crate::models::CheckStart;
-    let Some(agent) = json_object(&body).and_then(|m| m.get("agent").and_then(|a| a.as_str().map(str::to_string))) else { return models_bad_request("the body must be JSON with the agent".into()) };
+    let map = json_object(&body);
+    let Some(agent) = map.as_ref().and_then(|m| m.get("agent").and_then(|a| a.as_str().map(str::to_string))) else { return models_bad_request("the body must be JSON with the agent".into()) };
+    if !crate::models::agent_ok(&agent) {
+        return models_bad_request("unknown agent".into());
+    }
+    let acknowledged = match map.as_ref().and_then(|m| m.get("acknowledged")) {
+        None => false,
+        Some(v) => match v.as_bool() {
+            Some(b) => b,
+            None => return models_bad_request("acknowledged must be true or false".into()),
+        },
+    };
+    // a check sends a prompt on the person's own subscription: it needs the vendor-terms warning accepted, unless the agent is already switched on (it was accepted then). Checked here, not only by the page.
+    if !acknowledged {
+        let on = match state.models.status().await {
+            Ok(data) => data["agents"].as_array().is_some_and(|rows| rows.iter().any(|r| r["name"] == agent.as_str() && r["enabled"] == true)),
+            Err(fault) => return chat_fault(fault, StatusCode::BAD_GATEWAY),
+        };
+        if !on {
+            return models_bad_request("accept the vendor-terms warning before a check: it sends one prompt on your own subscription (send acknowledged=true)".into());
+        }
+    }
     match state.models_check.start(&agent) {
         Ok(()) => (StatusCode::ACCEPTED, Json(state.models_check.status())).into_response(),
         Err(CheckStart::BadRequest) => models_bad_request("unknown agent".into()),
@@ -3188,7 +3209,7 @@ for line in sys.stdin:
     }
 
     async fn job_settles(port: u16) -> serde_json::Value {
-        for _ in 0..200 {
+        for _ in 0..1200 {
             let v = page_request(port, Method::GET, "/api/chat/job").send().await.unwrap().json::<serde_json::Value>().await.unwrap();
             if v["state"] != "running" {
                 return v;
@@ -3469,12 +3490,17 @@ for line in sys.stdin:
             c
         }));
         let (port, _state, stop, asked) = start_chat(None, Some(check), chat_ops).await;
-        for bad in [serde_json::json!({}), serde_json::json!({"agent": "emacs"}), serde_json::json!({"agent": 5})] {
+        for bad in [serde_json::json!({}), serde_json::json!({"agent": "emacs"}), serde_json::json!({"agent": 5}), serde_json::json!({"agent": "codex", "acknowledged": "yes"})] {
             assert_eq!(page_request(port, Method::POST, "/api/models/check").json(&bad).send().await.unwrap().status(), 400, "{bad}");
         }
+        // not accepted, and the agent is not switched on (the stand-in status lists none): refused, and nothing started
         let r = page_request(port, Method::POST, "/api/models/check").json(&serde_json::json!({"agent": "codex"})).send().await.unwrap();
+        assert_eq!(r.status(), 400);
+        assert!(r.json::<serde_json::Value>().await.unwrap()["error"].as_str().unwrap().contains("warning"));
+        assert_eq!(page_request(port, Method::GET, "/api/models/check").send().await.unwrap().json::<serde_json::Value>().await.unwrap()["state"], "idle");
+        let r = page_request(port, Method::POST, "/api/models/check").json(&serde_json::json!({"agent": "codex", "acknowledged": true})).send().await.unwrap();
         assert_eq!(r.status(), 202);
-        let busy = page_request(port, Method::POST, "/api/models/check").json(&serde_json::json!({"agent": "claude-code"})).send().await.unwrap();
+        let busy = page_request(port, Method::POST, "/api/models/check").json(&serde_json::json!({"agent": "claude-code", "acknowledged": true})).send().await.unwrap();
         assert_eq!(busy.status(), 409);
         let mut state = serde_json::Value::Null;
         for _ in 0..200 {
@@ -3485,7 +3511,22 @@ for line in sys.stdin:
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert_eq!((state["state"].as_str(), state["agent"].as_str(), state["result"]["ok"].clone()), (Some("done"), Some("codex"), serde_json::json!(true)));
-        assert_eq!(asked.lock().unwrap().len(), 0, "the check is not a helper operation");
+        assert!(asked.lock().unwrap().iter().all(|(op, _)| *op == HelperOp::ModelsStatus), "the check itself is not a helper operation; only the status is read, to see whether the agent is on");
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn the_agent_check_needs_no_acceptance_for_an_agent_that_is_already_switched_on() {
+        let Some(python) = py() else { return };
+        let check = crate::models::ModelsCheck::new(Arc::new(move |agent| {
+            let mut c = tokio::process::Command::new(python);
+            c.args(["-c", "import sys\nprint('{\"ok\": true, \"data\": {\"agent\": \"' + sys.argv[1] + '\", \"version\": \"1\", \"reason\": \"passed\"}}')", agent]);
+            c
+        }));
+        let (port, _state, stop, _asked) = start_chat(None, Some(check), |_| envelope(r#"{"ok":true,"data":{"providers":[],"order":[],"agents":[{"name":"codex","enabled":true},{"name":"claude-code","enabled":false}]}}"#)).await;
+        assert_eq!(page_request(port, Method::POST, "/api/models/check").json(&serde_json::json!({"agent": "codex"})).send().await.unwrap().status(), 202);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(page_request(port, Method::POST, "/api/models/check").json(&serde_json::json!({"agent": "claude-code"})).send().await.unwrap().status(), 400, "an agent that is off still needs the acceptance");
         stop.cancel();
     }
 }

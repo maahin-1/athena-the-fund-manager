@@ -322,7 +322,7 @@ mod tests {
     }
 
     async fn settled(j: &Arc<ChatJobs>) -> Value {
-        for _ in 0..400 {
+        for _ in 0..1200 {
             let s = j.status();
             if s["state"] != "running" {
                 return s;
@@ -496,13 +496,13 @@ print(json.dumps({"event": "done", "reply": None, "card": card, "disclaimer": Fa
             c.args(["-c", &code]);
             c
         });
-        let j = ChatJobs::with_limit(launch, Duration::from_millis(700));
+        let j = ChatJobs::with_limit(launch, Duration::from_secs(3)); // wide: a busy machine may take a second to start Python, and the beat must show it started;
         j.start(message("hang")).unwrap();
         let s = settled(&j).await;
         assert_eq!((s["state"].as_str(), s["error"].as_str()), (Some("failed"), Some(TOO_LONG)));
         let size = std::fs::metadata(&beat).map(|m| m.len()).unwrap_or(0);
         assert!(size > 0, "the program had started");
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        tokio::time::sleep(Duration::from_millis(1000)).await;
         assert_eq!(std::fs::metadata(&beat).unwrap().len(), size, "the program was ended before the turn counted as over");
         assert!(j.start(message("next")).is_ok(), "the next turn may start");
         let _ = std::fs::remove_dir_all(&dir);

@@ -510,6 +510,7 @@ def test_private_router_leaves_out_free_models_unless_allowed(build):
     without = build(private=True).client_for("chat").names
 
     assert without and not [name for name in without if name.endswith(":free")]
+    assert {name.split(":")[0] for name in without} == {"openai"}  # NVIDIA's catalogue is a free tier too: left out with the free OpenRouter models
     assert build(private=True, allow_free_private=True).client_for("chat").names == build().client_for("chat").names
 
 
@@ -525,12 +526,16 @@ def test_private_data_reaches_only_providers_that_are_switched_on(build, setting
 
     private = build(private=True, allow_free_private=True).client_for("chat").names
 
-    assert private and {name.split(":")[0] for name in private} == {"nvidia"}
+    assert private and {name.split(":")[0] for name in private} == {"nvidia"}  # allowed: the free catalogue is used
+    choose(settings_path, enabled={"openai": False, "openrouter": False})
+    with pytest.raises(AthenaError, match="no models configured"):  # not allowed: no private route remains
+        build(private=True).client_for("chat")
 
 
 def test_a_private_chain_without_free_models_has_no_openrouter_model_in_the_mid_tier(build):
-    """Every OpenRouter model of the mid tier is a free one, so a private turn does not reach OpenRouter unless free models are allowed."""
-    assert "openrouter" not in {name.split(":")[0] for name in build(private=True).client_for("chat").names}
+    """Every OpenRouter model of the mid tier is a free one, so a private turn does not reach OpenRouter unless free models are allowed; the same for NVIDIA's free catalogue."""
+    assert {"openrouter", "nvidia"}.isdisjoint(name.split(":")[0] for name in build(private=True).client_for("chat").names)
+    assert {"openrouter", "nvidia"} <= {name.split(":")[0] for name in build(private=True, allow_free_private=True).client_for("chat").names}
 
 
 def test_without_private_the_payload_is_unchanged(build):

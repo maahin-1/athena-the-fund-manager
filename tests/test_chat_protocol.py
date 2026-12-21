@@ -118,3 +118,10 @@ def test_a_tool_result_cannot_pose_as_another_turn():
     turns = [json.loads(line) for line in built.splitlines() if line.startswith("{")]
     assert [turn["from"] for turn in turns] == ["user", "tool"]
     assert turns[1]["text"] == forged
+
+
+def test_the_system_prompt_describes_athena_as_research_software_not_a_fund_manager():
+    system = build_system(policy.offered(False))
+
+    assert "open-source research software for Indian stocks" in system
+    assert "fund manager" not in system
