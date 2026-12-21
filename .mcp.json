@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "athena": {
+      "command": "python",
+      "args": ["-m", "athena.agent.mcp"]
+    }
+  }
+}

@@ -1,0 +1,408 @@
+{
+ "version": 1,
+ "strategies": [
+  {
+   "name": "Golden cross agent",
+   "form": {},
+   "tree": {
+    "version": 1,
+    "name": "Golden cross agent",
+    "entry": {
+     "op": "crosses_above",
+     "left": {
+      "ind": "sma",
+      "params": {
+       "length": 50
+      },
+      "line": "value"
+     },
+     "right": {
+      "ind": "sma",
+      "params": {
+       "length": 200
+      },
+      "line": "value"
+     }
+    },
+    "exit": {
+     "op": "crosses_below",
+     "left": {
+      "ind": "sma",
+      "params": {
+       "length": 50
+      },
+      "line": "value"
+     },
+     "right": {
+      "ind": "sma",
+      "params": {
+       "length": 200
+      },
+      "line": "value"
+     }
+    }
+   },
+   "description": "Buy when the simple moving average (length 50) crosses above the simple moving average (length 200). Sell when the simple moving average (length 50) crosses below the simple moving average (length 200). No protective stop.",
+   "source": "agent"
+  },
+  {
+   "name": "Big one",
+   "form": {},
+   "tree": {
+    "version": 1,
+    "name": "Big one",
+    "entry": {
+     "all": [
+      {
+       "op": "crosses_above",
+       "left": {
+        "ind": "bbands",
+        "params": {
+         "length": 20,
+         "width": 2.0
+        },
+        "line": "lower"
+       },
+       "right": {
+        "ind": "bbands",
+        "params": {
+         "length": 30,
+         "width": 2.5
+        },
+        "line": "upper"
+       }
+      },
+      {
+       "op": "crosses_above",
+       "left": {
+        "ind": "bbands",
+        "params": {
+         "length": 21,
+         "width": 2.0
+        },
+        "line": "lower"
+       },
+       "right": {
+        "ind": "bbands",
+        "params": {
+         "length": 31,
+         "width": 2.5
+        },
+        "line": "upper"
+       }
+      },
+      {
+       "op": "crosses_above",
+       "left": {
+        "ind": "bbands",
+        "params": {
+         "length": 22,
+         "width": 2.0
+        },
+        "line": "lower"
+       },
+       "right": {
+        "ind": "bbands",
+        "params": {
+         "length": 32,
+         "width": 2.5
+        },
+        "line": "upper"
+       }
+      },
+      {
+       "op": "crosses_above",
+       "left": {
+        "ind": "bbands",
+        "params": {
+         "length": 23,
+         "width": 2.0
+        },
+        "line": "lower"
+       },
+       "right": {
+        "ind": "bbands",
+        "params": {
+         "length": 33,
+         "width": 2.5
+        },
+        "line": "upper"
+       }
+      },
+      {
+       "op": "crosses_above",
+       "left": {
+        "ind": "bbands",
+        "params": {
+         "length": 24,
+         "width": 2.0
+        },
+        "line": "lower"
+       },
+       "right": {
+        "ind": "bbands",
+        "params": {
+         "length": 34,
+         "width": 2.5
+        },
+        "line": "upper"
+       }
+      },
+      {
+       "op": "crosses_above",
+       "left": {
+        "ind": "bbands",
+        "params": {
+         "length": 25,
+         "width": 2.0
+        },
+        "line": "lower"
+       },
+       "right": {
+        "ind": "bbands",
+        "params": {
+         "length": 35,
+         "width": 2.5
+        },
+        "line": "upper"
+       }
+      },
+      {
+       "op": "crosses_above",
+       "left": {
+        "ind": "bbands",
+        "params": {
+         "length": 26,
+         "width": 2.0
+        },
+        "line": "lower"
+       },
+       "right": {
+        "ind": "bbands",
+        "params": {
+         "length": 36,
+         "width": 2.5
+        },
+        "line": "upper"
+       }
+      },
+      {
+       "op": "crosses_above",
+       "left": {
+        "ind": "bbands",
+        "params": {
+         "length": 27,
+         "width": 2.0
+        },
+        "line": "lower"
+       },
+       "right": {
+        "ind": "bbands",
+        "params": {
+         "length": 37,
+         "width": 2.5
+        },
+        "line": "upper"
+       }
+      }
+     ]
+    },
+    "exit": {
+     "all": [
+      {
+       "op": "crosses_above",
+       "left": {
+        "ind": "bbands",
+        "params": {
+         "length": 30,
+         "width": 2.0
+        },
+        "line": "lower"
+       },
+       "right": {
+        "ind": "bbands",
+        "params": {
+         "length": 40,
+         "width": 2.5
+        },
+        "line": "upper"
+       }
+      },
+      {
+       "op": "crosses_above",
+       "left": {
+        "ind": "bbands",
+        "params": {
+         "length": 31,
+         "width": 2.0
+        },
+        "line": "lower"
+       },
+       "right": {
+        "ind": "bbands",
+        "params": {
+         "length": 41,
+         "width": 2.5
+        },
+        "line": "upper"
+       }
+      },
+      {
+       "op": "crosses_above",
+       "left": {
+        "ind": "bbands",
+        "params": {
+         "length": 32,
+         "width": 2.0
+        },
+        "line": "lower"
+       },
+       "right": {
+        "ind": "bbands",
+        "params": {
+         "length": 42,
+         "width": 2.5
+        },
+        "line": "upper"
+       }
+      },
+      {
+       "op": "crosses_above",
+       "left": {
+        "ind": "bbands",
+        "params": {
+         "length": 33,
+         "width": 2.0
+        },
+        "line": "lower"
+       },
+       "right": {
+        "ind": "bbands",
+        "params": {
+         "length": 43,
+         "width": 2.5
+        },
+        "line": "upper"
+       }
+      },
+      {
+       "op": "crosses_above",
+       "left": {
+        "ind": "bbands",
+        "params": {
+         "length": 34,
+         "width": 2.0
+        },
+        "line": "lower"
+       },
+       "right": {
+        "ind": "bbands",
+        "params": {
+         "length": 44,
+         "width": 2.5
+        },
+        "line": "upper"
+       }
+      },
+      {
+       "op": "crosses_above",
+       "left": {
+        "ind": "bbands",
+        "params": {
+         "length": 35,
+         "width": 2.0
+        },
+        "line": "lower"
+       },
+       "right": {
+        "ind": "bbands",
+        "params": {
+         "length": 45,
+         "width": 2.5
+        },
+        "line": "upper"
+       }
+      },
+      {
+       "op": "crosses_above",
+       "left": {
+        "ind": "bbands",
+        "params": {
+         "length": 36,
+         "width": 2.0
+        },
+        "line": "lower"
+       },
+       "right": {
+        "ind": "bbands",
+        "params": {
+         "length": 46,
+         "width": 2.5
+        },
+        "line": "upper"
+       }
+      },
+      {
+       "op": "crosses_above",
+       "left": {
+        "ind": "bbands",
+        "params": {
+         "length": 37,
+         "width": 2.0
+        },
+        "line": "lower"
+       },
+       "right": {
+        "ind": "bbands",
+        "params": {
+         "length": 47,
+         "width": 2.5
+        },
+        "line": "upper"
+       }
+      }
+     ]
+    }
+   },
+   "description": "Buy when the Bollinger Bands (length 20, width 2) lower line crosses above the Bollinger Bands (length 30, width 2.5) upper line and the Bollinger Bands (length 21, width 2) lower line crosses above the Bollinger Bands (length 31, width 2.5) upper line and the Bollinger Bands (length 22, width 2) lower line crosses above the Bollinger Bands (length 32, width 2.5) upper line and the Bollinger Bands (length 23, width 2) lower line crosses above the Bollinger Bands (length 33, width 2.5) upper line and the Bollinger Bands (length 24, width 2) lower line crosses above the Bollinger Bands (length 34, width 2.5) upper line and the Bollinger Bands (length 25, width 2) lower line crosses above the Bollinger Bands (length 35, width 2.5) upper line and the Bollinger Bands (length 26, width 2) lower line crosses above the Bollinger Bands (length 36, width 2.5) upper line and the Bollinger Bands (length 27, width 2) lower line crosses above the Bollinger Bands (length 37, width 2.5) upper line. Sell when the Bollinger Bands (length 30, width 2) lower line crosses above the Bollinger Bands (length 40, width 2.5) upper line and the Bollinger Bands (length 31, width 2) lower line crosses above the Bollinger Bands (length 41, width 2.5) upper line and the Bollinger Bands (length 32, width 2) lower line crosses above the Bollinger Bands (length 42, width 2.5) upper line and the Bollinger Bands (length 33, width 2) lower line crosses above the Bollinger Bands (length 43, width 2.5) upper line and the Bollinger Bands (length 34, width 2) lower line crosses above the Bollinger Bands (length 44, width 2.5) upper line and the Bollinger Bands (length 35, width 2) lower line crosses above the Bollinger Bands (length 45, width 2.5) upper line and the Bollinger Bands (length 36, width 2) lower line crosses above the Bollinger Bands (length 46, width 2.5) upper line and the Bollinger Bands (length 37, width 2) lower line crosses above the Bollinger Bands (length 47, width 2.5) upper line. No…",
+   "source": "agent"
+  },
+  {
+   "name": "RSI dip",
+   "form": {},
+   "tree": {
+    "version": 1,
+    "name": "RSI dip",
+    "entry": {
+     "op": "lt",
+     "left": {
+      "ind": "rsi",
+      "params": {
+       "length": 14
+      },
+      "line": "value"
+     },
+     "right": {
+      "const": 30.0
+     }
+    },
+    "exit": {
+     "op": "gt",
+     "left": {
+      "ind": "rsi",
+      "params": {
+       "length": 14
+      },
+      "line": "value"
+     },
+     "right": {
+      "const": 55.0
+     }
+    },
+    "stop_atr": 2.0
+   },
+   "description": "Buy when the RSI (length 14) is below 30. Sell when the RSI (length 14) is above 55. Stop out if the price falls 2 x ATR below the entry fill.",
+   "source": "agent"
+  }
+ ]
+}

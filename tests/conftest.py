@@ -1,3 +1,5 @@
+import os
+
 import pytest
 
 
@@ -7,6 +9,96 @@ def pytest_addoption(parser):
 
 def pytest_configure(config):
     config.addinivalue_line("markers", "live: hits real network data sources (needs --live)")
+
+
+@pytest.fixture(autouse=True)
+def _agent_tests_never_read_settings(monkeypatch):
+    """The agent tools redact the configured key values from error text. In every test the lookup
+    they use is a fake that finds nothing, so the real settings file is never opened, whichever
+    test module reaches ``athena.agent.tools``. Only that module's own name is replaced; nothing
+    else sees the change."""
+    from athena.agent import tools
+
+    monkeypatch.setattr(tools, "read_setting", lambda name, *args, **kwargs: "", raising=False)
+    monkeypatch.setattr(tools, "_secret_cache", None, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _a_test_cannot_move_the_working_directory_for_the_next(monkeypatch):
+    """The ``athena`` command and the MCP server move to the repository root when they start. A test that runs one leaves the
+    directory it began in for the tests after it."""
+    monkeypatch.chdir(os.getcwd())
+
+
+@pytest.fixture(autouse=True)
+def _tests_never_use_the_owners_model_settings(monkeypatch):
+    """``build_router`` reads the model settings, the key store and the record of checked agents by default. In every test
+    the store sees no file in the project's ``.athena`` folder and cannot write one; temporary paths work as usual. With no
+    record, no coding agent counts as checked, so none is started."""
+    from athena.llm import store
+
+    read, write, real = store._read_object, store._write_object, store.SETTINGS_PATH.parent
+
+    def guarded_read(path):
+        return None if path.parent == real else read(path)
+
+    def guarded_write(path, data):
+        assert path.parent != real, "a test tried to write the owner's model settings, keys or agent checks"
+        write(path, data)
+
+    monkeypatch.setattr(store, "_read_object", guarded_read)
+    monkeypatch.setattr(store, "_write_object", guarded_write)
+
+
+@pytest.fixture(autouse=True)
+def _tests_never_use_the_owners_chat_folder(monkeypatch):
+    """The chat writes its history, pending cards and settings under ``.athena/chat`` by default. In every test the owner's
+    folder reads as empty and cannot be written; temporary paths work as usual."""
+    from athena.chat import history
+
+    real = history.CHAT_DIR
+
+    def owners(path):
+        return path == real or real in path.parents
+
+    def fenced(name, instead=None):
+        original = getattr(history, name)
+
+        def guarded(path, *args):
+            if owners(path):
+                assert instead is not None, "a test tried to write the owner's chat folder"
+                return instead()
+            return original(path, *args)
+
+        monkeypatch.setattr(history, name, guarded)
+
+    fenced("_read_text", instead=lambda: None)
+    fenced("_files", instead=list)
+    for writes in ("_write_text", "_remove", "_set_aside", "_locked"):
+        fenced(writes)
+
+
+@pytest.fixture(autouse=True)
+def _tests_never_use_the_owners_lists_folder(monkeypatch):
+    """The saved strategies are kept in the terminal's lists folder under ``.athena``. In every test the owner's folder reads as
+    empty and cannot be written; temporary paths work as usual."""
+    from athena.strategies import saved
+
+    real = saved.SAVED_PATH.parent
+    read, write = saved._read_text, saved._write_text
+
+    def owners(path):
+        return path == real or real in path.parents
+
+    def guarded_read(path):
+        return None if owners(path) else read(path)
+
+    def guarded_write(path, text):
+        assert not owners(path), "a test tried to write the owner's lists folder"
+        write(path, text)
+
+    monkeypatch.setattr(saved, "_read_text", guarded_read)
+    monkeypatch.setattr(saved, "_write_text", guarded_write)
 
 
 def pytest_collection_modifyitems(config, items):

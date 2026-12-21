@@ -90,6 +90,13 @@ def test_a_200_reply_carrying_a_permanent_error_body_is_not_retried():
     assert caught.value.status == 404 and not caught.value.retryable and len(post.calls) == 1
 
 
+def test_extra_body_is_merged_into_the_payload_and_nothing_else_changes():
+    plain, extra = FakePost(FakeResponse()), FakePost(FakeResponse())
+    make(plain).complete("s", "u")
+    make(extra, extra_body={"provider": {"zdr": True}}).complete("s", "u")
+    assert extra.calls[0]["json"] == {**plain.calls[0]["json"], "provider": {"zdr": True}}
+
+
 def test_a_200_reply_with_no_choices_or_not_json_is_a_retryable_provider_error():
     for body in ({"unexpected": True}, {"choices": []}, ValueError("not json")):
         with pytest.raises(ProviderError) as caught:

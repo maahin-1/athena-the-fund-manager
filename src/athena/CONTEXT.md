@@ -10,14 +10,16 @@ Analysis, valuation, backtests, data jobs, the order desk and the Streamlit dash
 | Bull/bear debate and judge | `src/athena/council/` |
 | Model providers, tiers, fallback, budget | `src/athena/llm/router.py`, `src/athena/fallback.py` |
 | Valuation (DCF, cost of capital, ranges) | `src/athena/valuation/` |
-| Backtests and rules | `src/athena/backtest/`, `src/athena/strategies/` |
+| Backtests and rules; dated and multi-symbol runs; strategies saved for the panel and the agents | `src/athena/backtest/`, `src/athena/backtest/request.py`, `src/athena/backtest/window.py`, `src/athena/strategies/saved.py` |
 | Orders, paper desk, live-order limits | `src/athena/brokers/registry.py` (brokers), `src/athena/brokers/safety.py` (limits), `src/athena/brokers/` |
 | Background data jobs and their status | `src/athena/ops/supervisor.py`, `src/athena/ops/jobs.py` |
 | Filings, statements, shareholding | `src/athena/fundamentals/`, `src/athena/pit/` |
 | Prices, corporate actions, warehouse | `src/athena/warehouse/`, `src/athena/adapters/prices.py`, `src/athena/loaders/` |
 | Saved verdicts and calibration | `src/athena/verdicts/` |
 | Streamlit dashboard | `src/athena/dashboard/` |
+| The dashboard chat (tool policy, step form, history, tool loop, one job per turn) | `src/athena/chat/policy.py`, `src/athena/chat/protocol.py`, `src/athena/chat/history.py`, `src/athena/chat/loop.py`, `src/athena/chat/job.py`, `src/athena/terminal_chat.py`, `docs/agents.md` |
 | Helper the Rust terminal starts | `src/athena/terminal_helper.py` |
+| The `athena` command and MCP server (one tool registry) | `src/athena/agent/tools.py`, `src/athena/agent/cli.py`, `src/athena/agent/mcp.py`, `docs/agents.md` |
 
 ## Do not load
 
@@ -37,3 +39,4 @@ From the repo root:
 - `python -m athena.ops check` (jobs and data gates, read-only)
 - `python -m athena.ops.supervisor --list`
 - `python -m athena.dashboard`
+- `python -m athena.agent.mcp` (the MCP server; `athena tools` lists the tools)

@@ -101,6 +101,26 @@ def num(value: float | None) -> str:
     return "n/a" if value is None else f"{value:.2f}"
 
 
+def table_rows(s: Summary) -> tuple[tuple[str, str, str], ...]:
+    """The comparison table of one run: (measure, strategy, buy and hold), as the page shows it."""
+    return (
+        ("Total return", pct(s.total_return), pct(s.benchmark_total_return)),
+        ("Yearly return", pct(s.cagr), pct(s.benchmark_cagr)),
+        ("Worst drawdown", pct(s.max_drawdown), pct(s.benchmark_max_drawdown)),
+        ("Sharpe", num(s.sharpe), num(s.benchmark_sharpe)),
+    )
+
+
+def facts(s: Summary) -> tuple[str, ...]:
+    """The two lines of facts that do not fit the table: the window and the market, then the trade statistics."""
+    return (
+        f"{s.start} to {s.end} ({s.bars} trading days); excess over buy and hold {pct(s.excess_return)}"
+        + (f"; the market (NIFTY 50) returned {pct(s.index_total_return)}" if s.index_total_return is not None else ""),
+        f"in the market {pct(s.time_in_market)} of days; {s.trades} trades ({s.stops} stopped out), win rate "
+        f"{pct(s.win_rate)}, average trade {pct(s.average_trade)}, worst trade {pct(s.worst_trade)}",
+    )
+
+
 def format_summary(summary: Summary, symbol: str = "", rule_description: str = "") -> str:
     head = f"Backtest {symbol}  rule: {summary.rule}  {summary.start} to {summary.end} ({summary.bars} trading days)"
     lines = [head]

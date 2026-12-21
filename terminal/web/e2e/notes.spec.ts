@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page } from './fixtures';
 
 const reset = async (page: Page): Promise<void> => {
   await page.goto('/');
@@ -10,6 +10,7 @@ const reset = async (page: Page): Promise<void> => {
 };
 
 async function openNotes(page: Page): Promise<void> {
+  await expect(page.locator('.dv-tab').first()).toBeVisible(); // the layout is restored after the first server reads: count only then
   if ((await page.locator('.notes').count()) === 0) await page.locator('select.add-select').selectOption('notes'); // the layout saved after the first visit already has the panel
   await expect(page.locator('.notes')).toHaveCount(1);
   await expect(page.locator('.notes')).toBeVisible();

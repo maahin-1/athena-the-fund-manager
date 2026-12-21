@@ -1,6 +1,6 @@
 import { el } from './panels/base';
 import { ForensicPanel } from './forensic';
-import { bandText, gainClass, gainText, ipoProblem, readIpo, sizeText, sourceClass, timesText, type FilingRow, type IpoDoc, type IssueRow, type ListedRow } from './ipologic';
+import { bandText, gainClass, gainText, ipoProblem, readIpo, safeLink, sizeText, sourceClass, timesText, type FilingRow, type IpoDoc, type IssueRow, type ListedRow } from './ipologic';
 
 export interface IpoHost {
   /** The user chose a listed stock: the other pages follow it. */
@@ -9,8 +9,9 @@ export interface IpoHost {
 
 const text = (tag: 'span' | 'div', cls: string, value: string): HTMLElement => el(tag, cls, value);
 
-function link(label: string, href: string, title = ''): HTMLElement {
-  if (!href) return el('span', 'note', label);
+/** An https link in a new tab; any other address is shown as plain text. The reader already drops those: the renderer does not rely on it. */
+export function link(label: string, href: string, title = ''): HTMLElement {
+  if (!safeLink(href)) return el('span', 'note', label);
   const a = el('a', '', label);
   a.href = href;
   a.target = '_blank';

@@ -19,6 +19,9 @@ use crate::bounded::{Limits, Outcome, Pool, PoolView, ProcessLauncher, Refusal};
 const START_LIMIT: Duration = Duration::from_secs(60);
 /// How many helpers run side by side: the page and its valuation are asked for together.
 pub const COUNT: usize = 2;
+/// The most arguments one request may carry (the Python helper's `MAX_ARGS`).
+#[cfg(test)]
+pub const MAX_ARGS_IN_HELPER: usize = 16;
 /// How many requests may wait for a free helper (the page and its valuation are two; this leaves room for the bars and a second page).
 const WAITING: usize = 8;
 
@@ -84,7 +87,6 @@ impl Helpers {
     }
 
     /// What the command `op` prints for `args`, or why it could not be had (the caller decides from `Next` whether to run the command itself). `limit` is the whole time the request has, wait included.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub async fn run(&self, op: HelperOp, args: &[String], limit: Duration) -> HelperResult {
         let ticket = match self.pool.enqueue(op.kind(), json!({"op": op.kind(), "args": args}), Some(limit)) {
             Ok(t) => t,
@@ -126,13 +128,29 @@ pub enum HelperOp {
     Valuation,
     ChartBars,
     FlowBoard,
+    Portfolio,
+    ModelsStatus,
+    ModelsKeySet,
+    ModelsKeyDelete,
+    /// Today's chat as the page shows it.
+    ChatHistory,
+    ChatClear,
+    ChatSettingsGet,
+    ChatSettingsSet,
+    ModelsSettingsSave,
+    SetupStatus,
 }
 
 impl HelperOp {
-    /// Whether running it again after it may already have run does no harm. Every operation here only reads (a page, a valuation, adjusted bars, the board); a new operation must say so on purpose.
+    /// Whether running it again after it may already have run does no harm. The reads do not; a change of the key store is not run again, and a failure after it was sent says it may have happened. A new operation must say so on purpose.
     pub fn idempotent(self) -> bool {
         match self {
-            HelperOp::Page | HelperOp::Valuation | HelperOp::ChartBars | HelperOp::FlowBoard => true,
+            // the portfolio reads the funds and the holdings and logs in to the broker at most once per call; it places and changes nothing
+            HelperOp::Page | HelperOp::Valuation | HelperOp::ChartBars | HelperOp::FlowBoard | HelperOp::Portfolio | HelperOp::ModelsStatus | HelperOp::ChatHistory | HelperOp::ChatSettingsGet | HelperOp::SetupStatus => true,
+            // another request may have changed the store since: repeating a store or a delete could undo it
+            HelperOp::ModelsKeySet | HelperOp::ModelsKeyDelete => false,
+            // clearing deletes whatever is there by then, so a repeat could delete a turn that began since; a setting that may have been changed since is not set again
+            HelperOp::ChatClear | HelperOp::ChatSettingsSet | HelperOp::ModelsSettingsSave => false,
         }
     }
 
@@ -143,6 +161,16 @@ impl HelperOp {
             HelperOp::Valuation => "valuation",
             HelperOp::ChartBars => "chart_bars",
             HelperOp::FlowBoard => "flow_board",
+            HelperOp::Portfolio => "portfolio",
+            HelperOp::ModelsStatus => "models_status",
+            HelperOp::ModelsKeySet => "models_key_set",
+            HelperOp::ModelsKeyDelete => "models_key_delete",
+            HelperOp::ChatHistory => "chat_history",
+            HelperOp::ChatClear => "chat_clear",
+            HelperOp::ChatSettingsGet => "chat_settings_get",
+            HelperOp::ChatSettingsSet => "chat_settings_set",
+            HelperOp::ModelsSettingsSave => "models_settings_save",
+            HelperOp::SetupStatus => "setup_status",
         }
     }
 }
@@ -185,6 +213,20 @@ pub enum Why {
     Unconfirmed,
     /// The request was sent and the helper ended without a usable answer: a confirmed exit does not prove the operation never completed, and this operation is not known to be safe to repeat.
     MayHaveRun,
+}
+
+impl Why {
+    /// The word a 503 gives for it.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Why::Overloaded => "queue_full",
+            Why::TimedOut => "deadline",
+            Why::Held => "held",
+            Why::ShuttingDown => "shutting_down",
+            Why::Unconfirmed => "cancel_unconfirmed",
+            Why::MayHaveRun => "may_have_run",
+        }
+    }
 }
 
 impl HelperResult {
@@ -374,8 +416,24 @@ for line in sys.stdin:
         }
         assert_eq!(HelperResult::Failed("start_failed").next(false), Next::RunCommand, "nothing was sent to a child that never started");
         assert_eq!(HelperResult::Refused(Refusal::Unrecovered).next(true), Next::Stop(Why::Held));
-        for op in [HelperOp::Page, HelperOp::Valuation, HelperOp::ChartBars, HelperOp::FlowBoard] {
+        for op in [HelperOp::Page, HelperOp::Valuation, HelperOp::ChartBars, HelperOp::FlowBoard, HelperOp::Portfolio, HelperOp::ModelsStatus] {
+            assert_eq!(op.idempotent(), true, "{op:?} is safe to repeat");
+        }
+        // a change of the key store that may have happened is reported as such, never as "it failed"
+        for op in [HelperOp::ModelsKeySet, HelperOp::ModelsKeyDelete] {
+            assert_eq!(op.idempotent(), false, "{op:?}");
+        }
+        for op in [HelperOp::ChatHistory, HelperOp::ChatSettingsGet, HelperOp::SetupStatus] {
             assert_eq!(op.idempotent(), true, "{op:?} only reads");
         }
+        for op in [HelperOp::ChatClear, HelperOp::ChatSettingsSet, HelperOp::ModelsSettingsSave] {
+            assert_eq!(op.idempotent(), false, "{op:?} changes something");
+        }
+        assert_eq!(
+            [HelperOp::ChatHistory, HelperOp::ChatClear, HelperOp::ChatSettingsGet, HelperOp::ChatSettingsSet, HelperOp::ModelsSettingsSave, HelperOp::SetupStatus].map(HelperOp::kind),
+            ["chat_history", "chat_clear", "chat_settings_get", "chat_settings_set", "models_settings_save", "setup_status"]
+        );
+        assert_eq!(HelperOp::Portfolio.kind(), "portfolio");
+        assert_eq!([HelperOp::ModelsStatus, HelperOp::ModelsKeySet, HelperOp::ModelsKeyDelete].map(HelperOp::kind), ["models_status", "models_key_set", "models_key_delete"]);
     }
 }

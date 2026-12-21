@@ -1,4 +1,4 @@
-import { expect as baseExpect, test, type Page } from '@playwright/test';
+import { expect as baseExpect, test, type Page } from './fixtures';
 
 const expect = baseExpect.configure({ timeout: 15_000 });
 test.setTimeout(90_000);
