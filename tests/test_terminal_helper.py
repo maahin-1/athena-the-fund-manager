@@ -51,7 +51,10 @@ def test_the_real_operations_are_the_commands_the_server_ran():
     from athena.valuation import page as valuation
     from athena.warehouse import chart_bars
 
-    assert ops == {"page": page.main, "valuation": valuation.main, "chart_bars": chart_bars.main, "flow_board": board.main}
+    chat = {name: ops[name] for name in terminal_helper.CHAT_OPERATIONS}
+    assert ops == {"page": page.main, "valuation": valuation.main, "chart_bars": chart_bars.main, "flow_board": board.main, "portfolio": terminal_helper.portfolio,
+                   "models_status": terminal_helper.models_status, "models_key_set": terminal_helper.models_key_set, "models_key_delete": terminal_helper.models_key_delete, **chat}
+    assert set(chat) == {"chat_history", "chat_clear", "chat_settings_get", "chat_settings_set", "models_settings_save", "setup_status"}
 
 
 def test_warming_runs_a_page_and_a_valuation_and_ignores_their_failure():

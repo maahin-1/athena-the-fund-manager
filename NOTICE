@@ -2,3 +2,10 @@ Athena: open-source AI fund manager and stock research terminal
 Copyright (c) 2026 maahin-1. MIT License (see LICENSE).
 
 Third-party data: industry benchmark data referenced by the valuation layer is published by Aswath Damodaran (NYU Stern) and is not redistributed here.
+
+Third-party software
+
+The charts are drawn with TradingView Lightweight Charts (Apache License 2.0). Its attribution notice:
+
+TradingView Lightweight Charts™
+Copyright (c) 2026 TradingView, Inc. https://www.tradingview.com/

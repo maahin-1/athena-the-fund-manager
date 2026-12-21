@@ -7,6 +7,7 @@ the standard library.
 from __future__ import annotations
 
 import importlib.util
+import json
 import re
 from pathlib import Path
 
@@ -215,3 +216,37 @@ def test_named_python_modules_exist(monkeypatch):
     assert {"athena.cli", "athena.backtest", "athena.ops.supervisor"} <= named
     missing = sorted(m for m in named if importlib.util.find_spec(m) is None)
     assert not missing, f"agent files name python modules that do not exist: {missing}"
+
+
+BACKTEST_SKILL = ROOT / ".agents/skills/athena-backtest/SKILL.md"
+
+
+def test_athena_backtest_skill_follows_the_format_and_says_when_to_use_it():
+    assert BACKTEST_SKILL in SKILL_FILES
+    fields = frontmatter(BACKTEST_SKILL)
+    assert fields["name"] == "athena-backtest"
+    assert fields["description"].startswith("Use when") and len(fields["description"]) < 500
+    text = _collapse(BACKTEST_SKILL.read_text(encoding="utf-8"))
+    assert "calls no model" in text and "`disclaimer`" in text
+    assert "moved" in text and "comparison" in text.lower()
+    assert tokens(BACKTEST_SKILL.read_text(encoding="utf-8")) <= 2500
+
+
+def test_every_strategy_example_in_the_backtest_skill_parses():
+    from athena.strategies.parse import parse_strategy
+
+    blocks = re.findall(r"```json\n(.*?)```", BACKTEST_SKILL.read_text(encoding="utf-8"), re.S)
+    assert len(blocks) >= 2, "the skill has two worked examples"
+    for block in blocks:
+        parse_strategy(json.loads(block))
+
+
+def test_the_backtest_skill_names_every_preset_and_the_date_flags():
+    from athena.strategies.presets import PRESETS
+
+    text = BACKTEST_SKILL.read_text(encoding="utf-8")
+    for key in PRESETS:
+        assert f"`{key}`" in text, key
+    assert "--from" in text and "--to" in text
+    assert "athena backtest SBIN TCS --from 2019-01-01 --to 2023-12-31 --preset golden_cross" in text
+    assert "athena strategies save" in text or "strategies_save" in text

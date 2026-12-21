@@ -1,3 +1,4 @@
+import { VERDICT_NOTICE } from '../disclaimer';
 import { readVerdict } from '../verdictdata';
 import { decisionAndCouncil } from '../verdictview';
 import { startVerdict, watchVerdictJob } from '../verdictjob';
@@ -44,7 +45,7 @@ export class VerdictPanel extends Panel {
     } else {
       const head = el('div', 'vhead');
       head.append(el('span', `chip ${v.tone}`, v.band), el('span', 'vconv', `conviction ${v.conviction ?? '—'}${v.raw !== null ? ` (raw ${v.raw})` : ''}`));
-      this.content.append(head);
+      this.content.append(head, el('div', 'note', VERDICT_NOTICE));
       if (v.calibration) this.content.append(el('div', 'note', `${v.calibration}${v.trust !== null ? ` · trust ${v.trust}` : ''}: conviction is scaled down until the analysts beat a plain baseline in tests.`));
       this.content.append(el('div', 'note', `Made ${v.madeAt.slice(0, 16)} from data as of ${v.dataAsOf}${v.newerDays > 0 ? ` (${v.newerDays} days of newer prices exist)` : ''}.`));
       const list = el('div', 'analysts');

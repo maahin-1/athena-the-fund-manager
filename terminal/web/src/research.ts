@@ -1,6 +1,7 @@
 import type { Quote } from './feed';
 import { pct, price, signed } from './format';
-import { renderBacktest, runBacktest } from './backtestview';
+import { buildBacktestRequest, renderBacktestReport, runBacktest } from './backtestview';
+import { VERDICT_NOTICE } from './disclaimer';
 import { serverStrategiesIO } from './formula/strategies';
 import type { StrategyTree } from './formula/strategy';
 import { StrategyBuilder } from './strategybuilder';
@@ -32,6 +33,9 @@ export class ResearchView {
   private liveTimer: ReturnType<typeof setInterval> | null = null;
   private liveBusy = false;
   private btButton = el('button', 'btn', 'Backtest');
+  private btFrom = el('input', 'cmd');
+  private btTo = el('input', 'cmd');
+  private btCompare = el('input', 'cmd');
   private btSlot = el('div', 'liveslot');
   private btDispose: (() => void) | null = null;
   private builder = new StrategyBuilder(serverStrategiesIO(), (tree) => void this.runBt(tree));
@@ -61,9 +65,17 @@ export class ResearchView {
     this.liveButton.title = 'Runs every analyst now (including news) and the risk and valuation panels, as the Streamlit Analyse tab did. It calls the language model and takes one to two minutes.';
     this.liveInput.addEventListener('keydown', (e) => e.key === 'Enter' && void this.runLive(this.liveInput.value.trim(), true));
     this.liveButton.addEventListener('click', () => void this.runLive(this.liveInput.value.trim() || this.symbol, Boolean(this.liveInput.value.trim())));
-    this.btButton.title = 'Replays the built-in rules day by day over up to eight years and compares each with buy and hold. Takes a few seconds to a minute.';
+    this.btButton.title = 'Replays the built-in rules day by day and compares each with buy and hold: over up to eight years, or between the dates given. Takes up to about a minute for each symbol.';
+    for (const [box, label, title] of [[this.btFrom, 'backtest from', 'First day of the backtest; empty is the long default history.'], [this.btTo, 'backtest to', 'Last day of the backtest; empty is the latest bar.']] as const) {
+      box.type = 'date';
+      box.setAttribute('aria-label', label);
+      box.title = title;
+    }
+    this.btCompare.placeholder = 'compare with: SBIN TCS';
+    this.btCompare.setAttribute('aria-label', 'compare with');
+    this.btCompare.title = 'Other tickers to test the same way (commas or spaces, up to nine besides the one on show).';
     this.btButton.addEventListener('click', () => void this.runBt());
-    this.liveBox.append(this.liveInput, this.liveButton, this.btButton, this.liveStatus);
+    this.liveBox.append(this.liveInput, this.liveButton, this.btButton, this.btFrom, this.btTo, this.btCompare, this.liveStatus);
     this.main.append(this.title, this.nav, this.liveBox, this.builder.element, this.liveSlot, this.btSlot, this.body);
     this.element.append(this.list, this.main);
     this.offQuotes = ctx.feed.onQuotes((qs) => this.onQuotes(qs));
@@ -153,13 +165,19 @@ export class ResearchView {
   private async runBt(strategy?: StrategyTree): Promise<void> {
     const symbol = this.symbol;
     if (!symbol || this.liveBusy) return;
+    const built = buildBacktestRequest(symbol, this.btCompare.value, this.btFrom.value, this.btTo.value, strategy ? { strategy } : {});
+    if (!built.ok) {
+      this.liveStatus.className = 'note bad';
+      this.liveStatus.textContent = built.error;
+      return;
+    }
+    const many = built.request.symbols.length;
     this.liveBusy = true;
     this.btButton.disabled = this.liveButton.disabled = true;
     this.liveStatus.className = 'note';
-    this.liveStatus.textContent = strategy
-      ? `Replaying "${strategy.name}" on ${symbol} day by day… (a few seconds to a minute; the first run also starts the analysis service)`
-      : `Replaying ${symbol} day by day… (a few seconds to a minute; the first run also starts the analysis service)`;
-    const result = await runBacktest(symbol, strategy);
+    const what = strategy ? `"${strategy.name}"` : 'the built-in rules';
+    this.liveStatus.textContent = `Replaying ${what} on ${many} symbol${many === 1 ? '' : 's'} day by day… (each takes up to about a minute; the first run also starts the analysis service)`;
+    const result = await runBacktest(built.request);
     this.liveBusy = false;
     this.btButton.disabled = this.liveButton.disabled = false;
     if (!result.ok) {
@@ -170,7 +188,7 @@ export class ResearchView {
     this.liveStatus.textContent = 'Backtest done.';
     if (symbol !== this.symbol) return; // the user moved on while it ran
     this.btDispose?.();
-    const card = renderBacktest(result.data);
+    const card = renderBacktestReport(result.data);
     this.btDispose = card.dispose;
     this.btSlot.replaceChildren(card.element);
   }
@@ -223,7 +241,7 @@ export class ResearchView {
     if (v) {
       const top = el('div', 'vhead');
       top.append(el('span', `chip big ${v.tone}`, v.band), el('span', 'vconv', `conviction ${v.conviction ?? '—'}${v.raw !== null ? ` (raw ${v.raw})` : ''}`));
-      box.append(top);
+      box.append(top, el('div', 'note', VERDICT_NOTICE));
       if (v.calibration) box.append(el('div', 'note', `${v.calibration}${v.trust !== null ? ` · trust ${v.trust}` : ''}. Conviction is scaled down until the analysts beat a plain baseline in tests.`));
       box.append(el('div', 'note', `Made ${v.madeAt.slice(0, 16)} from data as of ${v.dataAsOf}${v.newerDays > 0 ? ` (${v.newerDays} days of newer prices exist)` : ''}.`));
       if (v.disagree.length) box.append(el('div', 'flagline', `The analysts disagree — ${v.disagree.join(' · ')}.`));

@@ -4,8 +4,9 @@ one JSON request per line on stdin with one JSON line on stdout.
     python -m athena.dashboard.worker
 
     in:   {"id": 1, "op": "view", "query": "TCS", "relatives": false}
-          {"id": 2, "op": "backtest", "symbol": "TCS"}      (the built-in rules over up to eight years, each against buy and hold)
-          {"id": 3, "op": "backtest", "symbol": "TCS", "strategy": {...}}   (the user's own strategy tree instead of the built-in rules)
+          {"id": 2, "op": "backtest", "symbols": ["TCS", "SBIN"], "from": "2019-01-01", "to": "2023-12-31", "deadline_unix_ms": 1767225600000}
+                (up to 10 symbols; `symbol` names one; the built-in rules unless `rule`, `preset`, `strategy` (a tree) or `saved` choose;
+                no dates is today's eight-year run; the reply is `athena.backtest.request.report_json` with curves)
     out:  {"ready": true}                                         (once, when the service is built)
           {"id": 1, "ok": true, "result": {...the DashboardView...}}
           {"id": 1, "ok": false, "error": "..."}   (only the project's own messages; any other failure says "the analysis failed (ClassName)")
@@ -17,28 +18,47 @@ from __future__ import annotations
 import dataclasses
 import json
 import sys
+import time
 from collections.abc import Iterable
 from typing import Any, TextIO
 
 from athena.contracts import AthenaError
 
 MAX_QUERY = 60
+MAX_DEADLINE_SECONDS = 3600
 
 
-def backtest_json(view: Any) -> dict[str, Any]:
-    """A `BacktestView` as plain data. The plotting figure stays behind; the page draws the `curve` itself."""
-    return {
-        "identifier": view.identifier,
-        "assumptions": view.assumptions,
-        "notes": list(view.notes),
-        "panels": [
-            {
-                "rule": p.rule, "description": p.description, "rows": [list(r) for r in p.rows], "facts": list(p.facts),
-                "blinded_identical": p.blinded_identical, "curve": dataclasses.asdict(p.curve) if p.curve else None,
-            }
-            for p in view.panels
-        ],
-    }
+def _saved_lookup() -> Any:
+    """How a saved strategy's name becomes its strategy: the shared document the panel and the agents keep."""
+    from athena.strategies.saved import lookup
+
+    return lookup()
+
+
+def _deadline(request: dict[str, Any]) -> float | None:
+    """The `time.monotonic()` instant after which no new symbol is started; None when the request gives none.
+
+    `deadline_unix_ms` is an absolute time (milliseconds since the epoch) set by the terminal when it accepted the request, so the time the job waited
+    in the queue and for this process to start is already counted; one that has passed starts nothing. `deadline_seconds` is a duration from now."""
+    absolute, seconds = request.get("deadline_unix_ms"), request.get("deadline_seconds")
+    if absolute is not None:
+        if isinstance(absolute, bool) or not isinstance(absolute, (int, float)) or not absolute > 0:
+            raise ValueError("deadline_unix_ms must be a time in milliseconds since the epoch")
+        ahead = absolute / 1000 - time.time()
+        if ahead > MAX_DEADLINE_SECONDS:
+            raise ValueError(f"deadline_unix_ms is more than {MAX_DEADLINE_SECONDS} seconds ahead")
+        return time.monotonic() + ahead
+    if seconds is None:
+        return None
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 1 <= seconds <= MAX_DEADLINE_SECONDS:
+        raise ValueError(f"deadline_seconds must be a number from 1 to {MAX_DEADLINE_SECONDS}")
+    return time.monotonic() + float(seconds)
+
+
+def _failures(report: Any) -> list[dict[str, str]]:
+    """Each symbol that did not run and why, one entry apiece (so a length limit on one reason cannot hide another)."""
+    rows = [{"symbol": symbol.symbol, "error": symbol.error} for symbol in report.symbols if symbol.error]
+    return rows + [{"symbol": name, "error": "not run, the time limit came first"} for name in report.not_run]
 
 
 def handle(service: Any, request: dict[str, Any]) -> dict[str, Any]:
@@ -53,16 +73,16 @@ def handle(service: Any, request: dict[str, Any]) -> dict[str, Any]:
             view = service.view(query, None, bool(request.get("relatives")))
             reply.update(ok=True, result=dataclasses.asdict(view))
         elif op == "backtest":
-            symbol = str(request.get("symbol", "")).strip()
-            if not symbol or len(symbol) > MAX_QUERY:
-                raise ValueError(f"the symbol must be 1 to {MAX_QUERY} characters")
-            rules = None
-            if request.get("strategy") is not None:  # the user's own strategy, as the tree the formula language writes; validated here, whatever the page checked
-                from athena.strategies.compile import strategy_rule
-                from athena.strategies.parse import parse_strategy
+            from athena.backtest.request import parse_request, report_json
 
-                rules = [strategy_rule(parse_strategy(request["strategy"]))]
-            reply.update(ok=True, result=backtest_json(service.backtest(symbol, rules)))
+            # the symbols, dates, rules and strategy trees are validated here, whatever the page or the terminal checked
+            parsed = parse_request(request, _saved_lookup())
+            report = service.backtest(parsed, _deadline(request))
+            if not report.ok:
+                rows = _failures(report)
+                reply.update(ok=False, error=f"no symbol could be backtested ({len(rows)}); each reason is under symbols", symbols=rows)
+                return reply
+            reply.update(ok=True, result=report_json(report, curves=True))
         else:
             raise ValueError(f"unknown operation {op!r}")
     except (AthenaError, ValueError) as exc:  # the project's own messages are written to be shown

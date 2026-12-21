@@ -97,9 +97,11 @@ def render_text(result: dict) -> str:
         return "\n".join(lines)
     data = result.get("data")
     if isinstance(data, dict) and isinstance(data.get("text"), str):
-        return data["text"]
-    clean = json.loads(dumps(result))["data"]  # the same NaN-safe form the JSON mode prints
-    return json.dumps(clean, indent=2)
+        body = data["text"]
+    else:
+        clean = json.loads(dumps(result))["data"]  # the same NaN-safe form the JSON mode prints
+        body = json.dumps(clean, indent=2)
+    return f"{body}\n{result['disclaimer']}" if result.get("disclaimer") else body
 
 
 def _emit(text: str) -> None:

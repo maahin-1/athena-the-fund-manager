@@ -6,6 +6,7 @@ import math
 from typing import Any
 
 from athena.clock import utc_now
+from athena.disclaimer import ENVELOPE_NOTICE
 
 
 def ok(data: Any) -> dict:
@@ -16,6 +17,11 @@ def ok(data: Any) -> dict:
 def fail(error: str, hint: str = "") -> dict:
     """A failed answer: what went wrong and, when known, what to do next."""
     return {"ok": False, "error": error, "hint": hint}
+
+
+def rated(result: dict) -> dict:
+    """An answer that carries a rating says what the rating is not. A failed answer carries none."""
+    return {**result, "disclaimer": ENVELOPE_NOTICE} if result.get("ok") else result
 
 
 def _clean(value: Any) -> Any:

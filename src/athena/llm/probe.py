@@ -10,9 +10,10 @@ from typing import Any
 import requests
 
 from athena.llm.client import OpenAICompatibleClient
-from athena.llm.envfile import DEFAULT_ENV_FILE, read_setting
+from athena.llm.envfile import DEFAULT_ENV_FILE
 from athena.fallback import HealthRegistry
 from athena.llm.router import HEALTH_PATH, PROVIDERS, TIERS
+from athena.llm.store import KEYS_PATH, environment_key, read_stored_keys
 
 PROBE_SYSTEM = "You are a connectivity check."
 PROBE_USER = "Reply with the single word OK."
@@ -32,8 +33,12 @@ def probe_models(
     env_file: Path | str = DEFAULT_ENV_FILE,
     environ: Mapping[str, str] | None = None,
     post: Callable[..., Any] = requests.post,
+    keys_path: Path | str | None = KEYS_PATH,
 ) -> list[ProbeResult]:
-    """One tiny request per distinct (provider, model) in the tiers whose key is set. Never shows a key."""
+    """One tiny request per distinct (provider, model) in the tiers whose key is set, in the environment settings or
+    else in the key store, as `router.build_router` looks it up. ``None`` for ``keys_path`` reads no store. Never shows a
+    key."""
+    stored = read_stored_keys(Path(keys_path)) if keys_path is not None else {}
     results: list[ProbeResult] = []
     seen: set[tuple[str, str]] = set()
     for entries in TIERS.values():
@@ -42,7 +47,7 @@ def probe_models(
                 continue
             seen.add((provider, model))
             spec = PROVIDERS[provider]
-            key = read_setting(spec.key_name, env_file, environ)
+            key = environment_key(spec.key_name, env_file, environ) or stored.get(spec.key_name, "")
             if not key:
                 continue
             client = OpenAICompatibleClient(
