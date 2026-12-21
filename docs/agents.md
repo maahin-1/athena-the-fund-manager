@@ -97,6 +97,30 @@ The terminal has three routes for models, each needing the token. A warm helper 
 
 A 503 with `reason` `may_have_run` on a store or a delete means the change may have happened: it is not run a second time, so read the status. A key is never shown back: no route returns it, the work status records only the name of the operation, and it is not put on a command line or in a log. A stored key is hidden from error text in every running helper as soon as the key file changes. Deleting a stored key does not remove one set in the environment settings, which wins over a stored one.
 
+## Chat in the dashboard
+
+The dashboard has a chat column at the right edge. It starts as a strip; the arrow opens it. It answers questions and runs Athena through the same tool registry the `athena` command and the MCP server use, with a policy table (`src/athena/chat/policy.py`) that decides what it may do.
+
+- **What it can run.** Reads run at once: `status`, `models_status`, `jobs_list`, `dashboard_status`, `strategies_list`, `strategies_show`, `fundamentals`, `valuation`, `research`, `screen`, `search`, and a stored `verdict`. Nothing runs from text: a tool runs only when the model's step names it in the one JSON form and the policy allows it. At most 8 steps per message.
+- **Cards.** Anything that changes state or spends model calls (`analyse`, `backtest`, a fresh `verdict`, and with broker tools on `trade_cancel` and `trade_kill`, and placing a paper order) ends the turn with a confirm card. **Run** continues within the steps left; **Dismiss** calls no model. A card can be clicked only while the server says it is open (it lasts 15 minutes). `trade_confirm`, the dashboard switches, `models_check` and `agents_setup` are never offered to the model. A paper order token is kept only in `.athena/chat/pending.json`; it is in no prompt, no history line and no reply. In live mode there is no token: the chat says to confirm at a console.
+- **Broker tools are opt-in.** Off by default. Switching them on (settings, Chat) shows the notice that funds, holdings and orders go to the model provider you chose, and names the providers that would receive them. With them on, OpenRouter requests carry the no-training / zero-retention preferences and free models are skipped unless you allow them.
+- **Settings.** The settings area keeps keys (shown only as "set" or "not set"), the provider order, the coding agent, the judge preference and the broker tools switch. A coding agent is switched on only with the vendor-terms warning acknowledged (Python checks this, not only the page). Check sends one prompt on your own subscription. Model and chat settings are written by helper operations, never by a registry tool, so neither the chat's model nor an MCP agent can change them.
+- **History** is one file per India day in `.athena/chat/YYYY-MM-DD.jsonl`, written by Python only, with every text redacted first. Clear deletes the day files and any waiting card. Replies are never cached and paid calls go through the meter and the monthly ceiling.
+- **Wording.** Everything a model, a tool or a card says is drawn as plain text (no markdown, no images, no links). A reply that relays a rating shows the verdict notice under it. The footer reads "Answers are written by a language model and can be wrong. Not investment advice." The first-run screen and the help page ([help.md](help.md)) use the compliance review's wording; `terminal/web/src/helptext.ts` carries the same text and `tests/test_help_text.py` keeps the two equal.
+
+Routes (all need the launch token; the page sends it):
+
+| Route | Does |
+|---|---|
+| `POST /api/chat` `{"text"}` | starts a turn: 202 `{"job"}`, 400, or 409 while a turn runs |
+| `GET /api/chat/job` | the running or last turn: `state` (`idle`, `running`, `done`, `failed`), `step`, `reply`, `card`, `disclaimer`, `steps`, `error` |
+| `POST /api/chat/confirm` `{"action","decision"}` | Run or Dismiss a card (`run` or `dismiss`) |
+| `GET /api/chat/history`, `DELETE /api/chat/history` | today's entries (a card carries `id`, `kind`, `title`, `lines`, `open`); clear (409 while a turn runs) |
+| `GET /api/chat/settings`, `PUT /api/chat/settings` | `broker_tools`, `allow_free_private` |
+| `PUT /api/models/settings` | enabled providers and agents, order, agent, judge, `acknowledged` |
+| `POST /api/models/check`, `GET /api/models/check` | check a coding agent (one at a time), and read the result |
+| `GET /api/setup` | `model_ready`, `broker`, `mode` (the first-run screen reads it) |
+
 ## Set up an agent
 
 `athena agents setup <agent>` prints the MCP configuration for one agent and where it goes. It writes nothing: you copy the snippet. Every snippet runs `python -m athena.agent.mcp` with the repository root as the working directory. `python` must be the interpreter where `pip install -e .` was run.

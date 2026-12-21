@@ -248,6 +248,8 @@ scripts\terminal.ps1 -Fake    # deterministic fake prices, no broker needed
 
 **The data keeps itself fresh while the terminal is open.** Starting the terminal also starts one background supervisor (`athena.ops.supervisor`) that runs each data job when it is due: prices, derivatives, the event calendar, index membership, statements, shareholding, documents, annual-report history, the valuation snapshot and the health checks. One job runs at a time, a job that fails or is refused waits and tries again, and everything stops when the terminal closes. Nothing is registered with the operating system. `python -m athena.ops.supervisor --list` shows when each job last ran; `.athena/jobs.json` switches a job off or changes its gap; `terminal --no-jobs` turns the supervisor off. Without the terminal, `python -m athena.ops.supervisor` does the same.
 
+**Using it safely.** What the ratings mean, what leaves your computer and how keys and real orders are handled: [docs/help.md](docs/help.md). The dashboard shows the same text in its chat column and on its first-run screen.
+
 **Brokers.** Paper trading is the default. Real orders work through Groww, Zerodha, Angel One, ICICI Direct and Upstox behind one desk with limits, a kill switch, a signed audit log and a confirmation typed at a console; none has been tried with a real account yet. See [docs/brokers/README.md](docs/brokers/README.md).
 
 The older Streamlit dashboard also still runs:

@@ -17,6 +17,7 @@ Analysis, valuation, backtests, data jobs, the order desk and the Streamlit dash
 | Prices, corporate actions, warehouse | `src/athena/warehouse/`, `src/athena/adapters/prices.py`, `src/athena/loaders/` |
 | Saved verdicts and calibration | `src/athena/verdicts/` |
 | Streamlit dashboard | `src/athena/dashboard/` |
+| The dashboard chat (tool policy, step form, history, tool loop, one job per turn) | `src/athena/chat/policy.py`, `src/athena/chat/protocol.py`, `src/athena/chat/history.py`, `src/athena/chat/loop.py`, `src/athena/chat/job.py`, `src/athena/terminal_chat.py`, `docs/agents.md` |
 | Helper the Rust terminal starts | `src/athena/terminal_helper.py` |
 | The `athena` command and MCP server (one tool registry) | `src/athena/agent/tools.py`, `src/athena/agent/cli.py`, `src/athena/agent/mcp.py`, `docs/agents.md` |
 

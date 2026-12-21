@@ -12,6 +12,7 @@ TypeScript and Vite page served by the Rust server: docked panels (dockview), ch
 | Live quotes from the server | `terminal/web/src/feed.ts`, `terminal/web/src/live.ts` |
 | Panels | `terminal/web/src/panels/` |
 | Portfolio column (broker and paper tabs, live P&L, strip) | `terminal/web/src/panels/portfolio.ts`, `terminal/web/src/portfolio.ts`; served by `GET /api/portfolio` in `terminal/src/portfolio.rs` |
+| Chat column (conversation, confirm cards, strip), its settings area, help text and the first-run screen | `terminal/web/src/panels/chat.ts`, `terminal/web/src/chat.ts`, `terminal/web/src/panels/settingsview.ts`, `terminal/web/src/settings.ts`, `terminal/web/src/firstrun.ts`, `terminal/web/src/helptext.ts` (same text as `docs/help.md`, kept equal by `tests/test_help_text.py`); all text is drawn with `textContent`; routes in `docs/agents.md` |
 | Chart Lab, drawings, indicators | `terminal/web/src/chartlab/`, `terminal/web/src/indicators.ts` |
 | Options chain and payoff | `terminal/web/src/options/` |
 | Company fundamentals | `terminal/web/src/fundamentals/` |
