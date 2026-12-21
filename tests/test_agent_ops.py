@@ -28,6 +28,8 @@ from athena.llm import router as routing
 from athena.llm import store
 from athena.llm.agent_client import AGENTS, RunResult
 from athena.llm.store import ModelSettings
+from athena.strategies import saved
+from athena.strategies.parse import parse_strategy
 from athena.strategies.presets import PRESETS
 
 tools.load_all()
@@ -227,7 +229,7 @@ def test_backtest_refuses_bad_arguments_without_running(fake_world):
         {"symbols": [f"S{n}" for n in range(11)]},
         {"symbols": []},
         {},
-        {"symbols": ["SBIN"], "saved": "my strategy"},  # the shared store of saved strategies comes with its own task
+        {"symbols": ["SBIN"], "saved": "my strategy"},  # no such saved strategy
     ):
         got = run_tool(args)
         assert got["ok"] is False, args
@@ -351,6 +353,84 @@ def test_strategies_show_gives_the_definition_and_refuses_unknown_names():
     bad = tools.call("strategies_show", {"name": "nope"})
     assert bad["ok"] is False and "golden_cross" in bad["hint"]
     assert tools.call("strategies_show", {})["ok"] is False
+
+
+@pytest.fixture
+def lists(tmp_path, monkeypatch):
+    """The shared saved-strategies document, moved to a temporary folder."""
+    path = tmp_path / "lists" / "strategies.json"
+    monkeypatch.setattr(saved, "SAVED_PATH", path)
+    return path
+
+
+def put_doc(path, *entries):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"version": 1, "strategies": list(entries)}), encoding="utf-8")
+
+
+def test_strategies_list_shows_presets_and_saved_with_their_kind(lists):
+    put_doc(
+        lists,
+        {"name": "Agent swing", "form": {}, "tree": SWING, "description": "Buy when ...", "source": "agent"},
+        {"name": "Typed only", "form": {"entry": "close > 1", "exit": "close < 1"}},
+    )
+    got = tools.call("strategies_list", {})
+    assert got["ok"] is True
+    rows = got["data"]
+    assert [row["name"] for row in rows if row["kind"] == "preset"] == list(PRESETS) and all(row["runnable"] for row in rows if row["kind"] == "preset")
+    mine = {row["name"]: row for row in rows if row["kind"] == "saved"}
+    assert list(mine) == ["Agent swing", "Typed only"]
+    assert mine["Agent swing"]["runnable"] is True and mine["Agent swing"]["description"] == "Buy when ..."
+    assert mine["Typed only"]["runnable"] is False and "panel" in mine["Typed only"]["description"]
+    lists.write_text('{"version": 1, "strategies": [oops', encoding="utf-8")  # a damaged document: the presets still list, with the problem said
+    damaged = tools.call("strategies_list", {})
+    assert [row["kind"] for row in damaged["data"]] == ["preset"] * len(PRESETS) and damaged["note"] and "oops" not in json.dumps(damaged)
+
+
+def test_strategies_show_finds_a_saved_strategy(lists):
+    put_doc(lists, {"name": "Agent swing", "form": {}, "tree": SWING, "description": "Buy when ...", "source": "agent"})
+    got = tools.call("strategies_show", {"name": "agent SWING"})
+    assert got["ok"] is True and got["data"]["kind"] == "saved" and got["data"]["spec"] == SWING and got["data"]["runnable"] is True
+    assert tools.call("strategies_show", {"name": "golden_cross"})["data"]["kind"] == "preset"
+    missing = tools.call("strategies_show", {"name": "nope"})
+    assert missing["ok"] is False and "golden_cross" in missing["hint"] and "Agent swing" in missing["hint"]
+
+
+def test_strategies_save_validates_with_the_engine_and_refuses_a_file_outside_the_root(lists, tmp_path, monkeypatch):
+    assert not tools.REGISTRY["strategies_save"].read_only
+    got = tools.call("strategies_save", {"name": "Mine", "strategy": json.dumps(SWING)})
+    assert got["ok"] is True and got["data"]["name"] == "Mine" and got["data"]["runnable"] is True, got
+    assert saved.saved_strategy("mine", lists).entry == parse_strategy(SWING).entry
+    again = tools.call("strategies_save", {"name": "MINE", "strategy": json.dumps(SWING)})
+    assert again["ok"] is False and "already" in again["error"]
+    assert tools.call("strategies_save", {"name": "mine", "strategy": json.dumps(SWING), "replace": True})["ok"] is True
+    before = lists.read_text(encoding="utf-8")
+    for text in ('{"entry": ', json.dumps({**SWING, "stop_atr": 99}), json.dumps({**SWING, "extra": 1})):  # the engine's checks, in its words
+        bad = tools.call("strategies_save", {"name": "Bad", "strategy": text})
+        assert bad["ok"] is False and bad["error"], text
+    monkeypatch.setattr(paths, "ROOT", tmp_path / "root")
+    outside = tmp_path / "elsewhere.json"
+    outside.write_text(json.dumps(SWING), encoding="utf-8")
+    refused = tools.call("strategies_save", {"name": "Out", "strategy": str(outside)})
+    assert refused["ok"] is False and "inside the Athena folder" in refused["error"]
+    assert lists.read_text(encoding="utf-8") == before  # nothing was written by any refusal
+    (tmp_path / "root").mkdir()
+    (tmp_path / "root" / "mine.json").write_text(json.dumps(SWING), encoding="utf-8")
+    (tmp_path / "root" / "bad.json").write_text(json.dumps({**SWING, "PRIVATE_WORD": 1}), encoding="utf-8")
+    bad_file = tools.call("strategies_save", {"name": "Bad file", "strategy": "bad.json"})
+    assert bad_file["ok"] is False and "PRIVATE_WORD" not in json.dumps(bad_file) and bad_file["error"]  # a file's content is not quoted back
+    assert tools.call("strategies_save", {"name": "From file", "strategy": "mine.json"})["ok"] is True
+    assert tools.call("strategies_save", {"name": "", "strategy": json.dumps(SWING)})["ok"] is False
+
+
+def test_backtest_runs_a_saved_strategy_by_name(fake_world, lists):
+    put_doc(lists, {"name": "Agent swing", "form": {}, "tree": SWING, "source": "agent"}, {"name": "Typed only", "form": {"entry": "close > 1"}})
+    got = run_tool({"symbols": ["SBIN"], "saved": "agent swing"})
+    assert got["ok"] is True, got
+    assert got["data"]["request"]["saved"] == ["agent swing"] and [panel["rule"] for panel in got["data"]["symbols"][0]["panels"]] == ["swing"]
+    typed = run_tool({"symbols": ["SBIN"], "saved": "Typed only"})
+    assert typed["ok"] is False and "save it once" in typed["error"]
+    assert run_tool({"symbols": ["SBIN"], "saved": "nope"})["ok"] is False
 
 
 # ---- jobs --------------------------------------------------------------------------------------

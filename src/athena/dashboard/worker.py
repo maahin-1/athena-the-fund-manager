@@ -29,8 +29,10 @@ MAX_DEADLINE_SECONDS = 3600
 
 
 def _saved_lookup() -> Any:
-    """How a saved strategy's name becomes its strategy. None until the shared strategy store exists (Task 9); a request naming one is refused."""
-    return None
+    """How a saved strategy's name becomes its strategy: the shared document the panel and the agents keep."""
+    from athena.strategies.saved import lookup
+
+    return lookup()
 
 
 def _deadline(request: dict[str, Any]) -> float | None:

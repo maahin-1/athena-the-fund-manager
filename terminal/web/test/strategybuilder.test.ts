@@ -5,7 +5,8 @@ import type { StrategiesIO } from '../src/formula/strategies';
 
 function make(initial: unknown | null = null) {
   const saved: string[] = [];
-  const io: StrategiesIO = { async load() { return initial; }, async save(body) { saved.push(body); } };
+  let held = initial;
+  const io: StrategiesIO = { async load() { return held; }, async save(body) { saved.push(body); held = JSON.parse(body); } };
   const run = vi.fn();
   const b = new StrategyBuilder(io, run);
   document.body.replaceChildren(b.element);
@@ -95,4 +96,40 @@ describe('the strategy builder', () => {
     const { q } = make({ version: 1, strategies: [{ name: 'Server one', form: { entry: 'close > 1', exit: 'close < 1' } }] });
     await vi.waitFor(() => expect([...q('saved strategies').querySelectorAll('option')].map((o) => o.textContent)).toContain('Server one'));
   });
+
+  it('writes the tree it built with every save', async () => {
+    const { saved, type, click } = make();
+    type('strategy name', 'With tree');
+    type('entry formula', 'close > sma(50)');
+    type('exit formula', 'close < sma(50)');
+    type('protective stop', '2');
+    click('Save');
+    await vi.waitFor(() => expect(saved).toHaveLength(1));
+    const entry = JSON.parse(saved[0]).strategies[0];
+    expect(entry).toMatchObject({ name: 'With tree', source: 'panel', form: { entry: 'close > sma(50)' }, tree: { version: 1, name: 'With tree', stop_atr: 2, entry: { op: 'gt' } } });
+    type('entry formula', 'smaa(');  // work in progress is still kept, without a tree that would be stale
+    click('Save');
+    await vi.waitFor(() => expect(saved).toHaveLength(2));
+    expect(JSON.parse(saved[1]).strategies[0].tree).toBeUndefined();
+  });
+
+  it('shows an agent-saved entry as run-only and runs its tree', async () => {
+    const tree = { version: 1, name: 'Agent rsi', entry: { op: 'lt', left: { ind: 'rsi', params: { length: 14 } }, right: { const: 30 } }, exit: { op: 'gt', left: { ind: 'rsi', params: { length: 14 } }, right: { const: 55 } } };
+    const { b, run, q, type, click } = make({ version: 1, strategies: [{ name: 'Agent rsi', form: {}, tree, description: 'Buy when RSI is low.', source: 'agent' }] });
+    b.setSymbol('TCS');
+    await vi.waitFor(() => expect([...q('saved strategies').querySelectorAll('option')].map((o) => o.textContent)).toContain('Agent rsi'));
+    q('saved strategies').value = 'Agent rsi';
+    q('saved strategies').dispatchEvent(new Event('change'));
+    expect(b.element.querySelector('.sb-message')?.textContent).toContain('Saved by an agent: run it as saved; its formulas cannot be shown as text');
+    expect(q('strategy name').value).toBe('Agent rsi');
+    expect(q('entry formula').value).toBe('');
+    click('Run on');
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(run.mock.calls[0][0]).toEqual(tree);
+    type('entry formula', 'close > 1');  // typing a formula makes it an ordinary form again
+    type('exit formula', 'close < 1');
+    click('Run on');
+    expect(run.mock.calls[1][0]).toMatchObject({ entry: { op: 'gt' } });
+  });
 });
+

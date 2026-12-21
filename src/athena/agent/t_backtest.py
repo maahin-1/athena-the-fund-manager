@@ -4,7 +4,8 @@
 ``athena.backtest.request.run_request``, the one runner the dashboard uses too, so the same request gives the
 same numbers on both. It is not read-only: the world it builds refreshes the reference data in the local
 store and fetches prices over the network. ``strategies_list`` and ``strategies_show`` only read the
-ready-made strategies that ship with the code.
+ready-made strategies that ship with the code and the saved ones; ``strategies_save`` adds one to the saved ones, the document the dashboard's
+strategy builder keeps too.
 """
 from __future__ import annotations
 
@@ -22,7 +23,9 @@ from athena.agent.tools import Param, Tool, redact, register
 from athena.backtest.cli import BacktestWorld
 from athena.contracts import AthenaError
 from athena.backtest.request import MAX_SYMBOLS, format_report, parse_request, report_json, run_request
+from athena.strategies import saved
 from athena.strategies.describe import describe
+from athena.strategies.parse import parse_strategy
 from athena.strategies.presets import PRESET_DATA, PRESETS
 
 RULES = ("trend", "persona", "both")
@@ -43,8 +46,8 @@ def _now() -> float:
 
 
 def _saved_lookup() -> Any:
-    """How a saved strategy's name becomes its strategy; None until the shared strategy store exists (a request naming one is refused)."""
-    return None
+    """How a saved strategy's name becomes its strategy: the shared document the panel and the agents keep."""
+    return saved.lookup()
 
 
 def _opt(args: dict, name: str) -> Any:
@@ -142,18 +145,51 @@ def backtest_card_line(args: dict) -> str:
 
 def _strategy_row(key: str) -> dict:
     strategy = PRESETS[key]
-    return {"name": key, "title": strategy.name, "description": describe(strategy)}
+    return {"name": key, "title": strategy.name, "description": describe(strategy), "kind": "preset", "runnable": True}
+
+
+def _saved_row(entry: saved.Saved) -> dict:
+    if entry.tree is None:
+        description = "Typed in the dashboard panel and not yet run-ready: open it in the panel and save it once to make it runnable."
+    else:
+        description = entry.description or "Saved without a description."
+    return {"name": entry.name, "title": entry.name, "description": description, "kind": "saved", "runnable": entry.tree is not None, "source": entry.source or "panel"}
 
 
 def _strategies_list(args: dict) -> dict:
-    return ok([_strategy_row(key) for key in PRESETS])
+    entries, problem = saved.load_saved(saved.SAVED_PATH)
+    answer = ok([*(_strategy_row(key) for key in PRESETS), *(_saved_row(entry) for entry in entries)])
+    return {**answer, "note": f"{problem}; the saved strategies are left out"} if problem else answer
 
 
 def _strategies_show(args: dict) -> dict:
     name = args.get("name")
-    if not isinstance(name, str) or name not in PRESETS:
-        return fail(f"unknown strategy: {name!r}", f"the ready-made strategies are: {', '.join(PRESETS)}")
-    return ok({**_strategy_row(name), "spec": PRESET_DATA[name]})
+    if isinstance(name, str) and name in PRESETS:
+        return ok({**_strategy_row(name), "spec": PRESET_DATA[name]})
+    entries, problem = saved.load_saved(saved.SAVED_PATH)
+    found = next((entry for entry in entries if isinstance(name, str) and entry.name.lower() == name.strip().lower()), None)
+    if found is not None:
+        return ok({**_saved_row(found), "spec": found.tree})
+    names = [*PRESETS, *(entry.name for entry in entries[:20])]
+    return fail(f"unknown strategy: {str(name)[:60]!r}", f"the strategies are: {', '.join(names)}" + (f" ({problem})" if problem else ""))
+
+
+def _strategies_save(args: dict) -> dict:
+    name = args.get("name")
+    text = _strategy_text(args)
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("give the strategy a name of 1 to 60 characters")
+    if text is None:
+        raise ValueError("strategy is required: a file path or the strategy as JSON text")
+    tree, from_file = _strategy_tree(text)
+    try:
+        strategy = parse_strategy(tree)
+    except ValueError as exc:
+        if from_file:  # the message may quote a key or value out of the person's file
+            raise ValueError(_QUOTED.sub(lambda found: found.group(0)[0] + "..." + found.group(0)[0], str(exc))) from None
+        raise
+    entry = saved.save_saved(name, strategy, replace=_opt(args, "replace") is True, path=saved.SAVED_PATH)
+    return ok({**_saved_row(entry), "saved_in": "the dashboard's saved strategies; run it with backtest saved=NAME"})
 
 
 register(
@@ -180,7 +216,7 @@ register(
 register(
     Tool(
         name="strategies_list",
-        summary="The ready-made strategies, each with a one-line description",
+        summary="The ready-made strategies and the saved ones, each with a one-line description, its kind (preset or saved) and whether it can run",
         params=(),
         run=_strategies_list,
         read_only=True,
@@ -189,9 +225,22 @@ register(
 register(
     Tool(
         name="strategies_show",
-        summary="One ready-made strategy in words and as its JSON definition",
+        summary="One ready-made or saved strategy in words and as its JSON definition",
         params=(Param("name", str, "strategy name, from `athena strategies list`"),),
         run=_strategies_show,
         read_only=True,
+    )
+)
+register(
+    Tool(
+        name="strategies_save",
+        summary="Save a strategy under a name in the dashboard's saved strategies (checked by the backtest engine first), so that backtest can run it by name and the panel can open it",
+        params=(
+            Param("name", str, "the name to save it under, 1 to 60 characters"),
+            Param("strategy", str, "the strategy: the path of a JSON file inside the Athena folder, or the JSON text"),
+            Param("replace", bool, "overwrite a saved strategy of that name (default: refuse)", required=False),
+        ),
+        run=_strategies_save,
+        read_only=False,  # it writes the saved strategies document
     )
 )

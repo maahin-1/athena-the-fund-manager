@@ -1,4 +1,4 @@
-import { blankForm, type StrategyForm } from './strategy';
+import { blankForm, type StrategyForm, type StrategyTree } from './strategy';
 
 /** Saved strategies: one document on the server (`/api/strategies`), each a name and the form as it was typed (the text of the entry and the exit and the risk
  *  options), so that opening one puts the text back and the tree is built again. */
@@ -7,10 +7,16 @@ export const MAX_STRATEGIES = 50;
 export const MAX_NAME = 60;
 const MAX_FORMULA = 500;
 const MAX_NUMBER = 12;
+export const MAX_STRATEGY_BYTES = 20_000; // the backtest route's limit for one strategy tree
+const MAX_DESCRIPTION = 2000;
 
 export interface SavedStrategy {
   name: string;
   form: StrategyForm;
+  /** The tree the engine reads: written by the builder with each save, and by agents (whose entries have an empty form). */
+  tree?: StrategyTree;
+  description?: string;
+  source?: 'panel' | 'agent';
 }
 
 export interface StrategiesDoc {
@@ -36,7 +42,20 @@ function validOne(raw: unknown): SavedStrategy {
     form[field] = value;
   }
   form.name = name;
-  return { name, form };
+  const out: SavedStrategy = { name, form };
+  if (s.tree !== undefined) {
+    if (!s.tree || typeof s.tree !== 'object' || Array.isArray(s.tree) || JSON.stringify(s.tree).length > MAX_STRATEGY_BYTES) throw new StrategiesError(`the tree of "${name}" must be an object of at most ${MAX_STRATEGY_BYTES} characters`);
+    out.tree = s.tree as StrategyTree;
+  }
+  if (s.description !== undefined) {
+    if (typeof s.description !== 'string' || s.description.length > MAX_DESCRIPTION) throw new StrategiesError(`the description of "${name}" must be text of at most ${MAX_DESCRIPTION} characters`);
+    out.description = s.description;
+  }
+  if (s.source !== undefined) {
+    if (s.source !== 'panel' && s.source !== 'agent') throw new StrategiesError(`the source of "${name}" is not known`);
+    out.source = s.source;
+  }
+  return out;
 }
 
 export function validateStrategies(raw: unknown): StrategiesDoc {
@@ -118,13 +137,23 @@ export class SavedStrategies {
     return this.doc.strategies.find((s) => s.name.toLowerCase() === name.toLowerCase());
   }
 
+  /** The document as the server has it now (an agent may have saved since this page loaded); the one held here when the server cannot be read. */
+  private async fresh(): Promise<StrategiesDoc> {
+    try {
+      const raw = await this.io.load();
+      return raw === null ? { version: 1, strategies: [] } : validateStrategies(raw);
+    } catch {
+      return this.doc;
+    }
+  }
+
   async save(strategy: SavedStrategy): Promise<void> {
-    this.doc = saveStrategy(this.doc, strategy);
+    this.doc = saveStrategy(await this.fresh(), strategy);
     await this.io.save(JSON.stringify(this.doc));
   }
 
   async remove(name: string): Promise<void> {
-    this.doc = deleteStrategy(this.doc, name);
+    this.doc = deleteStrategy(await this.fresh(), name);
     await this.io.save(JSON.stringify(this.doc));
   }
 }

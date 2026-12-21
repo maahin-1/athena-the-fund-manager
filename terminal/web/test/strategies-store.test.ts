@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import fixture from './fixtures/strategies-doc.json';
 import { blankForm, type StrategyForm } from '../src/formula/strategy';
-import { MAX_STRATEGIES, SavedStrategies, StrategiesError, deleteStrategy, saveStrategy, validateStrategies, type StrategiesDoc, type StrategiesIO } from '../src/formula/strategies';
+import { MAX_STRATEGIES, MAX_STRATEGY_BYTES, SavedStrategies, StrategiesError, deleteStrategy, saveStrategy, validateStrategies, type StrategiesDoc, type StrategiesIO } from '../src/formula/strategies';
 
 const form = (extra: Partial<StrategyForm> = {}): StrategyForm => ({ ...blankForm(), entry: 'close > sma(50)', exit: 'close < sma(50)', ...extra });
 const one = (name: string, f: Partial<StrategyForm> = {}) => ({ name, form: form(f) });
@@ -41,8 +42,15 @@ describe('saving and deleting', () => {
 });
 
 describe('the store', () => {
-  const memory = (initial: unknown | null): StrategiesIO & { saved: string[] } => {
-    const io = { saved: [] as string[], async load() { return initial; }, async save(body: string) { io.saved.push(body); } };
+  /** A server that keeps what it is sent: `elsewhere` changes the document the way another tab or an agent would. */
+  const memory = (initial: unknown | null): StrategiesIO & { saved: string[]; elsewhere(next: unknown): void } => {
+    let held = initial;
+    const io = {
+      saved: [] as string[],
+      async load() { return held; },
+      async save(body: string) { io.saved.push(body); held = JSON.parse(body); },
+      elsewhere(next: unknown) { held = next; },
+    };
     return io;
   };
 
@@ -65,4 +73,48 @@ describe('the store', () => {
     await damaged.load();
     expect(damaged.problem).toMatch(/could not be read/);
   });
+
+  it('reloads before saving so an entry saved elsewhere is kept', async () => {
+    const io = memory(doc('A'));
+    const store = new SavedStrategies(io);
+    await store.load();
+    io.elsewhere({ version: 1, strategies: [one('A'), { name: 'From agent', form: {}, tree: TREE, source: 'agent' }] });
+    await store.save(one('B'));
+    expect(JSON.parse(io.saved[0]).strategies.map((s: { name: string }) => s.name)).toEqual(['A', 'From agent', 'B']);
+    expect(JSON.parse(io.saved[0]).strategies[1].tree).toEqual(TREE);
+    io.elsewhere({ version: 1, strategies: [one('A'), one('B'), { name: 'Another', form: {}, tree: TREE, source: 'agent' }] });
+    await store.remove('A');
+    expect(store.names()).toEqual(['B', 'Another']);
+    expect(JSON.parse(io.saved[1]).strategies.map((s: { name: string }) => s.name)).toEqual(['B', 'Another']);
+  });
 });
+
+const TREE = { version: 1, name: 'T', entry: { op: 'lt', left: { price: 'close' }, right: { const: 1 } }, exit: { op: 'gt', left: { price: 'close' }, right: { const: 2 } } };
+
+describe('the tree, description and source of an entry', () => {
+  it('keeps the tree, description and source of an entry', () => {
+    const kept = validateStrategies({ version: 1, strategies: [{ name: 'A', form: {}, tree: TREE, description: 'Buy when low.', source: 'agent' }] }).strategies[0];
+    expect(kept).toMatchObject({ name: 'A', tree: TREE, description: 'Buy when low.', source: 'agent' });
+    const typed = validateStrategies({ version: 1, strategies: [one('B')] }).strategies[0];
+    expect(typed.tree).toBeUndefined();
+    expect(typed.source).toBeUndefined();
+    expect(saveStrategy(doc(), { ...one('C'), tree: TREE as never, source: 'panel' }).strategies[0]).toMatchObject({ tree: TREE, source: 'panel' });
+  });
+
+  it('refuses a tree that is not an object or is too large, and a source that is not known', () => {
+    for (const tree of ['text', 5, [1], true]) expect(() => validateStrategies({ version: 1, strategies: [{ name: 'A', form: {}, tree }] })).toThrow(/tree/);
+    expect(() => validateStrategies({ version: 1, strategies: [{ name: 'A', form: {}, tree: { name: 'x'.repeat(MAX_STRATEGY_BYTES) } }] })).toThrow(/tree/);
+    expect(() => validateStrategies({ version: 1, strategies: [{ name: 'A', form: {}, source: 'robot' }] })).toThrow(/source/);
+    expect(() => validateStrategies({ version: 1, strategies: [{ name: 'A', form: {}, description: 5 }] })).toThrow(/description/);
+  });
+
+  it('the fixture written for Python validates', () => {
+    const parsed = validateStrategies(fixture);
+    expect(parsed.strategies.map((s) => s.name)).toEqual(['Panel cross', 'Old panel entry', 'Agent rsi']);
+    expect(parsed.strategies.map((s) => s.source)).toEqual(['panel', undefined, 'agent']);
+    expect(parsed.strategies[0].form.entry).toBe('sma(50) crosses above sma(200)');
+    expect(parsed.strategies[2].tree).toMatchObject({ name: 'Agent rsi' });
+    expect(parsed.strategies[2].description).toMatch(/RSI/);
+  });
+});
+
