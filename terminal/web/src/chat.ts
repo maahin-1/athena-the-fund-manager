@@ -1,0 +1,136 @@
+import { VERDICT_NOTICE } from './disclaimer';
+
+/** The chat's data and wording, with no DOM. Everything the model, a tool or a card says is untrusted text: the panel draws it with `textContent` only. */
+
+export const POLL_MS = 1500;
+/** The most steps one message gets (the Python loop's `MAX_STEPS`). */
+export const MAX_STEPS = 8;
+/** The longest message the server takes (characters). */
+export const MESSAGE_MAX = 4000;
+/** Decision D15. Not compliance-reviewed wording. */
+export const CHAT_FOOTER = 'Answers are written by a language model and can be wrong. Not investment advice.';
+/** The width of the chat column when it is a strip, and the width it opens to when no earlier width was saved. */
+export const STRIP_PX = 150;
+export const DEFAULT_WIDE_PX = 340;
+
+export type Role = 'user' | 'assistant' | 'tool' | 'card' | 'note';
+const ROLES: readonly Role[] = ['user', 'assistant', 'tool', 'card', 'note'];
+
+export interface ChatCard {
+  id: string;
+  kind: string;
+  title: string;
+  lines: string[];
+}
+
+export interface ChatEntry {
+  at: string;
+  role: Role;
+  text: string;
+  tool: string | null;
+  ok: boolean | null;
+  card: ChatCard | null;
+  disclaimer: boolean;
+}
+
+export type JobState = 'idle' | 'running' | 'done' | 'failed';
+const STATES: readonly JobState[] = ['idle', 'running', 'done', 'failed'];
+
+export interface JobStep {
+  n: number;
+  tool: string | null;
+  say: string;
+}
+
+export interface JobStatus {
+  id: number;
+  state: JobState;
+  seconds: number;
+  step: JobStep | null;
+  reply: string | null;
+  card: ChatCard | null;
+  disclaimer: boolean;
+  steps: number;
+  error: string | null;
+}
+
+const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+const num = (v: unknown, fallback = 0): number => (typeof v === 'number' && Number.isFinite(v) ? v : fallback);
+
+export function readCard(v: unknown): ChatCard | null {
+  if (!isObject(v) || typeof v.id !== 'string' || typeof v.title !== 'string') return null;
+  const lines = Array.isArray(v.lines) ? v.lines.filter((l): l is string => typeof l === 'string') : [];
+  return { id: v.id, kind: typeof v.kind === 'string' ? v.kind : '', title: v.title, lines };
+}
+
+function readEntry(v: unknown): ChatEntry | null {
+  if (!isObject(v) || typeof v.text !== 'string' || typeof v.role !== 'string' || !ROLES.includes(v.role as Role)) return null;
+  const role = v.role as Role;
+  const card = role === 'card' ? readCard(v.card) : null;
+  if (role === 'card' && !card) return null;
+  return {
+    at: typeof v.at === 'string' ? v.at : '',
+    role,
+    text: v.text,
+    tool: typeof v.tool === 'string' ? v.tool : null,
+    ok: typeof v.ok === 'boolean' ? v.ok : null,
+    card,
+    disclaimer: v.disclaimer === true,
+  };
+}
+
+/** What `GET /api/chat/history` answers: today's entries and a problem text ("" when the file read fine). Null when the answer is not that shape. */
+export function readHistory(body: unknown): { entries: ChatEntry[]; problem: string } | null {
+  if (!isObject(body) || !Array.isArray(body.entries)) return null;
+  const entries: ChatEntry[] = [];
+  for (const raw of body.entries) {
+    const e = readEntry(raw);
+    if (!e) return null;
+    entries.push(e);
+  }
+  return { entries, problem: typeof body.problem === 'string' ? body.problem : '' };
+}
+
+function readStep(v: unknown): JobStep | null {
+  if (!isObject(v) || typeof v.n !== 'number') return null;
+  return { n: v.n, tool: typeof v.tool === 'string' && v.tool ? v.tool : null, say: typeof v.say === 'string' ? v.say : '' };
+}
+
+/** What `GET /api/chat/job` answers. Null for an answer that is not that shape or names a state this page does not know. */
+export function readJob(body: unknown): JobStatus | null {
+  if (!isObject(body) || typeof body.state !== 'string' || !STATES.includes(body.state as JobState)) return null;
+  return {
+    id: num(body.id),
+    state: body.state as JobState,
+    seconds: num(body.seconds),
+    step: readStep(body.step),
+    reply: typeof body.reply === 'string' ? body.reply : null,
+    card: readCard(body.card),
+    disclaimer: body.disclaimer === true,
+    steps: num(body.steps),
+    error: typeof body.error === 'string' && body.error ? body.error : null,
+  };
+}
+
+/** "working: step 2 of 8, research". Before the first step is reported it is just "working". */
+export function stepText(s: JobStatus): string {
+  if (!s.step) return 'working';
+  return `working: step ${s.step.n} of ${MAX_STEPS}${s.step.tool ? `, ${s.step.tool}` : ''}`;
+}
+
+/** The verdict notice that goes under a reply that relays a rating. Always shown, never collapsed. */
+export function noticeFor(entry: { disclaimer: boolean }): string | null {
+  return entry.disclaimer ? VERDICT_NOTICE : null;
+}
+
+/** The message to send: trimmed, and null when it is empty or too long. */
+export function messageToSend(raw: string): string | null {
+  const text = raw.trim();
+  return text && text.length <= MESSAGE_MAX && !text.includes('\0') ? text : null;
+}
+
+/** A card is live (Run and Dismiss shown) only when it is the last thing in the day: a card ends its turn, so anything after it means it was run, dismissed or replaced. */
+export function liveCardId(entries: readonly ChatEntry[]): string | null {
+  const last = entries[entries.length - 1];
+  return last && last.role === 'card' && last.card ? last.card.id : null;
+}

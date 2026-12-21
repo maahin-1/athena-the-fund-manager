@@ -1,6 +1,7 @@
+import { STRIP_PX as CHAT_STRIP_PX } from './chat';
 import { GROUPS, type Group } from './links';
 
-export const PANEL_TYPES = ['watchlist', 'chart', 'depth', 'quote', 'tape', 'analysis', 'verdict', 'details', 'notes', 'portfolio'] as const;
+export const PANEL_TYPES = ['watchlist', 'chart', 'depth', 'quote', 'tape', 'analysis', 'verdict', 'details', 'notes', 'portfolio', 'chat'] as const;
 export type PanelType = (typeof PANEL_TYPES)[number];
 
 export interface PanelState {
@@ -10,9 +11,10 @@ export interface PanelState {
   range?: string; // a label from RANGES
   indicators?: string[];
   collapsed?: string[]; // the Details panel's sections that are shut
-  shrunk?: boolean; // the Portfolio panel is shrunk to its profit-or-loss strip (`collapsed` is the Details panel's list of shut sections)
+  shrunk?: boolean; // the Portfolio panel is shrunk to its profit-or-loss strip, the Chat panel to its strip (`collapsed` is the Details panel's list of shut sections)
   tab?: 'broker' | 'paper'; // the Portfolio panel's chosen tab
-  wide?: number; // the Portfolio column's width in pixels before it was shrunk, so opening it again gives that width back
+  wide?: number; // the Portfolio or Chat column's width in pixels before it was shrunk, so opening it again gives that width back
+  view?: 'chat' | 'settings' | 'help'; // what the Chat column shows: the conversation, the settings area or the help text
 }
 
 /** Where a panel goes when a layout is built from a recipe (the presets) rather than from a saved dock. */
@@ -76,7 +78,7 @@ const base = (panels: Record<string, PanelState>, arrangement: Placement[]): Lay
 export type PresetName = 'A' | 'B' | 'C' | 'D' | 'M';
 
 /** A: one stock. B: a chart grid with a tape. C: dense, everything about one stock on one screen. D: research, the chart beside the stored analysis and verdict.
- * A to D each have the portfolio column at their right edge; M (the narrow screen) has none, because a small window needs its room for the watchlist. */
+ * A to D each have the portfolio column and, at the very right edge, the chat column (starting as a strip); M (the narrow screen) has none, because a small window needs its room for the watchlist. */
 export const PRESETS: Record<PresetName, () => LayoutModel> = {
   A: () =>
     base(
@@ -88,6 +90,7 @@ export const PRESETS: Record<PresetName, () => LayoutModel> = {
         'details-1': { type: 'details', group: 'blue', symbol: 'SBIN' },
         'tape-1': { type: 'tape', group: 'none' },
         'portfolio-1': { type: 'portfolio', group: 'none' },
+        'chat-1': { type: 'chat', group: 'none', shrunk: true },
       },
       [
         { id: 'chart-1', type: 'chart' },
@@ -97,6 +100,7 @@ export const PRESETS: Record<PresetName, () => LayoutModel> = {
         { id: 'details-1', type: 'details', ref: 'watchlist-1', direction: 'below', size: 420 },
         { id: 'tape-1', type: 'tape', ref: 'chart-1', direction: 'below', size: 40 },
         { id: 'portfolio-1', type: 'portfolio', direction: 'right', size: 260 },
+        { id: 'chat-1', type: 'chat', direction: 'right', size: CHAT_STRIP_PX },
       ],
     ),
   B: () =>
@@ -108,6 +112,7 @@ export const PRESETS: Record<PresetName, () => LayoutModel> = {
         'chart-4': { type: 'chart', group: 'blue', symbol: 'NIFTY 50', range: '6M' },
         'tape-1': { type: 'tape', group: 'none' },
         'portfolio-1': { type: 'portfolio', group: 'none' },
+        'chat-1': { type: 'chat', group: 'none', shrunk: true },
       },
       [
         { id: 'chart-1', type: 'chart' },
@@ -116,6 +121,7 @@ export const PRESETS: Record<PresetName, () => LayoutModel> = {
         { id: 'chart-4', type: 'chart', ref: 'chart-2', direction: 'below' },
         { id: 'tape-1', type: 'tape', ref: 'chart-3', direction: 'below', size: 40 },
         { id: 'portfolio-1', type: 'portfolio', direction: 'right', size: 260 },
+        { id: 'chat-1', type: 'chat', direction: 'right', size: CHAT_STRIP_PX },
       ],
     ),
   C: () =>
@@ -127,6 +133,7 @@ export const PRESETS: Record<PresetName, () => LayoutModel> = {
         'watchlist-1': { type: 'watchlist', group: 'blue' },
         'tape-1': { type: 'tape', group: 'none' },
         'portfolio-1': { type: 'portfolio', group: 'none' },
+        'chat-1': { type: 'chat', group: 'none', shrunk: true },
       },
       [
         { id: 'quote-1', type: 'quote' },
@@ -135,6 +142,7 @@ export const PRESETS: Record<PresetName, () => LayoutModel> = {
         { id: 'watchlist-1', type: 'watchlist', ref: 'chart-1', direction: 'right', size: 300 },
         { id: 'tape-1', type: 'tape', ref: 'chart-1', direction: 'below', size: 40 },
         { id: 'portfolio-1', type: 'portfolio', direction: 'right', size: 260 },
+        { id: 'chat-1', type: 'chat', direction: 'right', size: CHAT_STRIP_PX },
       ],
     ),
   M: () =>
@@ -165,6 +173,7 @@ export const PRESETS: Record<PresetName, () => LayoutModel> = {
         'verdict-1': { type: 'verdict', group: 'blue', symbol: 'SBIN' },
         'tape-1': { type: 'tape', group: 'none' },
         'portfolio-1': { type: 'portfolio', group: 'none' },
+        'chat-1': { type: 'chat', group: 'none', shrunk: true },
       },
       [
         { id: 'chart-1', type: 'chart' },
@@ -173,6 +182,7 @@ export const PRESETS: Record<PresetName, () => LayoutModel> = {
         { id: 'verdict-1', type: 'verdict', ref: 'analysis-1', direction: 'below', size: 380 },
         { id: 'tape-1', type: 'tape', ref: 'chart-1', direction: 'below', size: 40 },
         { id: 'portfolio-1', type: 'portfolio', direction: 'right', size: 260 },
+        { id: 'chat-1', type: 'chat', direction: 'right', size: CHAT_STRIP_PX },
       ],
     ),
 };
@@ -208,6 +218,31 @@ export function offerPortfolio(model: LayoutModel, storage: Store): boolean {
   if (offered) return false;
   markPortfolioOffered(storage);
   return !Object.values(model.panels).some((p) => p.type === 'portfolio');
+}
+
+/** Where the page remembers that the chat column has been offered to a saved layout that had none. */
+export const CHAT_OFFERED_KEY = 'athena.terminal.chatOffered';
+
+/** Write down that the chat column has been offered (or has been in a layout), so it is never offered again. Storage that cannot be written is ignored. */
+export function markChatOffered(storage: Store): void {
+  try {
+    storage.setItem(CHAT_OFFERED_KEY, '1');
+  } catch {
+    /* unwritable: nothing to do */
+  }
+}
+
+/** Should the chat column be added, once, to this saved layout (as a strip at the right edge)? The rule of `offerPortfolio`: only a layout with no chat panel, only once. */
+export function offerChat(model: LayoutModel, storage: Store): boolean {
+  let offered = false;
+  try {
+    offered = storage.getItem(CHAT_OFFERED_KEY) === '1';
+  } catch {
+    /* unreadable: treated as not yet offered */
+  }
+  if (offered) return false;
+  markChatOffered(storage);
+  return !Object.values(model.panels).some((p) => p.type === 'chat');
 }
 
 /** A window narrower than this gets the one-column arrangement M. */
