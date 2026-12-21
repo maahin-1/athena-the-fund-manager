@@ -15,7 +15,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
-from athena.agent import paths, schema, t_trade, tools
+from athena.agent import paths, schema, t_backtest, t_trade, tools
 from athena.agent.envelope import dumps, fail
 from athena.chat import history, policy, protocol
 from athena.chat.history import CHAT_DIR, ChatSettings, Entry, Pending
@@ -41,6 +41,7 @@ _TITLES = {
     "analyse": "Run a fresh analysis?",
     "verdict": "Make a new verdict?",
     "backtest": "Run a backtest?",
+    "strategies_save": "Save this strategy?",
     "trade_cancel": "Cancel this order?",
     "trade_kill": "Switch trading off and cancel open orders?",
 }
@@ -164,6 +165,8 @@ class _Turn:
             secret = secret or found
         elif name == "research":
             result = _research_for_the_model(result)
+        elif name == "backtest":
+            result = _backtest_for_the_model(result)
         text = dumps(result)
         if secret:
             text = text.replace(secret, TOKEN_KEPT)
@@ -214,7 +217,10 @@ class _Turn:
             if refused is not None:
                 self.record(name, args, refused)
             elif policy.needs_confirm(name, args):
-                lines = [schema.describe(tools.REGISTRY[name]), *_argument_lines(args)]
+                described = [schema.describe(tools.REGISTRY[name])]
+                if name == "backtest":  # the symbols, the dates and the time it may take, in words, before the raw arguments
+                    described.append(t_backtest.backtest_card_line(args))
+                lines = [*described, *_argument_lines(args)]
                 return self.ask("tool", name, args, _TITLES.get(name, f"Run {name}?"), lines, budget - self.steps)
             elif name == "trade_preview":
                 card = self.preview(args, self.call(name, args), budget - self.steps)
@@ -271,6 +277,24 @@ def _research_for_the_model(result: dict) -> dict:
         failed = isinstance(part, dict) and "error" in part
         parts["fundamentals"] = part if failed else {"left_out": "the statements are long; call the fundamentals tool for them"}
     return {**result, "data": parts}
+
+
+def _backtest_for_the_model(result: dict) -> dict:
+    """What a backtest says that fits what the history keeps: who ran and who did not, the comparison table and each symbol's window and
+    notes. The per-rule panels, the trades and the long text are left out, so that the symbols not run (the last thing the answer
+    says) are never cut off; the rest is in the dashboard's backtest view."""
+    data = result.get("data")
+    if result.get("ok") is not True or not isinstance(data, dict):
+        return result
+    symbols = [
+        {key: row.get(key) for key in ("symbol", "identifier", "ok", "error", "window", "notes") if key in row}
+        for row in data.get("symbols", [])
+        if isinstance(row, dict)
+    ]
+    kept = {"request": data.get("request"), "not_run": data.get("not_run", []), "comparison": data.get("comparison", []), "symbols": symbols}
+    kept.update({key: data[key] for key in ("limitations", "disclaimer") if key in data})
+    kept["left_out"] = "the per-rule tables, the trades and the full text are in the dashboard's backtest view"
+    return {**result, "data": kept}
 
 
 def _argument_lines(args: dict) -> list[str]:

@@ -557,3 +557,77 @@ def test_no_model_with_broker_tools_names_what_is_left_out(chat, monkeypatch):
 
     assert "OpenRouter free models" in on.reply and "NVIDIA's free catalogue" in on.reply and "Settings" in on.reply
     assert "free" not in off.reply
+
+
+def test_a_backtest_card_names_the_symbols_and_dates_and_says_it_may_take_minutes(chat):
+    llm = FakeLLM(say("backtest", symbols=["sbin", "TCS"], **{"from": "2019-01-01", "to": "2023-12-31"}))
+
+    card = chat.send("test them", llm).card
+
+    assert card.tool == "backtest" and card.title == "Run a backtest?"
+    shown = " ".join(card.lines)
+    assert "SBIN, TCS" in shown and "from 2019-01-01" in shown and "to 2023-12-31" in shown and "about a minute per symbol" in shown
+    assert card.lines.index(next(line for line in card.lines if line.startswith("Backtest SBIN"))) == 1  # right after the tool's description
+    assert 'symbols: ["sbin", "TCS"]' in card.lines  # the arguments are still listed as sent
+    odd = chat.send("again", FakeLLM(say("backtest", symbols=5))).card  # a bad argument never breaks the card: the call refuses it
+    assert odd is not None and odd.tool == "backtest"
+
+
+def test_strategies_save_waits_for_a_click(chat):
+    strategy = json.dumps({"name": "x", "entry": {"op": "lt", "left": {"price": "close"}, "right": {"const": 1}}, "exit": {"op": "gt", "left": {"price": "close"}, "right": {"const": 2}}})
+    llm, call = FakeLLM(say("strategies_save", name="Mine", strategy=strategy)), FakeCall()
+
+    result = chat.send("keep this strategy", llm, call)
+
+    assert call.made == [] and result.card is not None and result.card.tool == "strategies_save" and result.card.title == "Save this strategy?"
+    assert tools.REGISTRY["strategies_save"].read_only is False
+    after = chat.click(result.card.id, FakeLLM(reply("saved")), call)
+    assert call.made == [("strategies_save", {"name": "Mine", "strategy": strategy})] and after.reply == "saved"
+    assert chat.click(result.card.id, FakeLLM(reply("x")), call).stopped == "expired"  # a card runs once
+
+
+def test_a_confirmed_backtest_finishes_inside_the_turn_limit(chat, monkeypatch):
+    from dataclasses import replace
+
+    from bar_factory import NOW as BARS_NOW
+    from bar_factory import make_bars
+    from test_backtest_request import day_of, wiggly
+
+    from athena.agent import t_backtest
+    from athena.backtest.cli import BacktestWorld
+    from athena.contracts import Record
+    from athena.loaders.nse_masters import EQUITY_DATASET, ETF_DATASET
+    from athena.resolver import InstrumentIndex, InstrumentResolver
+    from athena.store import DataStore
+
+    names = ["AAA", "BBB", "CCC", "DDD", "EEE", "FFF", "GGG", "HHH", "III", "JJJ"]
+    store = DataStore()
+    for name in names:
+        store.put(Record(EQUITY_DATASET, name, BARS_NOW, "x", {"name": f"Zed {name} Holdings Limited", "isin": "INE000000000"}))
+    store.put(Record(ETF_DATASET, "NIFTYBEES", BARS_NOW, "x", {"name": "NIPINDETFNIFTYBEES", "isin": "INF000000000"}))
+    bars = make_bars(wiggly(700), symbol="AAA")
+    days = [day_of(bar) for bar in bars]
+    clock = [1000.0]
+
+    def fetch_bars(symbol):
+        clock[0] += 60  # each symbol takes a minute of the fake clock
+        return list(bars)
+
+    rate = {day: 100.0 * 1.0002**i for i, day in enumerate(days)}
+    index = {day: 1000.0 + i for i, day in enumerate(days)}
+    world = BacktestWorld(InstrumentResolver(InstrumentIndex.from_store(store, now=BARS_NOW)), fetch_bars, rate, index)
+    monkeypatch.setattr(t_backtest, "_now", lambda: clock[0])
+    monkeypatch.setattr(t_backtest, "_world", lambda: replace(world))
+    llm = FakeLLM(say("backtest", symbols=names, rule="trend"), reply("done"))
+
+    first = chat.send("test all ten", llm)
+    second = chat.click(first.card.id, llm, tools.call)
+
+    ran = [entry for entry in chat.entries() if entry.role == "tool" and entry.tool == "backtest"]
+    assert len(ran) == 1 and ran[0].ok is True
+    answer = json.loads(ran[0].text)
+    assert answer["data"]["not_run"] == ["III", "JJJ"]  # eight start before the 480 s deadline, the last two are listed
+    assert [row["symbol"] for row in answer["data"]["symbols"]] == names[:8] and len(ran[0].text) < 20_000  # short enough that nothing is cut off
+    assert len(answer["data"]["comparison"]) == 8
+    assert second.reply == "done" and second.stopped is None  # the turn ends normally inside its limit
+    assert "III" in llm.sent[-1][1] and "JJJ" in llm.sent[-1][1]  # the model was shown the not-run list
