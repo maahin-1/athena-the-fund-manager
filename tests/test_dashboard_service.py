@@ -130,39 +130,64 @@ def test_without_a_fundamentals_source_nothing_changes():
     assert len(service_with(None).view("sbin").panels) == 2
 
 
-def test_a_backtest_needs_a_long_history_source():
-    service = make_service()[0]
-    with pytest.raises(AthenaError, match="backtests are not available"):
-        service.backtest("SBIN")
+def backtest_service(histories=None):
+    from athena.backtest.cli import BacktestWorld
+    from athena.contracts import Record
+    from athena.loaders.nse_masters import EQUITY_DATASET, ETF_DATASET
+    from athena.resolver import InstrumentIndex, InstrumentResolver
+    from athena.store import DataStore
 
-
-def test_a_backtest_replays_both_rules_on_the_long_history_of_the_identifier():
+    store = DataStore()
+    store.put(Record(EQUITY_DATASET, "SBIN", NOW, "x", {"name": "State Bank of India", "isin": "INE000000000"}))
+    store.put(Record(ETF_DATASET, "NIFTYBEES", NOW, "x", {"name": "NIPINDETFNIFTYBEES", "isin": "INF000000000"}))
     asked = []
 
-    def long_history(symbol):
+    def fetch_bars(symbol):
         asked.append(symbol)
         return TREND_BARS
 
     cache = RequestCache(CountingFetch())
-    service = DashboardService(
-        FakeOrchestrator(cache), cache, RiskWorld(INDEX, RATE, {}), clock=lambda: NOW, long_history=long_history
-    )
-    view = service.backtest("SBIN")
-    assert asked == ["SBIN"] and view.identifier == "SBIN"
-    assert [panel.rule for panel in view.panels] == ["trend", "persona"]
-    assert "15 bps per side" in view.assumptions and all(panel.blinded_identical for panel in view.panels)
+    world = BacktestWorld(InstrumentResolver(InstrumentIndex.from_store(store, now=NOW)), fetch_bars, INDEX_RATE_PAIR[0], INDEX_RATE_PAIR[1])
+    return DashboardService(FakeOrchestrator(cache), cache, RiskWorld(INDEX, RATE, {}), clock=lambda: NOW, backtest_world=world), asked
 
 
-def test_a_backtest_can_run_a_strategy_instead_of_the_built_in_rules_and_describes_it():
-    cache = RequestCache(CountingFetch())
-    service = DashboardService(
-        FakeOrchestrator(cache), cache, RiskWorld(INDEX, RATE, {}), clock=lambda: NOW, long_history=lambda symbol: TREND_BARS
-    )
-    view = service.backtest("SBIN", [strategy_rule(PRESETS["rsi_reversion"]), "trend"])
-    assert [panel.rule for panel in view.panels] == ["RSI mean reversion", "trend"]
-    assert view.panels[0].description.startswith("Buy when the RSI (length 14) is below 30.")
-    assert "a stop that depends on the rule" not in view.assumptions  # both use a 2 x ATR stop
-    assert [panel.rule for panel in service.backtest("SBIN").panels] == ["trend", "persona"]  # the default is unchanged
+INDEX_RATE_PAIR = (RATE, INDEX)  # the world's (rate, index) series
+
+
+def test_a_backtest_needs_a_world():
+    from athena.backtest.request import BacktestRequest
+
+    service = make_service()[0]
+    with pytest.raises(AthenaError, match="backtests are not available"):
+        service.backtest(BacktestRequest(("SBIN",)))
+
+
+def test_a_backtest_request_runs_through_run_request():
+    from athena.backtest.request import BacktestReport, BacktestRequest, run_request
+
+    service, asked = backtest_service()
+    request = BacktestRequest(("SBIN",))
+    report = service.backtest(request)
+    assert isinstance(report, BacktestReport) and asked == ["SBIN"] and report.ok
+    assert [run.summary.rule for run in report.symbols[0].runs] == ["trend", "persona"]  # nothing chosen: both built-in rules, as before
+    assert "15 bps per side" in report.symbols[0].assumptions and all(run.blinded_identical for run in report.symbols[0].runs)
+    assert [run.summary for run in report.symbols[0].runs] == [run.summary for run in run_request(service._backtest_world, request).symbols[0].runs]
+    late = service.backtest(BacktestRequest(("SBIN", "NIFTYBEES")), deadline=0.0)  # a deadline already past starts nothing
+    assert late.not_run == ("SBIN", "NIFTYBEES") and late.symbols == ()
+
+
+def test_a_strategy_request_runs_that_strategy_alone():
+    from athena.backtest.request import parse_request
+
+    service, _ = backtest_service()
+    report = service.backtest(parse_request({"symbols": "SBIN", "preset": "rsi_reversion"}))
+    (symbol,) = report.symbols
+    assert [run.summary.rule for run in symbol.runs] == ["RSI mean reversion"]
+    assert symbol.runs[0].description.startswith("Buy when the RSI (length 14) is below 30.")
+    assert "a stop that depends on the rule" not in symbol.assumptions
+    mixed = service.backtest_view("SBIN", [strategy_rule(PRESETS["rsi_reversion"]), "trend"])  # the Streamlit page's form
+    assert [panel.rule for panel in mixed.panels] == ["RSI mean reversion", "trend"]
+    assert [panel.rule for panel in service.backtest_view("SBIN").panels] == ["trend", "persona"]
 
 
 def test_a_view_passes_the_risk_overlay_to_the_orchestrator_only_when_there_is_one():

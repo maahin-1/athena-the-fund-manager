@@ -10,7 +10,7 @@ Analysis, valuation, backtests, data jobs, the order desk and the Streamlit dash
 | Bull/bear debate and judge | `src/athena/council/` |
 | Model providers, tiers, fallback, budget | `src/athena/llm/router.py`, `src/athena/fallback.py` |
 | Valuation (DCF, cost of capital, ranges) | `src/athena/valuation/` |
-| Backtests and rules | `src/athena/backtest/`, `src/athena/strategies/` |
+| Backtests and rules; dated and multi-symbol runs; strategies saved for the panel and the agents | `src/athena/backtest/`, `src/athena/backtest/request.py`, `src/athena/backtest/window.py`, `src/athena/strategies/saved.py` |
 | Orders, paper desk, live-order limits | `src/athena/brokers/registry.py` (brokers), `src/athena/brokers/safety.py` (limits), `src/athena/brokers/` |
 | Background data jobs and their status | `src/athena/ops/supervisor.py`, `src/athena/ops/jobs.py` |
 | Filings, statements, shareholding | `src/athena/fundamentals/`, `src/athena/pit/` |

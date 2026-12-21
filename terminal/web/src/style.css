@@ -823,3 +823,7 @@ abbr.fact { text-decoration: underline dotted; cursor: help; }
 .help-text ul { margin: 0 0 8px; padding-left: 18px; }
 .help-text code { font-family: Consolas, monospace; }
 .chat-side .help-text { font-size: 11px; }
+.btreport { display: flex; flex-direction: column; gap: 10px; }
+.btcompare tr.btdiffers td { color: var(--label); }
+.btfailed div { margin: 2px 0; }
+.livebar input[type='date'] { width: 9.5em; }

@@ -79,7 +79,7 @@ class FakeService:
         self.canned, self.error, self.queries, self.overlays, self.relatives = view, error, [], [], []
         self.canned_backtest, self.backtest_error, self.backtests, self.rule_sets = backtest, backtest_error, [], []
 
-    def backtest(self, identifier, rules=None):
+    def backtest_view(self, identifier, rules=None):
         self.backtests.append(identifier)
         self.rule_sets.append(rules)
         if self.backtest_error:

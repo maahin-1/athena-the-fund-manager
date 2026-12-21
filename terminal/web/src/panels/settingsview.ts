@@ -86,7 +86,8 @@ export class SettingsView {
     const enabled: Record<string, boolean> = {};
     for (const p of s.providers) enabled[p.name] = p.enabled;
     for (const a of s.agents) enabled[a.name] = a.enabled;
-    return { enabled, order: [...s.order], agent: s.agents.find((a) => a.chosen)?.name ?? null, judgeOtherFamily: s.judgeOtherFamily, acknowledged: this.ack };
+    // No saved order: send none (an empty list), so the router's built-in order stays in force until the person moves a provider.
+    return { enabled, order: s.orderSaved ? [...s.order] : [], agent: s.agents.find((a) => a.chosen)?.name ?? null, judgeOtherFamily: s.judgeOtherFamily, acknowledged: this.ack };
   }
 
   private async saveModels(change: (f: SettingsForm) => void): Promise<void> {
@@ -249,6 +250,7 @@ export class SettingsView {
       down.setAttribute('aria-label', `move ${name} down`);
       const move = (by: number): void =>
         void this.saveModels((f) => {
+          f.order = [...s.order]; // a move saves the whole order that is shown
           const at = f.order.indexOf(name);
           const to = at + by;
           if (at < 0 || to < 0 || to >= f.order.length) return;
