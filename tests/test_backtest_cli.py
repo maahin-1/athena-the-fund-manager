@@ -223,3 +223,39 @@ def test_two_rules_with_the_same_name_are_refused_before_anything_runs(capsys, t
     other.write_text(json.dumps({**MINE, "stop_atr": 3}), encoding="utf-8")
     assert main(["SBIN", "--strategy", first, "--strategy", str(other)], factory=lambda years: world()) == 1
     assert "error: two rules are named 'Mine'; give each a different name" in capsys.readouterr().out
+
+
+def dated_world():
+    days = [ist_date(bar.timestamp) for bar in BARS]
+    base = world()
+    calls = []
+
+    def fetch_since(symbol, since):
+        calls.append((symbol, since))
+        return [bar for bar in BARS if ist_date(bar.timestamp) >= since]
+
+    return replace(base, fetch_since=fetch_since, market_since=lambda since: (base.riskfree, base.index), today=lambda: days[-1]), days, calls
+
+
+def test_main_with_from_and_to_prints_the_window_and_the_moved_start(capsys):
+    market, days, calls = dated_world()
+    start, end = days[200], days[480]  # 200 bars of history are fewer than the 330 the rules need: the start moves
+    assert main(["sbin", "--rule", "trend", "--from", start.isoformat(), "--to", end.isoformat()], factory=lambda years: market) == 0
+    out = capsys.readouterr().out
+    assert calls and calls[0][0] == "SBIN"  # a dated run fetches from a date
+    assert f"Window {days[330]} to {end}" in out and f"The start {start} was moved to {days[330]}" in out
+    assert "rule: trend" in out and "not financial advice" in out
+    assert main(["sbin", "--rule", "trend", "--to", days[480].isoformat()], factory=lambda years: market) == 0  # one bound is enough
+    assert main(["state", "bank", "--from", days[300].isoformat()], factory=lambda years: market) == 2  # still ambiguous
+    capsys.readouterr()
+    assert main(["sbin", "--from", days[480].isoformat(), "--to", days[300].isoformat()], factory=lambda years: market) == 1
+    assert "after the end" in capsys.readouterr().out
+
+
+def test_years_and_from_together_are_refused(capsys):
+    market, days, _ = dated_world()
+    with pytest.raises(SystemExit) as stopped:
+        main(["sbin", "--years", "5", "--from", days[300].isoformat()], factory=lambda years: market)
+    assert stopped.value.code == 2 and "--years" in capsys.readouterr().err
+    with pytest.raises(SystemExit):  # not a date
+        main(["sbin", "--from", "last tuesday"], factory=lambda years: market)

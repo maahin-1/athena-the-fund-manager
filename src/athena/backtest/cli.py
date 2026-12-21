@@ -154,8 +154,11 @@ def format_runs(symbol: str, runs: list[RuleRun], config: Config = Config(), not
     )
 
 
-def analyze(world: BacktestWorld, query: str, rules: Sequence[str | Rule | SeriesRule]) -> tuple[str, int]:
-    """The report text and an exit code: 0 ok, 2 when the name is ambiguous."""
+def analyze(
+    world: BacktestWorld, query: str, rules: Sequence[str | Rule | SeriesRule], start: date | None = None, end: date | None = None
+) -> tuple[str, int]:
+    """The report text and an exit code: 0 ok, 2 when the name is ambiguous. With a start or an end the run is the dated one
+    (`athena.backtest.request.run_request`, the runner the dashboard and the agents use); without, it is the long fetch as always."""
     resolved = world.resolver.resolve(query)
     if isinstance(resolved, Ambiguity):
         lines = [f"{query!r} could be more than one instrument ({resolved.reason}):"]
@@ -167,6 +170,16 @@ def analyze(world: BacktestWorld, query: str, rules: Sequence[str | Rule | Serie
         return "\n".join(lines + ["Re-run with the exact symbol."]), 2
     if resolved.asset_class not in ("equity", "etf"):
         raise ValueError(f"backtests cover stocks and ETFs, not {resolved.asset_class}")
+    if start is not None or end is not None:
+        from athena.backtest.request import BacktestRequest, format_report, run_request  # request.py imports this module
+
+        if start is not None and end is not None and start > end:
+            raise ValueError(f"the start {start} is after the end {end}")
+        report = run_request(world, BacktestRequest((resolved.identifier,), start, end), rules=rules)
+        only = report.symbols[0]
+        if not only.ok:
+            raise ValueError(only.error or "the run produced no result")
+        return format_report(report), 0
     runs = run_rules(world.fetch_bars(resolved.identifier), rules, world.riskfree, world.index)
     notes = ([resolved.note] if resolved.note else []) + list(world.notes(resolved.identifier))
     return format_runs(resolved.identifier, runs, notes=notes), 0
@@ -188,21 +201,32 @@ def load_strategy_rule(path: str) -> SeriesRule:
     return strategy_rule(parse_strategy(data))
 
 
+def _day(text: str) -> date:
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text[:40]!r} is not a date written like 2024-01-31") from None
+
+
 def main(argv: list[str] | None = None, factory: Callable[..., BacktestWorld] = live_world) -> int:
     parser = argparse.ArgumentParser(prog="python -m athena.backtest", description="Backtest rules and strategies on one instrument.")
     parser.add_argument("query", nargs="+", help="ticker, ISIN or name, for example SBIN")
     parser.add_argument("--rule", choices=[*RULES, "both"], default=None, help="the built-in rules (the default when no strategy is given)")
     parser.add_argument("--preset", action="append", default=[], choices=list(PRESETS), help="a ready-made strategy; may be repeated")
     parser.add_argument("--strategy", action="append", default=[], metavar="FILE", help="a strategy in a JSON file; may be repeated")
-    parser.add_argument("--years", type=int, default=BACKTEST_YEARS)
+    parser.add_argument("--years", type=int, default=None, help=f"years of history to fetch (default {BACKTEST_YEARS}); not with --from")
+    parser.add_argument("--from", dest="start", type=_day, metavar="DATE", help="first day of the window, for example 2024-01-31")
+    parser.add_argument("--to", dest="end", type=_day, metavar="DATE", help="last day of the window, for example 2024-12-31")
     args = parser.parse_args(argv)
+    if args.years is not None and args.start is not None:
+        parser.error("--years and --from cannot be used together: --from chooses where the history starts")
     try:
         rules: list[str | SeriesRule] = []
         if args.rule or not (args.preset or args.strategy):
             rules += [args.rule] if args.rule in RULES else list(RULES)
         rules += [strategy_rule(PRESETS[key]) for key in args.preset]
         rules += [load_strategy_rule(path) for path in args.strategy]
-        text, code = analyze(factory(years=args.years), " ".join(args.query), rules)
+        text, code = analyze(factory(years=args.years or BACKTEST_YEARS), " ".join(args.query), rules, args.start, args.end)
     except (AthenaError, ValueError) as exc:
         print(f"error: {exc}")
         return 1
