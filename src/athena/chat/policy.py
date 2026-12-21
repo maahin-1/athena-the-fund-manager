@@ -42,6 +42,7 @@ RULES: dict[str, Rule] = {
     "verdict": Rule(Policy.RUN, confirm_if="fresh"),
     "analyse": _CONFIRM,
     "backtest": _CONFIRM,
+    "strategies_save": _CONFIRM,  # it writes the saved strategies the panel shows
     "brokers_status": _BROKER_RUN,
     "brokers_portfolio": _BROKER_RUN,
     "trade_book": _BROKER_RUN,

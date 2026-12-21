@@ -191,7 +191,7 @@ What the tools cover:
 | --- | --- |
 | Research (read-only) | `research`, `verdict`, `valuation`, `fundamentals`, `screen`, `search` |
 | Work that spends model calls | `analyse`, `verdict --fresh` |
-| Backtests and strategies | `backtest`, `strategies_list`, `strategies_show` |
+| Backtests and strategies | `backtest`, `strategies_list`, `strategies_show`, `strategies_save` |
 | Operations | `status`, `jobs_list`, `dashboard_start`, `dashboard_status`, `dashboard_stop`, `tools` |
 | Models | `models_status`, `models_check` |
 | Brokers (paper by default) | `brokers_status`, `brokers_portfolio`, `trade_book`, `trade_orders`, `trade_preview`, `trade_confirm` (paper only), `trade_cancel`, `trade_kill` |
@@ -295,7 +295,7 @@ flowchart LR
 
 - **The model never does arithmetic.** Every ratio, growth rate, valuation and z-score is computed in code. The model interprets; it does not calculate.
 - **Ranges, not points.** Values are given as low, base and high, and conviction is capped until it is calibrated against outcomes.
-- **Point-in-time honesty.** A backtest or verdict only sees data published by its as-of date, so nothing from the future leaks in.
+- **Point-in-time honesty.** A verdict only sees data published by its as-of date, so nothing from the future leaks in. A backtest decides each day from that day's bars and earlier ones only, but its prices are adjusted with every corporate action known today, and its symbols come from today's instrument list; the report states both.
 - **Honest coverage.** Missing data is named, and a stale dataset produces a refusal rather than a quiet guess.
 - **Research never places orders.** Verdicts and the live stream are read-only. An optional broker desk exists, but it is off by default, paper trading comes first, and a real order needs limits you write by hand and a confirmation typed at a console.
 - **Generic fixes.** A defect is fixed for every symbol, never patched for one ticker.

@@ -78,6 +78,29 @@ def _tests_never_use_the_owners_chat_folder(monkeypatch):
         fenced(writes)
 
 
+@pytest.fixture(autouse=True)
+def _tests_never_use_the_owners_lists_folder(monkeypatch):
+    """The saved strategies are kept in the terminal's lists folder under ``.athena``. In every test the owner's folder reads as
+    empty and cannot be written; temporary paths work as usual."""
+    from athena.strategies import saved
+
+    real = saved.SAVED_PATH.parent
+    read, write = saved._read_text, saved._write_text
+
+    def owners(path):
+        return path == real or real in path.parents
+
+    def guarded_read(path):
+        return None if owners(path) else read(path)
+
+    def guarded_write(path, text):
+        assert not owners(path), "a test tried to write the owner's lists folder"
+        write(path, text)
+
+    monkeypatch.setattr(saved, "_read_text", guarded_read)
+    monkeypatch.setattr(saved, "_write_text", guarded_write)
+
+
 def pytest_collection_modifyitems(config, items):
     if config.getoption("--live"):
         return
