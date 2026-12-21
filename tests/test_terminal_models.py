@@ -153,6 +153,25 @@ def test_models_status_op_prints_one_envelope_with_no_key_value(keys, capsys, mo
 
 
 @pytest.mark.parametrize(
+    ("saved", "expected"),
+    [(None, ["openrouter", "nvidia", "openai"]), ((), ["openrouter", "nvidia", "openai"]), (("openai",), ["openai", "openrouter", "nvidia"]), (("nvidia",), ["nvidia", "openrouter", "openai"])],
+    ids=["no-file", "empty-order", "openai-first", "nvidia-first"],
+)
+def test_the_route_operation_lists_providers_in_the_routers_order(keys, capsys, monkeypatch, tmp_path, saved, expected):
+    """What `GET /api/models/status` runs: the helper's `models_status` operation, looked up as the helper does."""
+    settings = tmp_path / ".athena" / "models.json"
+    for attribute, value in (("KEYS_PATH", keys), ("SETTINGS_PATH", settings), ("CHECKS_PATH", tmp_path / "checks.json"), ("USAGE_PATH", tmp_path / "usage.jsonl"), ("ENV_FILE", tmp_path / "no-settings-file")):
+        monkeypatch.setattr(t_status, attribute, value)
+    monkeypatch.setattr(t_status, "find_agent", lambda name, path=None: None)
+    if saved is not None:
+        store.save_settings(store.ModelSettings({}, saved, None, False), settings)
+    reply, _ = run(capsys, terminal_helper.operations()["models_status"])
+    assert reply["data"]["order"] == expected
+    assert [row["name"] for row in reply["data"]["providers"]] == expected
+    assert reply["data"]["order_saved"] is bool(saved)
+
+
+@pytest.mark.parametrize(
     ("op", "function"),
     [("models_status", "models_status"), ("models_key_set", "key_set"), ("models_key_delete", "key_delete")],
 )
