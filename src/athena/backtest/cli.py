@@ -70,11 +70,17 @@ class RuleRun:
 
 
 def run_rules(
-    bars: list[Bar], rules: Sequence[str | Rule | SeriesRule], riskfree: Series, index: Series, config: Config = Config()
+    bars: list[Bar],
+    rules: Sequence[str | Rule | SeriesRule],
+    riskfree: Series,
+    index: Series,
+    config: Config = Config(),
+    start_index: int | None = None,
 ) -> list[RuleRun]:
     """Each rule (a built-in name, a packet rule or a strategy rule) on the real bars and again on blinded bars (ticker
     removed, dates shifted, prices rescaled). The bars are used as given: adjusting them for corporate actions is done before
-    they get here, and only against a recorded event."""
+    they get here, and only against a recorded event. `start_index` (default: the warm-up) is the bar where the evaluation
+    window starts; the blinded run starts at the same bar."""
     unknown = [rule for rule in rules if isinstance(rule, str) and rule not in RULES]
     if unknown:
         raise ValueError(f"unknown rule {unknown[0]!r}; choose from {sorted(RULES)}")
@@ -87,11 +93,11 @@ def run_rules(
     blinded = blind_bars(adjusted)
     runs = []
     for rule in resolved:
-        real = run_backtest(adjusted, rule, config)
+        real = run_backtest(adjusted, rule, config, start_index)
         runs.append(
             RuleRun(
                 summarize(real, riskfree, index),
-                same_decisions(real, run_backtest(blinded, rule, config)),
+                same_decisions(real, run_backtest(blinded, rule, config, start_index)),
                 real,
                 rule.description,
             )
