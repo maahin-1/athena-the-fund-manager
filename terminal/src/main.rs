@@ -4,6 +4,7 @@ mod process;
 mod analysis;
 mod angel;
 mod bars;
+mod chat_job;
 mod calendar;
 mod config;
 mod deriv_quotes;
@@ -19,8 +20,11 @@ mod flow_board;
 mod fundamentals;
 mod hub;
 mod helper;
+mod portfolio;
+mod launch_token;
 mod layouts;
 mod live_bars;
+mod models;
 mod search;
 mod sentiment;
 mod poll;
@@ -226,6 +230,14 @@ async fn main() {
         }
     };
     let port = listener.local_addr().map(|a| a.port()).unwrap_or(args.port);
+    // made before anything is served; it lives only in memory and in the page this run hands out
+    let token = match launch_token::LaunchToken::generate() {
+        Ok(t) => Arc::new(t),
+        Err(_) => {
+            println!("error: no random source for the launch token");
+            std::process::exit(1);
+        }
+    };
     let hub = Hub::new();
     let (status, _keep) = watch::channel(if args.fake_feed { FeedStatus::On } else { FeedStatus::Connecting });
     let shutdown = CancellationToken::new();
@@ -294,6 +306,21 @@ async fn main() {
         tokio::spawn(async move { h.warm().await });
     }
     let flow_board = Arc::new(flow_board::FlowBoard::standard(args.fund_python.as_deref().unwrap_or(&args.python), args.derivs_store.clone()).with_helpers(board_helper).with_journal(work_dir.join("work-held-flow_board.json")));
+    // the portfolio column reads the broker: one helper of its own (one broker login at a time, and a Fundamentals page never waits behind it); `--no-warm`: it never serves a page or a valuation, so it does not build one at start
+    let portfolio_helper = Arc::new(helper::Helpers::named("portfolio_helper", vec![args.fund_python.as_deref().unwrap_or(&args.python).to_string(), "-m".into(), "athena.terminal_helper".into(), "--no-warm".into()], 1, journal("portfolio_helper")));
+    let portfolio_helper_view = portfolio_helper.pool_view();
+    let portfolio = portfolio::PortfolioCache::standard(portfolio_helper);
+    // model settings and provider keys: a helper of their own, so saving a key never waits behind a page or a broker read. It never serves a page, so `--no-warm`; the process is started
+    // now, so the first settings request does not pay for Python's start out of its own time limit
+    let settings_helper = Arc::new(helper::Helpers::named("settings_helper", vec![args.fund_python.as_deref().unwrap_or(&args.python).to_string(), "-m".into(), "athena.terminal_helper".into(), "--no-warm".into()], 1, journal("settings_helper")));
+    let settings_helper_view = settings_helper.pool_view();
+    {
+        let h = settings_helper.clone();
+        tokio::spawn(async move { h.warm().await });
+    }
+    let models = models::ModelsAdmin::standard(settings_helper);
+    let chat = chat_job::ChatJobs::standard(args.fund_python.as_deref().unwrap_or(&args.python));
+    let models_check = models::ModelsCheck::standard(args.fund_python.as_deref().unwrap_or(&args.python));
     let chart_explain = Arc::new(chart_explain::ChartExplain::standard(args.fund_python.as_deref().unwrap_or(&args.python)));
     let ipo = Arc::new(ipo::IpoJobs::standard(args.fund_python.as_deref().unwrap_or(&args.python), bars.warehouse.clone()));
     let forensic = forensic_job::ForensicJobs::standard(args.fund_python.as_deref().unwrap_or(&args.python), bars.warehouse.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from(".athena")));
@@ -306,11 +333,13 @@ async fn main() {
     work.register(analyse.pool_view());
     work.register(helpers.pool_view());
     work.register(board_helper_view);
+    work.register(portfolio_helper_view);
+    work.register(settings_helper_view);
     work.register(fundamentals.admission_view());
     work.register(flow_board.admission_view());
     work.register(adjusted_admission.view());
     let work_for_shutdown = work.clone();
-    let state = AppState { hub, status, port, web_dir: args.web_dir, bars, layouts, verdicts, analyse, work, fundamentals, flow_board, chart_explain, sentiment, ipo, forensic, indices: index_store, lists, search, fund_fetch, pyind, derivs, deriv_quotes, live_derivs: !args.fake_feed };
+    let state = AppState { hub, status, port, web_dir: args.web_dir, bars, layouts, verdicts, analyse, work, fundamentals, flow_board, chart_explain, sentiment, ipo, forensic, indices: index_store, lists, search, fund_fetch, pyind, derivs, deriv_quotes, live_derivs: !args.fake_feed, portfolio, models, chat, models_check, token };
     println!("athena-terminal on http://127.0.0.1:{port}{}", if args.fake_feed { " (fake feed)" } else { "" });
     let stop = shutdown.clone();
     let result = axum::serve(listener, router(state))

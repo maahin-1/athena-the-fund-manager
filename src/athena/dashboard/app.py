@@ -42,7 +42,7 @@ BACKTEST_NOTE = "Past results do not predict future ones."
 class ViewService(Protocol):
     def view(self, query: str, overlay: Overlay | None = None, list_relatives: bool = False) -> DashboardView: ...
 
-    def backtest(self, identifier: str, rules: Sequence[str | Rule | SeriesRule] | None = None) -> BacktestView: ...
+    def backtest_view(self, identifier: str, rules: Sequence[str | Rule | SeriesRule] | None = None) -> BacktestView: ...
 
 
 def _show(value: str | float) -> str:
@@ -259,7 +259,7 @@ def _backtest_section(service: ViewService, identifier: str) -> None:
         return
     try:
         with st.spinner("Downloading history and replaying every trading day..."):
-            result = _remembered("backtest", f"{identifier}|{token}", lambda: service.backtest(identifier, rules))
+            result = _remembered("backtest", f"{identifier}|{token}", lambda: service.backtest_view(identifier, rules))
     except (AthenaError, ValueError) as exc:
         st.error(str(exc))
         return

@@ -3,6 +3,7 @@ import { gaugeSvg, seasonalsSvg } from '../details/draw';
 import { performance, type PerfRow } from '../details/perf';
 import { seasonals } from '../details/seasonals';
 import { frameBars, technicals, type Frame, type Label, type Summary, type Vote } from '../details/technicals';
+import { GAUGE_NOTICE } from '../disclaimer';
 import type { Quote } from '../feed';
 import { compact, pct, price, signed } from '../format';
 import { isIndexSymbol } from '../watchlists/model';
@@ -282,7 +283,7 @@ export class DetailsPanel extends Panel {
     if (!t) return void box.append(this.note('not enough history on this timeframe'));
     const wrap = el('div', 'gauge');
     wrap.append(gaugeSvg(t.summary.score), el('div', `gauge-label ${verdictClass(t.summary.label)}`, t.summary.label));
-    box.append(wrap);
+    box.append(wrap, this.note(GAUGE_NOTICE));
     const counts = (name: string, s: Summary) => {
       const line = el('div', 'tech-row');
       line.append(el('span', 'k', name), el('span', 'dn', String(s.sell)), el('span', 'flat', String(s.neutral)), el('span', 'up', String(s.buy)), el('span', `v ${verdictClass(s.label)}`, s.label));

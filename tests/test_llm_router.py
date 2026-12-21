@@ -2,7 +2,7 @@ import pytest
 
 from athena.contracts import AllSourcesFailed, AthenaError
 from athena.llm.client import OpenAICompatibleClient
-from athena.llm.router import PROVIDERS, ROLE_TIERS, TIERS, FallbackLLM, StaticRouter, build_router
+from athena.llm.router import DEFAULT_PROVIDER_ORDER, PROVIDERS, ROLE_TIERS, TIERS, FallbackLLM, StaticRouter, build_router, provider_order
 from llm_fakes import FakePost, FakeResponse
 
 
@@ -73,11 +73,28 @@ def test_build_router_uses_only_providers_with_keys(tmp_path):
     assert strong.names == ["nvidia:nvidia/nemotron-3-ultra-550b-a55b"]
 
 
-def test_build_router_with_all_keys_chains_nvidia_then_openrouter_then_openai(tmp_path):
+def test_build_router_with_all_keys_chains_openrouter_then_nvidia_then_openai(tmp_path):
     environ = {"NVIDIA_API_KEY": "k1", "OPENROUTER_API_KEY": "k2", "OPENAI_API_KEY": "k3"}
     router = build_router(env_file=tmp_path / "none.env", environ=environ)
     names = router.client_for("specialist").names
-    assert [n.split(":")[0] for n in names] == ["nvidia", "openrouter", "openai", "nvidia", "openrouter"]  # the last two are the strong model, added when the mid-tier model was withdrawn
+    assert [n.split(":")[0] for n in names] == ["openrouter", "openrouter", "nvidia", "nvidia", "openai"]  # OpenRouter is primary; the second of each pair is the strong model, added when the mid-tier model was withdrawn
+
+
+def test_provider_order_is_the_order_the_router_really_uses(tmp_path):
+    """The dashboard shows `provider_order`: no saved order is the built-in order; saved names come first, the rest follow in built-in order."""
+    from athena.llm.store import ModelSettings, save_settings
+
+    assert DEFAULT_PROVIDER_ORDER == ("openrouter", "nvidia", "openai")
+    assert provider_order(()) == list(DEFAULT_PROVIDER_ORDER)
+    assert provider_order(("openai",)) == ["openai", "openrouter", "nvidia"]
+    assert provider_order(("nvidia", "openai")) == ["nvidia", "openai", "openrouter"]
+    keys = {"NVIDIA_API_KEY": "k1", "OPENROUTER_API_KEY": "k2", "OPENAI_API_KEY": "k3"}
+    for saved in ((), ("openai",), ("nvidia", "openai"), ("openai", "nvidia", "openrouter")):
+        settings = tmp_path / "models.json"
+        save_settings(ModelSettings({}, saved, None, False), settings)
+        router = build_router(env_file=tmp_path / "no-settings-file", environ=keys, settings_path=settings)
+        used = list(dict.fromkeys(n.split(":")[0] for n in router.client_for("specialist").names))
+        assert used == provider_order(saved), saved
 
 
 def test_build_router_without_any_key_raises(tmp_path):

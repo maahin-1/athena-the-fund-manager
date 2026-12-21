@@ -57,10 +57,14 @@ def decide(bars: Sequence[Bar], index: int, rule: Rule, holding: bool, window: i
     return (EXIT if holding else ENTRY) if wants else None, (atr["value"] if atr else None)
 
 
-def run_backtest(bars: Sequence[Bar], rule: Rule | SeriesRule, config: Config = Config()) -> BacktestResult:
+def run_backtest(
+    bars: Sequence[Bar], rule: Rule | SeriesRule, config: Config = Config(), start_index: int | None = None
+) -> BacktestResult:
     """Long-only, one position, all in. Decisions use only information up to a bar's close and are filled at the next
     bar's open, so nothing can see the future; a protective stop fills at the stop price, or at the open if the bar
-    gaps through it."""
+    gaps through it. The evaluation window starts at bar `start_index` (`config.warmup_bars` when None): the loop, the
+    first fill, the buy-and-hold start and the result's days begin there, and the bars before it only feed the rule's
+    indicators. The bars passed in are the whole history up to the window's end: callers drop later bars first."""
     if isinstance(rule, SeriesRule):
         config = replace(  # the strategy decides its own stops, target, time limit and size
             config, stop_atr_multiple=rule.stop_atr, trailing_stop_atr=rule.trailing_stop_atr, take_profit_pct=rule.take_profit_pct,
@@ -73,6 +77,11 @@ def run_backtest(bars: Sequence[Bar], rule: Rule | SeriesRule, config: Config = 
         raise InsufficientData("the bars contain repeated trading days")
     if len(ordered) <= config.warmup_bars + 1:
         raise InsufficientData(f"a backtest needs more than {config.warmup_bars + 1} daily bars, got {len(ordered)}")
+    first_index = config.warmup_bars if start_index is None else start_index
+    if first_index < config.warmup_bars:
+        raise InsufficientData(f"the start index {first_index} is inside the warm-up of {config.warmup_bars} bars")
+    if first_index > len(ordered) - 2:
+        raise InsufficientData(f"the start index {first_index} leaves fewer than two bars to trade in {len(ordered)} bars")
 
     if isinstance(rule, SeriesRule):
         decider = rule.prepare(candles).decide
@@ -101,7 +110,7 @@ def run_backtest(bars: Sequence[Bar], rule: Rule | SeriesRule, config: Config = 
         shares, stop, trail, target, trail_distance, high_water, held = 0.0, None, None, None, None, None, 0
         entry_day = entry_price = entry_cost_base = None
 
-    for i in range(config.warmup_bars, len(candles)):
+    for i in range(first_index, len(candles)):
         bar = candles[i]
         if pending == ENTRY and shares == 0:
             invested = cash * fraction
@@ -138,14 +147,14 @@ def run_backtest(bars: Sequence[Bar], rule: Rule | SeriesRule, config: Config = 
             if shares > 0 and config.max_hold_bars and held >= config.max_hold_bars and pending != EXIT:
                 pending, pending_reason = EXIT, "time"
 
-    first = candles[config.warmup_bars]
+    first = candles[first_index]
     bought = config.initial_cash / (first.open * (1 + cost))
-    benchmark = [bought * c.close for c in candles[config.warmup_bars :]]
+    benchmark = [bought * c.close for c in candles[first_index:]]
     benchmark[-1] = bought * candles[-1].close * (1 - cost)  # liquidated at the end, so costs match the strategy's
     if shares > 0:
         equity[-1] = cash + shares * candles[-1].close * (1 - cost)
     return BacktestResult(
-        rule.name, config, tuple(c.day for c in candles[config.warmup_bars :]), tuple(equity), tuple(in_market),
+        rule.name, config, tuple(c.day for c in candles[first_index:]), tuple(equity), tuple(in_market),
         tuple(trades), tuple(benchmark),
     )
 

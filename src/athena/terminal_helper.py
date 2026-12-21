@@ -4,7 +4,7 @@ Starting Python and importing the modules took most of each request (about 1.2 s
 valuation 0.2 s and a chart's daily bars 0.3 s. Each request runs the same command-line entry the server used to start (`athena.fundamentals.page`,
 `athena.valuation.page`, `athena.warehouse.chart_bars`) with the same arguments, so the answer is byte for byte what the command prints.
 
-    python -m athena.terminal_helper
+    python -m athena.terminal_helper [--no-warm]
 
     in:   {"id": 1, "op": "page", "args": ["TCS", "--basis", "consolidated", "--store", ".athena/fundamentals.duckdb", "--price", "3200"]}
     out:  {"ready": true}                                        (once, when the modules are loaded)
@@ -25,13 +25,59 @@ MAX_ARGS = 16
 MAX_ARG = 300
 
 
+def portfolio(argv: Sequence[str]) -> int:
+    """The ``brokers_portfolio`` tool's envelope, as one line of JSON. Whatever a library prints while the brokers are read goes to stderr, not into the reply."""
+    from athena.agent import tools
+    from athena.agent.envelope import dumps
+
+    with contextlib.redirect_stdout(sys.stderr):  # loading the tools prints too: nothing may reach stdout but the reply
+        tools.load_all()
+        result = tools.call("brokers_portfolio", {})
+    print(dumps(result))
+    return 0
+
+
+def models_status(argv: Sequence[str]) -> int:
+    from athena import terminal_models
+
+    return terminal_models.models_status(argv)
+
+
+def models_key_set(argv: Sequence[str]) -> int:
+    from athena import terminal_models
+
+    return terminal_models.key_set(argv)
+
+
+def models_key_delete(argv: Sequence[str]) -> int:
+    from athena import terminal_models
+
+    return terminal_models.key_delete(argv)
+
+
+def _chat(name: str) -> Callable[[Sequence[str]], int]:
+    """A chat operation, imported when it is first called, so the helper starts without them."""
+    def run(argv: Sequence[str]) -> int:
+        from athena import terminal_chat
+
+        return getattr(terminal_chat, name)(argv)
+
+    run.__name__ = name
+    return run
+
+
+CHAT_OPERATIONS = ("chat_history", "chat_clear", "chat_settings_get", "chat_settings_set", "models_settings_save", "setup_status")
+
+
 def operations() -> dict[str, Callable[[Sequence[str]], int]]:
     from athena.flow import board
     from athena.fundamentals import page
     from athena.valuation import page as valuation
     from athena.warehouse import chart_bars
 
-    return {"page": page.main, "valuation": valuation.main, "chart_bars": chart_bars.main, "flow_board": board.main}
+    return {"page": page.main, "valuation": valuation.main, "chart_bars": chart_bars.main, "flow_board": board.main, "portfolio": portfolio,
+            "models_status": models_status, "models_key_set": models_key_set, "models_key_delete": models_key_delete,
+            **{name: _chat(name) for name in CHAT_OPERATIONS}}
 
 
 def handle(ops: dict[str, Callable[[Sequence[str]], int]], request: dict[str, Any]) -> dict[str, Any]:
@@ -76,11 +122,14 @@ def serve(lines: TextIO, write: TextIO, ops: dict[str, Callable[[Sequence[str]],
         write.flush()
 
 
-def main() -> int:
+def main(argv: Sequence[str] | None = None) -> int:
+    """Serve requests on stdin. ``--no-warm`` skips the throwaway page and valuation: the pool that only reads the broker never asks for either."""
+    args = list(sys.argv[1:] if argv is None else argv)
     protocol = sys.stdout
     sys.stdout = sys.stderr  # a stray print from a library must not break the protocol
     ops = operations()
-    warm(ops)
+    if "--no-warm" not in args:
+        warm(ops)
     serve(sys.stdin, protocol, ops)
     return 0
 

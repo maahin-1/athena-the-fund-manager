@@ -7,7 +7,9 @@ secret each time, so the login needs no browser. This is for reading prices only
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Sequence
+import contextlib
+import io
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -38,6 +40,36 @@ def settings(env_file: Path | str = DEFAULT_ENV_FILE) -> dict[str, str]:
     return values
 
 
+@contextlib.contextmanager
+def quiet_sdk() -> Iterator[None]:
+    """Hold the SmartAPI SDK's logging off while one of its calls runs.
+
+    The SDK (smartapi-python 1.5.3, `smartConnect.py`) opens a log file `logs/<date>/app.log` in the current directory (`logzero.logfile`, line 134, every time a `SmartConnect` is built) and logs at ERROR
+    level the whole request, headers and body included (lines 221 and 246): the API key, the client code, the PIN and the six-digit code go to that file and to stderr. So, while the SDK runs:
+    logzero's file log is switched off and cannot be switched on again by the SDK, its logger is disabled, and anything written to stderr is caught and thrown away. The earlier state is
+    restored afterwards. Nothing here changes what the SDK returns or raises."""
+    try:
+        import logzero
+    except ImportError:  # no logzero, no SDK: nothing can write
+        logzero = None
+    caught = io.StringIO()
+    if logzero is None:
+        with contextlib.redirect_stderr(caught):
+            yield
+        return
+    was_disabled, real_logfile = logzero.logger.disabled, logzero.logfile
+    logzero.logfile(None)  # drops any file handler already attached, and closes its file
+    logzero.logger.disabled = True
+    logzero.logfile = lambda *args, **kwargs: None  # the SDK's own call to open its log file now does nothing
+    try:
+        with contextlib.redirect_stderr(caught):
+            yield
+    finally:
+        logzero.logfile = real_logfile
+        logzero.logger.disabled = was_disabled
+        caught.close()  # whatever was written to stderr is dropped, unread
+
+
 def login(
     api_key: str, client_code: str, pin: str, totp_secret: str,
     connect: Callable[[str], Any] | None = None, totp: Callable[[str], str] | None = None,
@@ -55,19 +87,23 @@ def login(
         code = totp(totp_secret)
     except Exception:  # pyotp raises on a secret that is not base32
         raise AthenaError("ANGEL_TOTP_SECRET is not a valid TOTP secret (it should be the text key beside the QR code)") from None
-    client = connect(api_key)
-    try:
-        reply = client.generateSession(client_code, pin, code)
-    except Exception as exc:
-        raise AthenaError(f"the login request failed: {type(exc).__name__}") from None
-    if not reply or not reply.get("status"):
-        message = str((reply or {}).get("message") or "no reason given")[:120]
-        raise AthenaError(f"Angel One refused the login: {message}")
-    data = reply.get("data") or {}
-    try:
-        feed = client.getfeedToken() or ""
-    except Exception:
-        feed = ""
+    with quiet_sdk():  # every call into the SDK is inside this block
+        try:
+            client = connect(api_key)
+        except Exception as exc:
+            raise AthenaError(f"the login request failed: {type(exc).__name__}") from None
+        try:
+            reply = client.generateSession(client_code, pin, code)
+        except Exception as exc:
+            raise AthenaError(f"the login request failed: {type(exc).__name__}") from None
+        if not reply or not reply.get("status"):
+            message = str((reply or {}).get("message") or "no reason given")[:120]
+            raise AthenaError(f"Angel One refused the login: {message}")
+        data = reply.get("data") or {}
+        try:
+            feed = client.getfeedToken() or ""
+        except Exception:
+            feed = ""
     return Session(api_key, client_code, str(data.get("jwtToken", "")), str(feed), str(data.get("refreshToken", "")))
 
 

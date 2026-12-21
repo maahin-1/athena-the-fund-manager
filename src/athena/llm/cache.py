@@ -13,12 +13,17 @@ from pathlib import Path
 from typing import Any
 
 from athena.llm import envelope
+from athena.llm.families import UNKNOWN, family_of
 
 CACHE_PATH = Path(".athena") / "llm_cache.sqlite"
 TTL_DAYS = 7
 
 
-def key(tier: str, system: str, user: str) -> str:
+def key(tier: str, system: str, user: str, scope: str = "") -> str:
+    """``scope`` is the list of models asked, given only where the owner's model settings changed it; without one the key
+    is the same as ever."""
+    if scope:
+        tier = f"{tier}\x01{scope}"
     return hashlib.sha256(f"{tier}\x00{system}\x00{user}".encode()).hexdigest()
 
 
@@ -73,10 +78,12 @@ class ReplyCache:
 
 class CachedLLM:
     """Answers from the cache when it can, else asks the client and keeps the reply. Passes `names`, `last_source` and `last_usage` through; after a hit `last_source` is
-    "cache (<model>)" and `last_usage` is empty, so a hit adds nothing to the metered usage."""
+    "cache (<model>)" and `last_usage` is empty, so a hit adds nothing to the metered usage. With `avoid` (a model family), the replies are kept under a key of their own (`<tier>-other`), so that the
+    plain client of the tier never gets them, and one first made by that family, or by one that cannot be told, is not used: a fallback may have made it."""
 
-    def __init__(self, inner: Any, tier: str, cache: ReplyCache):
-        self._inner, self._tier, self._cache = inner, tier, cache
+    def __init__(self, inner: Any, tier: str, cache: ReplyCache, avoid: str = "", scope: str = ""):
+        self._inner, self._tier, self._cache, self._avoid, self._scope = inner, tier, cache, avoid, scope
+        self._key_tier = f"{tier}-other" if avoid else tier  # a client that avoids a family keeps its replies to itself
         self._source, self._usage = "", {}
         self._last_key = ""
 
@@ -93,8 +100,10 @@ class CachedLLM:
         return dict(self._usage)
 
     def complete(self, system: str, user: str) -> str:
-        k = self._last_key = key(self._tier, system, user)
+        k = self._last_key = key(self._key_tier, system, user, self._scope)
         hit = self._cache.get(k)
+        if hit is not None and self._avoid and family_of(hit[1]) in (self._avoid, UNKNOWN):
+            hit = None
         if hit is not None:
             self._source, self._usage = f"cache ({hit[1]})", {}
             envelope.note_call(tier=self._tier, origin="cache", cache_key=k[:16], cache_origin_model=hit[1] or envelope.UNKNOWN, responding_model=f"cache ({hit[1] or envelope.UNKNOWN})", attempts=[],

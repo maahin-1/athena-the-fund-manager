@@ -171,3 +171,60 @@ def test_two_runs_count_as_the_same_decisions_only_if_days_trades_reasons_and_re
     assert not same_decisions(base, replace(base, trades=base.trades[:-1]))
     assert not same_decisions(base, replace(base, trades=(replace(base.trades[0], reason="stop"), *base.trades[1:])))
     assert not same_decisions(base, replace(base, in_market=tuple(not held for held in base.in_market)))
+
+
+# ---- a start index: the window can start later than the warm-up, and bars before it only warm the indicators ----
+
+
+def zigzag(count=90):
+    return make_bars([100.0 + i * 0.2 + ((i * 7) % 11) * 1.5 - (4.0 if i % 17 == 0 else 0.0) for i in range(count)])
+
+
+def fields(result):
+    return (result.rule, result.days, result.equity, result.in_market, result.trades, result.benchmark)
+
+
+def test_no_fill_no_benchmark_and_no_equity_point_before_the_start_index():
+    bars = zigzag()
+    candles = candles_from_bars(bars)
+    start = 45
+    for rule in (IN_OUT, ALWAYS_IN, RULES["trend"]):
+        result = run_backtest(bars, rule, SMALL, start_index=start)
+        assert result.days == tuple(c.day for c in candles[start:])
+        assert len(result.equity) == len(result.in_market) == len(result.benchmark) == len(candles) - start
+        assert all(trade.entry_day > candles[start].day and trade.exit_day > candles[start].day for trade in result.trades)
+    held = run_backtest(bars, ALWAYS_IN, SMALL, start_index=start)
+    assert held.in_market[0] is False and held.trades == () and held.equity[0] == 100.0  # decided at the close of the first day
+    assert run_backtest(bars, NEVER, SMALL, start_index=start).benchmark[-1] == pytest.approx(100.0 * candles[-1].close / candles[start].open)
+
+
+def test_a_start_index_equals_a_run_whose_warm_up_is_that_long():
+    bars = zigzag()
+    for config in (SMALL, replace(SMALL, stop_atr_multiple=2.0, cost_bps_per_side=15.0, take_profit_pct=8.0)):
+        for rule in (IN_OUT, RULES["trend"]):
+            for start in (20, 33, 70):
+                late = run_backtest(bars, rule, config, start_index=start)
+                warmed = run_backtest(bars, rule, replace(config, warmup_bars=start))
+                assert fields(late) == fields(warmed)
+    assert run_backtest(bars, IN_OUT, SMALL).days == run_backtest(bars, IN_OUT, SMALL, start_index=SMALL.warmup_bars).days  # None is the warm-up
+
+
+def test_a_start_index_inside_the_warm_up_or_past_the_last_bar_but_one_is_refused():
+    bars = climbing(60)
+    with pytest.raises(InsufficientData, match="start index 19 .*warm-up of 20"):
+        run_backtest(bars, IN_OUT, SMALL, start_index=19)
+    with pytest.raises(InsufficientData, match="start index 59 .*60 bars"):
+        run_backtest(bars, IN_OUT, SMALL, start_index=59)
+    assert len(run_backtest(bars, IN_OUT, SMALL, start_index=58).days) == 2  # the last bar but one is the latest that can still trade
+
+
+def test_a_later_bar_never_changes_an_earlier_decision_whatever_the_start_index():
+    bars = zigzag(120)
+    cut = 90
+    future = [replace(b, open=b.open * 3, high=b.high * 3, low=b.low * 3, close=b.close * 3) for b in bars[cut:]]
+    for rule in (IN_OUT, RULES["trend"]):
+        short = run_backtest(bars[:cut], rule, SMALL, start_index=40)
+        long = run_backtest([*bars[:cut], *future], rule, SMALL, start_index=40)
+        n = len(short.equity) - 1  # the last bar of a shorter run is liquidated with its exit cost
+        assert short.equity[:n] == long.equity[:n] and short.in_market[:n] == long.in_market[:n] and short.days == long.days[: len(short.days)]
+        assert all(a == b for a, b in zip(short.trades[:-1], long.trades))
