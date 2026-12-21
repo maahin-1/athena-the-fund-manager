@@ -664,6 +664,7 @@ def test_models_status_without_any_settings(models):
     data = _models()
     assert data["providers"] == [{"name": n, "key": "not set", "enabled": True} for n in ("openrouter", "nvidia", "openai")]
     assert data["order"] == ["openrouter", "nvidia", "openai"]
+    assert data["order_saved"] is False
     agents = {row["name"]: row for row in data["agents"]}
     assert set(agents) == set(AGENTS)
     assert agents["claude-code"] == {"name": "claude-code", "found": True, "supported": True, "reason": "", "enabled": False, "chosen": False, "check": "not checked"}
@@ -671,6 +672,16 @@ def test_models_status_without_any_settings(models):
     assert data["judge_other_family"] is False and data["judge_note"] is None
     assert data["last_answer"] is None and data["settings_problem"] is None
     assert not models.settings.parent.exists()  # reading creates nothing
+
+
+def test_models_status_lists_a_saved_partial_order_first_then_the_rest_as_the_router_has_them(models):
+    store.save_settings(ModelSettings({}, ("nvidia",), None, False), models.settings)
+    assert _models()["order"] == ["nvidia", "openrouter", "openai"]
+    store.save_settings(ModelSettings({}, ("openai", "nvidia"), None, False), models.settings)
+    assert _models()["order"] == ["openai", "nvidia", "openrouter"]
+    store.save_settings(ModelSettings({"openai": False}, (), None, False), models.settings)  # settings without an order
+    data = _models()
+    assert data["order"] == ["openrouter", "nvidia", "openai"] and data["order_saved"] is False
 
 
 def test_models_status_shows_the_settings_and_no_key(models, monkeypatch):
@@ -686,6 +697,7 @@ def test_models_status_shows_the_settings_and_no_key(models, monkeypatch):
         {"name": "nvidia", "key": "set", "enabled": True},
     ]
     assert data["order"] == ["openai", "openrouter", "nvidia"]
+    assert data["order_saved"] is True
     claude = next(row for row in data["agents"] if row["name"] == "claude-code")
     assert claude["enabled"] is True and claude["chosen"] is True
     assert data["judge_other_family"] is True

@@ -219,6 +219,26 @@ describe('the settings area', () => {
     expect(saves()[0]!.body!.order).toEqual(['nvidia', 'openrouter', 'openai']);
   });
 
+  it('saving without touching the order saves no order while none is saved', async () => {
+    model = status({ order: ['openrouter', 'nvidia', 'openai'], order_saved: false });
+    await open();
+    expect(readStatus(model)!.orderSaved).toBe(false);
+    q<HTMLInputElement>('.set-judge-on input').click();
+    await settle();
+    expect(saves()[0]!.body!.order).toEqual([]); // the router's built-in order stays the one in force
+  });
+
+  it('saving without touching a saved order keeps it, and a status without the flag counts as none saved', async () => {
+    model = status({ order: ['openai', 'openrouter', 'nvidia'], order_saved: true });
+    await open();
+    q<HTMLInputElement>('.set-judge-on input').click();
+    await settle();
+    expect(saves()[0]!.body!.order).toEqual(['openai', 'openrouter', 'nvidia']);
+    const bare = status();
+    delete (bare as Record<string, unknown>).order_saved;
+    expect(readStatus(bare)!.orderSaved).toBe(false);
+  });
+
   it('the judge box and its note, and server text is drawn as text', async () => {
     model = status({ judge_other_family: true, judge_note: '<b>no judge</b> of another family' });
     await open();

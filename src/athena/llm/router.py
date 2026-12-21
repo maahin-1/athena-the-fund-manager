@@ -80,6 +80,14 @@ TIERS: dict[str, tuple[tuple[str, str], ...]] = {
 TIERS["judge"] = (("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"), ("nvidia", "nvidia/nemotron-3-ultra-550b-a55b"), ("openai", "gpt-5.4"))
 # The tiers when the owner asks for a judge of another family (`judge_other_family`), and only then. 20 December 2026: the free Gemma (already in the cheap tier; a Google model) is put
 # before the paid model, so that a judge of another family than NVIDIA analysts costs nothing.
+DEFAULT_PROVIDER_ORDER: tuple[str, ...] = tuple(dict.fromkeys(provider for tier in TIERS.values() for provider, _ in tier))  # the built-in order: where each provider first appears in the tiers
+
+
+def provider_order(saved: Sequence[str] = ()) -> list[str]:
+    """The providers in the order ``build_router`` tries them: the saved names first, then the rest in the built-in order. No saved order is the built-in order."""
+    return [name for name in dict.fromkeys((*saved, *DEFAULT_PROVIDER_ORDER)) if name in PROVIDERS]
+
+
 OTHER_FAMILY_TIERS = {**TIERS, "judge": (*TIERS["judge"][:2], ("openrouter", "google/gemma-4-26b-a4b-it:free"), *TIERS["judge"][2:])}
 ROLE_TIERS = {"resolver": "cheap", "specialist": "mid", "judge": "judge", "reader": "cheap", "reader_retry": "mid", "chat": "mid"}  # reader: a question about a few passages of a long document; its retry after a failed quote check
 DEFAULT_TIER = "mid"
