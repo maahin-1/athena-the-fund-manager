@@ -96,7 +96,7 @@ TASKS: tuple[Task, ...] = (
     Task("documents", ("athena.fundamentals.documents", "--universe", "all", "--resume"), 24, (), 12, ("nse", "writer:fundamentals.duckdb")),
     Task("annual_reports", ("athena.fundamentals.annual_reports", "--universe", "nifty500", "--resume", "--back-to", "2016"), 24, (), 12, ("nse", "writer:fundamentals.duckdb")),
     Task("valuation_snapshot", ("athena.valuation", "snapshot"), 24, ("writer:valuation_ledger.duckdb",), 1),
-    Task("checks", ("athena.ops", "check"), 6, (), 0.2),
+    Task("checks", ("athena.ops", "check", "--record"), 6, (), 0.2),
 )
 
 

@@ -112,7 +112,7 @@ def _tests_never_touch_the_owners_jobs_files():
     from athena.ops import filelock, jobs
 
     root = Path(__file__).resolve().parents[1] / ".athena"
-    files = {root / "jobs.json", root / "supervisor.json"}
+    files = {root / "jobs.json", root / "supervisor.json", root / "checks.json"}
     locks_dir = root / "locks"
 
     def owners(path):
