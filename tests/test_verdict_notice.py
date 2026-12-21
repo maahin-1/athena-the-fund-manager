@@ -88,8 +88,11 @@ def test_the_analyse_tool_has_the_disclaimer(world, monkeypatch):
 
 
 def test_the_backtest_tool_has_the_disclaimer(monkeypatch):
-    monkeypatch.setattr("athena.backtest.cli.main", lambda argv: print("report") or 0)
-    assert tools.call("backtest", {"symbol": "SBIN"})["disclaimer"] == FIELD
+    from athena.agent import t_backtest
+    from test_backtest_request import world as backtest_world
+
+    monkeypatch.setattr(t_backtest, "_world", backtest_world)
+    assert tools.call("backtest", {"symbols": ["SBIN"]})["disclaimer"] == FIELD
 
 
 def test_the_text_form_keeps_the_disclaimer(world):

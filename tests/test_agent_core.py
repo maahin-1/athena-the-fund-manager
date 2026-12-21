@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime
 
 import pytest
 
+from athena.llm import store
 from athena.agent import capture, envelope, tools
 
 
@@ -429,3 +431,116 @@ def test_the_unknown_tool_hint_points_at_a_command_that_exists(capsys):
     assert cli.main(["tools"]) == 0
     printed = json.loads(capsys.readouterr().out)
     assert printed["ok"] is True and [row["name"] for row in printed["data"]] == sorted(tools.REGISTRY)
+
+
+def test_redact_hides_a_key_stored_from_the_dashboard_and_reads_it_again(monkeypatch, tmp_path):
+    now = [1000.0]
+    keys = tmp_path / ".athena" / "keys.json"
+    monkeypatch.setattr(tools, "_now", lambda: now[0])
+    monkeypatch.setattr(tools, "KEYS_PATH", keys)
+    monkeypatch.setattr(tools, "_secret_cache", None)
+    text = "refused for stored-value-1234567890 and short12"
+    assert tools.redact(text) == text  # nothing is stored yet
+
+    store.set_key("OPENAI_API_KEY", "stored-value-1234567890", keys)
+    store.set_key("NVIDIA_API_KEY", "short12", keys)
+    now[0] += tools.SECRET_CACHE_SECONDS
+
+    assert tools.redact(text) == "refused for <redacted> and short12"  # under 8 characters: kept
+
+
+def test_a_key_stored_while_running_is_redacted_at_once(monkeypatch, tmp_path):
+    """The dashboard stores a key in one process; every other warm process must hide it before the next cache read is due."""
+    keys = tmp_path / ".athena" / "keys.json"
+    monkeypatch.setattr(tools, "_now", lambda: 1000.0)
+    monkeypatch.setattr(tools, "KEYS_PATH", keys)
+    monkeypatch.setattr(tools, "_secret_cache", None)
+    text = "refused for stored-value-1234567890 and other-value-1234567890"
+    assert tools.redact(text) == text  # no key file yet
+
+    store.set_key("OPENAI_API_KEY", "stored-value-1234567890", keys)
+    assert tools.redact(text) == "refused for <redacted> and other-value-1234567890"
+    store.set_key("NVIDIA_API_KEY", "other-value-1234567890", keys)
+    assert tools.redact(text) == "refused for <redacted> and <redacted>"
+
+
+def test_reset_secret_cache_reads_the_keys_again(monkeypatch, tmp_path):
+    monkeypatch.setattr(tools, "KEYS_PATH", tmp_path / ".athena" / "keys.json")
+    settings = {"OPENAI_API_KEY": ""}
+    monkeypatch.setattr(tools, "_now", lambda: 1000.0)
+    monkeypatch.setattr(tools, "read_setting", lambda name, *a, **k: settings.get(name, ""))
+    monkeypatch.setattr(tools, "_secret_cache", None)
+    text = "refused for sk-late-1234567890"
+    assert tools.redact(text) == text
+    settings["OPENAI_API_KEY"] = "sk-late-1234567890"
+    assert tools.redact(text) == text  # cached
+    tools.reset_secret_cache()
+    assert tools.redact(text) == "refused for <redacted>"
+
+
+@pytest.fixture
+def stored_keys(monkeypatch, tmp_path):
+    """A key store in a temporary folder, a clock that stands still and no key in the settings."""
+    keys = tmp_path / ".athena" / "keys.json"
+    monkeypatch.setattr(tools, "_now", lambda: 1000.0)
+    monkeypatch.setattr(tools, "KEYS_PATH", keys)
+    monkeypatch.setattr(tools, "read_setting", lambda name, *a, **k: "")
+    monkeypatch.setattr(tools, "_secret_cache", None)
+    return keys
+
+
+def test_a_key_store_that_cannot_be_read_keeps_the_values_already_hidden(stored_keys):
+    store.set_key("OPENAI_API_KEY", "stored-value-1234567890", stored_keys)
+    text = "refused for stored-value-1234567890"
+    assert tools.redact(text) == "refused for <redacted>"
+
+    stored_keys.write_text("not json", encoding="utf-8")
+    assert tools.redact(text) == "refused for <redacted>"
+    tools.reset_secret_cache()  # asking for a fresh read does not drop them either
+    assert tools.redact(text) == "refused for <redacted>"
+
+
+def test_a_failed_key_read_is_tried_again_at_the_next_use(stored_keys, monkeypatch):
+    store.set_key("OPENAI_API_KEY", "stored-value-1234567890", stored_keys)
+    real = tools.load_stored_keys
+    failures = [OSError("locked for a moment")]
+
+    def locked_once(path):
+        if failures:
+            raise failures.pop()
+        return real(path)
+
+    monkeypatch.setattr(tools, "load_stored_keys", locked_once)
+    text = "refused for stored-value-1234567890"
+    assert tools.redact(text) == text  # nothing known yet, and the read failed
+    assert tools.redact(text) == "refused for <redacted>"  # the file is unchanged and the clock stands: still read again
+
+
+def test_a_key_store_replaced_with_one_of_the_same_size_and_time_is_read_again(stored_keys):
+    store.set_key("OPENAI_API_KEY", "first-value-1234567890", stored_keys)
+    text = "refused for first-value-1234567890 and other-value-1234567890"
+    assert tools.redact(text) == "refused for <redacted> and other-value-1234567890"
+    before = stored_keys.stat()
+
+    store.set_key("OPENAI_API_KEY", "other-value-1234567890", stored_keys)  # written as a new file and moved into place
+    os.utime(stored_keys, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = stored_keys.stat()
+    assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+
+    assert "other-value-1234567890" not in tools.redact(text)
+
+
+def test_schema_module_needs_no_mcp_sdk(monkeypatch):
+    """The chat describes its tools with this module, and must work where the MCP SDK is not installed."""
+    import importlib
+    import sys
+
+    tools.load_all()
+    from athena.agent import mcp as mcp_server
+
+    expected = mcp_server.input_schema(tools.REGISTRY["backtest"])
+    monkeypatch.setitem(sys.modules, "mcp", None)  # None in sys.modules makes the import raise
+    monkeypatch.setitem(sys.modules, "mcp_types", None)
+    monkeypatch.delitem(sys.modules, "athena.agent.schema", raising=False)
+    schema = importlib.import_module("athena.agent.schema")
+    assert schema.input_schema(tools.REGISTRY["backtest"]) == expected

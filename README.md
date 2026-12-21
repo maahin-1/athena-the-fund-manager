@@ -5,12 +5,12 @@
 ![Rust](https://img.shields.io/badge/rust-axum-000000?logo=rust)
 ![TypeScript](https://img.shields.io/badge/typescript-web%20terminal-3178C6?logo=typescript&logoColor=white)
 ![DuckDB](https://img.shields.io/badge/storage-DuckDB-FFF000?logo=duckdb&logoColor=black)
-![Tests](https://img.shields.io/badge/tests-4%2C600%2B%20offline-brightgreen)
+![Tests](https://img.shields.io/badge/tests-5%2C700%2B%20offline-brightgreen)
 ![Data](https://img.shields.io/badge/data-free%20public%20sources%20only-blue)
 
 **Athena is a self-hosted, multi-agent AI research desk for Indian equities and ETFs.** A team of specialist LLM analysts (valuation, moat and quality, earnings, technicals, news, derivatives flow) reads figures that are computed in code from free NSE data. A council debates any disagreement, and a judge writes one dated, auditable verdict. The verdicts show up in a fast, Bloomberg-style trading terminal with live prices, an options chain with Greeks, charts, a fundamentals page and a stock screener.
 
-It is built for one independent investor who wants an institutional-style research process at home. It is **not** investment advice, it places **no** orders, and it has **not** yet been shown to beat the market. See [Honest status](#honest-status).
+It is built for one independent investor who wants an institutional-style research process at home. It is **not** investment advice, and it has **not** yet been shown to beat the market. Trading is paper by default; a real order is only ever sent by a person who confirms it at a console. See [Brokers and orders](#brokers-and-orders). See [Honest status](#honest-status).
 
 ![Athena trading terminal: live SBIN chart with order-book depth, quote, technicals gauge and seasonality](assets/terminal.png)
 
@@ -18,9 +18,10 @@ It is built for one independent investor who wants an institutional-style resear
 
 - **Code computes, models interpret.** Every ratio, growth rate and valuation is arithmetic done in code. The language models only read the results, and a check rejects any number they cite that is not in the data.
 - **Valuation on Aswath Damodaran's method.** Cost of capital, industry benchmarks, country risk, distress and option dilution follow his published workbooks, and every input is listed on the page. See [Built on Damodaran's valuation method](#built-on-damodarans-valuation-method).
+- **Works with your coding agent or your API key.** The `athena` command and an MCP server give any coding agent the same tools, and the dashboard has a chat column that runs them. Models are reached by an API key (OpenRouter first) or by Claude Code. See [Use Athena from a coding agent](#use-athena-from-a-coding-agent) and [Chat, portfolio and settings in the dashboard](#chat-portfolio-and-settings-in-the-dashboard).
 - **Free data only.** NSE and BSE archives, the exchange's XBRL filings, AMFI, Yahoo Finance and Damodaran's datasets. No paid data vendor. See [Free data only](#free-data-only-no-paid-vendors).
 - **Negative results are published.** The analysts, a time-series forecasting model and 21 valuation rules were tested against plain baselines. None showed reliable skill, so conviction is capped. See [What we tested, and what did not work](#what-we-tested-and-what-did-not-work).
-- **Built like production software.** More than 4,600 offline tests across Python, Rust and TypeScript, point-in-time data so nothing from the future leaks in, and a CI gate that pins the test counts.
+- **Built like production software.** More than 5,700 offline tests across Python, Rust and TypeScript, point-in-time data so nothing from the future leaks in, and a CI gate that pins the test counts.
 
 ## Screenshots
 
@@ -44,6 +45,10 @@ The verdict in the Research screenshot says "conviction 14 (raw 60)" on purpose:
 - [Built on Damodaran's valuation method](#built-on-damodarans-valuation-method)
 - [Free data only, no paid vendors](#free-data-only-no-paid-vendors)
 - [What we tested, and what did not work](#what-we-tested-and-what-did-not-work)
+- [Use Athena from a coding agent](#use-athena-from-a-coding-agent)
+- [Chat, portfolio and settings in the dashboard](#chat-portfolio-and-settings-in-the-dashboard)
+- [How Athena reaches a model](#how-athena-reaches-a-model)
+- [Brokers and orders](#brokers-and-orders)
 - [How it works](#how-it-works)
 - [Design principles](#design-principles)
 - [Quick start](#quick-start)
@@ -167,6 +172,90 @@ Only one cell edges above its baseline (moat and quality at 252 days, 39.3% agai
 
 ---
 
+## Use Athena from a coding agent
+
+Athena gives any coding agent the same tools in two forms: the `athena` command (one JSON object per command) and an MCP server (`python -m athena.agent.mcp`, also started by `athena mcp`). Both are built from one list of tools, so they cannot differ. Full reference: [docs/agents.md](docs/agents.md).
+
+```powershell
+pip install -e .          # registers the `athena` command
+athena status             # JSON: is the dashboard up, how are the jobs, is the data fresh, which keys are set (never their values)
+athena tools              # every tool, what it does, whether it only reads and whether it calls a model
+athena agents setup claude-code
+```
+
+`athena agents setup <agent>` prints the MCP configuration for one agent and where it goes. It writes nothing; you copy the snippet. The agents it knows are `claude-code`, `codex`, `gemini`, `cursor` and `other`. Claude Code needs nothing written: the repository already carries a `.mcp.json`, and Claude Code asks you to approve the `athena` server. Every snippet runs `python -m athena.agent.mcp` from the repository root, so `python` must be the interpreter where `pip install -e .` was run. An agent with no MCP support can run `athena <command>` in a shell.
+
+What the tools cover:
+
+| Area | Tools |
+| --- | --- |
+| Research (read-only) | `research`, `verdict`, `valuation`, `fundamentals`, `screen`, `search` |
+| Work that spends model calls | `analyse`, `verdict --fresh` |
+| Backtests and strategies | `backtest`, `strategies_list`, `strategies_show`, `strategies_save` |
+| Operations | `status`, `jobs_list`, `dashboard_start`, `dashboard_status`, `dashboard_stop`, `tools` |
+| Models | `models_status`, `models_check` |
+| Brokers (paper by default) | `brokers_status`, `brokers_portfolio`, `trade_book`, `trade_orders`, `trade_preview`, `trade_confirm` (paper only), `trade_cancel`, `trade_kill` |
+| Setup | `agents_setup` |
+
+Every answer is `{ok, data, as_of}` or `{ok: false, error, hint}`. A rating comes with a `disclaimer` field that the agent should pass on. `--text` prints for a person instead of JSON. The tools never print keys, and a coding agent must not read environment files (see `AGENTS.md`).
+
+---
+
+## Chat, portfolio and settings in the dashboard
+
+The terminal has two columns at its right edge, each of which collapses to a thin strip.
+
+**Portfolio column.** It shows the connected broker's funds and holdings with profit or loss, and the paper book on a second tab. It only reads: it calls `funds()` and `holdings()` and nothing else, so it cannot place, cancel or kill an order. Each holding is priced from a live quote if there is one, otherwise from the stored daily close labelled with its day. A broker that cannot be read shows `not connected: <reason>` instead of an empty book. With no broker set up it says how to connect one.
+
+![Portfolio column with the Broker and Paper tabs and the note shown when no broker is connected](assets/dashboard-portfolio-column.png)
+
+**Chat column.** It answers questions and runs Athena through the same tool registry as the `athena` command, under a policy table (`src/athena/chat/policy.py`). Collapsed, it is a strip; the arrow opens it.
+
+![Chat column, open, with its Settings, Help and Clear buttons](assets/dashboard-chat-open-empty.png)
+
+- Reads (status, research, a stored verdict, fundamentals, valuation, screen, search) run at once. A tool runs only when the model's answer names it in one fixed JSON form and the policy allows it. A message gets at most 8 steps.
+- Anything that changes state or spends model calls (a fresh analysis or verdict, a backtest, a paper order) stops at a **confirm card**: Run or Dismiss. A card can be clicked for 15 minutes.
+- The chat cannot place a real order. In live mode there is no token and it tells you to confirm at a console.
+- Broker tools are **off by default**. Switching them on shows a notice that funds, holdings and orders go to the model provider you chose, and free model tiers are left out for that data unless you allow them.
+- Everything a model or tool says is shown as plain text, and replies are never cached. History is kept per day under `.athena/chat/` and the Clear button deletes it.
+
+> **Placeholder for the maintainer:** a screenshot of a real chat conversation with a confirm card belongs here. It needs a real model, so it is not included yet.
+
+**Settings** (the Settings button in the chat column) keep provider keys, the provider order, the coding agent, the judge preference and the broker-tools switch. A key is shown back only as "set" or "not set". The providers are listed in the order saved in that install; the built-in order is OpenRouter, then NVIDIA, then OpenAI.
+
+![Settings: keys, providers, coding agent with its warning, judge and chat options](assets/dashboard-chat-settings.png)
+
+**First run and help.** The first time the page opens, a "Before you start" screen says what Athena is, that it is not investment advice, that trading is paper by default and what leaves your computer. It stays until you press "I understand". The same text is the help page ([docs/help.md](docs/help.md)), available from the Help button.
+
+![First-run screen](assets/dashboard-first-run-dialog.png)
+
+![Help page in the chat column](assets/dashboard-help-page.png)
+
+**Safety of the page.** Each start of the terminal makes a random launch token, kept in memory and put in the page it serves. Every private `/api/` route (chat, keys, settings, portfolio and the rest) needs it, and the Host and Origin headers are checked, so another web page cannot drive the chat or read the portfolio. The token does not stop another program on your computer. Details: [docs/agents.md](docs/agents.md#dashboard-safety).
+
+---
+
+## How Athena reaches a model
+
+Two routes, chosen in the dashboard settings and shown by `athena models status`:
+
+1. **An API key.** OpenRouter comes first in every tier, then NVIDIA NIM, then OpenAI. A key can go in your local settings file or be entered in the dashboard, which stores it in `.athena/keys.json`. A key in the settings file wins over a stored one. No route or tool returns a key.
+2. **A coding agent.** Athena can run your installed **Claude Code** headless, with its tools turned off, as the model for the analysts and the judge. It is off until you switch it on, and `athena models check` (or the Check button) must pass for that program and version first. Background readers of filings keep using API keys when any is set.
+
+> **Vendor terms.** Using a subscription this way may breach the vendor's terms and can get your account limited. Athena asks you to accept this before it switches an agent on or checks it. Use an API key where the vendor asks for one.
+
+Only Claude Code is supported. **Codex** is not: its `apply_patch` tool is added from the model's own description and no option removes it, so it cannot be run with its tools off (a read-only sandbox limits what the tool does; it does not turn it off). **Gemini CLI** is not: it was not installed where this was written, so no option that turns its tools off was checked. `athena models status` and the settings page give the same reasons. Codex and Gemini CLI can still use Athena as MCP clients (see above); this is only about using them as Athena's own model.
+
+**Judge from another model family.** A setting, off by default, asks for a judge from a different family than the models that served the analysts, so that the judge does not favour its own family's arguments. If no such model is set up, the status says so and the judge runs in the normal order. Each verdict records which model judged it.
+
+---
+
+## Brokers and orders
+
+Paper trading is the default. The broker desk is separate from research and from the chat: a real order needs live mode set by a person, a limits file you write, and the order typed back at a console. No agent and no chat message can send one; in live mode `trade_preview` returns no token and `trade_confirm` refuses. `trade_kill` is always safe. Adapters exist for Groww, Zerodha, Angel One, ICICI Direct and Upstox, and none has been tried with a real account yet. See [docs/brokers/README.md](docs/brokers/README.md).
+
+---
+
 ## How it works
 
 ```mermaid
@@ -195,9 +284,10 @@ flowchart LR
 ```
 
 - **Data layer (Python):** loaders for NSE bhavcopy, XBRL filings, index files, F&O bhavcopy and the Damodaran datasets, written into DuckDB. Every dataset carries an as-of date and a coverage label.
-- **Analysts (Python):** each analyst is a persona prompt plus a schema. The figures it reads are computed in code beforehand, and the model only interprets them. A router sends each call through tiers of OpenAI-compatible providers (NVIDIA NIM, OpenRouter, OpenAI), with a monthly call ceiling and a reply cache.
+- **Analysts (Python):** each analyst is a persona prompt plus a schema. The figures it reads are computed in code beforehand, and the model only interprets them. A router sends each call through tiers of OpenAI-compatible providers (OpenRouter first, then NVIDIA NIM and OpenAI), or through a checked coding agent, with a monthly call ceiling and a reply cache.
 - **Terminal (Rust):** an `axum` server on `127.0.0.1` holds the live quote hub and pushes changes over a WebSocket. It serves the stored analysis and answers the Fundamentals and valuation pages through warm Python helpers.
-- **Web app (TypeScript):** charts, options, screener, fundamentals and research views, built with Vite and tested with Vitest.
+- **Agent interface (Python):** `src/athena/agent` holds the tool registry behind the `athena` command and the MCP server; `src/athena/chat` holds the dashboard chat's tool loop and policy.
+- **Web app (TypeScript):** charts, options, screener, fundamentals and research views, plus the portfolio and chat columns, built with Vite and tested with Vitest.
 
 ---
 
@@ -205,7 +295,7 @@ flowchart LR
 
 - **The model never does arithmetic.** Every ratio, growth rate, valuation and z-score is computed in code. The model interprets; it does not calculate.
 - **Ranges, not points.** Values are given as low, base and high, and conviction is capped until it is calibrated against outcomes.
-- **Point-in-time honesty.** A backtest or verdict only sees data published by its as-of date, so nothing from the future leaks in.
+- **Point-in-time honesty.** A verdict only sees data published by its as-of date, so nothing from the future leaks in. A backtest decides each day from that day's bars and earlier ones only, but its prices are adjusted with every corporate action known today, and its symbols come from today's instrument list; the report states both.
 - **Honest coverage.** Missing data is named, and a stale dataset produces a refusal rather than a quiet guess.
 - **Research never places orders.** Verdicts and the live stream are read-only. An optional broker desk exists, but it is off by default, paper trading comes first, and a real order needs limits you write by hand and a confirmation typed at a console.
 - **Generic fixes.** A defect is fixed for every symbol, never patched for one ticker.
@@ -248,7 +338,11 @@ scripts\terminal.ps1 -Fake    # deterministic fake prices, no broker needed
 
 **The data keeps itself fresh while the terminal is open.** Starting the terminal also starts one background supervisor (`athena.ops.supervisor`) that runs each data job when it is due: prices, derivatives, the event calendar, index membership, statements, shareholding, documents, annual-report history, the valuation snapshot and the health checks. One job runs at a time, a job that fails or is refused waits and tries again, and everything stops when the terminal closes. Nothing is registered with the operating system. `python -m athena.ops.supervisor --list` shows when each job last ran; `.athena/jobs.json` switches a job off or changes its gap; `terminal --no-jobs` turns the supervisor off. Without the terminal, `python -m athena.ops.supervisor` does the same.
 
-**Brokers.** Paper trading is the default. Real orders work through Groww, Zerodha, Angel One, ICICI Direct and Upstox behind one desk with limits, a kill switch, a signed audit log and a confirmation typed at a console; none has been tried with a real account yet. See [docs/brokers/README.md](docs/brokers/README.md).
+**Using it safely.** What the ratings mean, what leaves your computer and how keys and real orders are handled: [docs/help.md](docs/help.md). The dashboard shows the same text in its chat column and on its first-run screen.
+
+**Brokers.** Paper trading is the default. See [Brokers and orders](#brokers-and-orders).
+
+**First run.** The dashboard opens with a "Before you start" screen. Add a model key or pick a coding agent in the chat column's Settings; see [How Athena reaches a model](#how-athena-reaches-a-model).
 
 The older Streamlit dashboard also still runs:
 
@@ -264,7 +358,7 @@ All settings live in `.env`; [`.env.example`](.env.example) lists every key and 
 
 | Key | Needed for |
 | --- | --- |
-| `NVIDIA_API_KEY`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY` | The LLM analysts and the judge (at least one is needed). |
+| `NVIDIA_API_KEY`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY` | The LLM analysts, the judge and the chat (at least one is needed, unless a coding agent is set up). The dashboard's Settings can store these keys instead. |
 | `ANGEL_API_KEY`, `ANGEL_CLIENT_CODE`, `ANGEL_PIN`, `ANGEL_TOTP_SECRET` | The live price and options stream (read-only). |
 | `KITE_API_KEY` and related keys | Optional Zerodha connection. |
 | `FRED_API_KEY`, `HF_TOKEN` | Optional extras. |
@@ -286,7 +380,9 @@ Market data comes from free public sources: NSE and BSE archives, the exchange's
 | `src/athena/derivs`, `src/athena/flow` | F&O history and the flow detectors. |
 | `src/athena/retrieval` | Document search and red-flag review. |
 | `src/athena/evaluation` | Scorecard, walk-forward tests and golden cases. |
-| `src/athena/llm` | Provider router, call budget and reply cache. |
+| `src/athena/llm` | Provider router, coding-agent providers, key and settings store, call budget and reply cache. |
+| `src/athena/agent` | The tool registry, the `athena` command and the MCP server. |
+| `src/athena/chat` | The dashboard chat: tool loop, policy, history and confirm cards. |
 | `terminal/src` | Rust server: live quote hub, Angel One stream and API. |
 | `terminal/web` | TypeScript web terminal. |
 | `PRD.md`, `TRD.md` | Product requirements and the technical record of every design decision. |
@@ -296,12 +392,12 @@ Market data comes from free public sources: NSE and BSE archives, the exchange's
 ## Testing
 
 ```powershell
-python -m pytest -q                      # about 3,200 Python tests
-cd terminal; cargo test                  # about 420 Rust tests
-cd terminal\web; npx vitest run          # about 1,060 web tests
+python -m pytest -q                      # about 4,000 Python tests
+cd terminal; cargo test                  # about 490 Rust tests
+cd terminal\web; npx vitest run          # about 1,200 web tests
 ```
 
-The tests run offline against fixtures, so they need no network access and no keys. A CI gate pins the exact Python and Rust counts (`ci/expected-counts.json`), so a test cannot be dropped without the change being explained. The Damodaran golden tests need his workbooks and are skipped when they are absent.
+The tests run offline against fixtures, so they need no network access and no keys. A CI gate pins the exact Python and Rust counts (`ci/expected-counts.json`: 4,016 Python and 490 Rust), so a test cannot be dropped without the change being explained. The Damodaran golden tests need his workbooks and are skipped when they are absent.
 
 ---
 
@@ -325,13 +421,16 @@ Athena is an open-source, self-hosted AI fund manager and research terminal for 
 Yes. The code is open source under the MIT licence and the market data comes from free public sources. The only costs are optional LLM API calls, and the free NVIDIA NIM and OpenRouter tiers work.
 
 ### Does Athena trade automatically or place orders?
-No. Athena produces research verdicts and its live connection only reads market data. An optional broker desk exists but is off by default (paper trading first, hand-written limits, a confirmation typed at a console), and none of its adapters has been tried with a real account yet. See [docs/brokers/README.md](docs/brokers/README.md).
+Not by itself. Research verdicts, the live stream, the portfolio column and the chat are read-only or paper-only. Trading is paper by default; a real order is sent only when a person has set live mode, written the limits file and types the confirmation at a console, and no coding agent or chat message can do that for them. None of the broker adapters has been tried with a real account yet. See [docs/brokers/README.md](docs/brokers/README.md).
 
 ### Which markets and instruments does it cover?
 NSE-listed stocks and ETFs, plus index and stock futures and options (NFO) for the derivatives views. Bonds and mutual funds are on the roadmap.
 
 ### Which AI models does it use?
-Any OpenAI-compatible provider. By default it uses NVIDIA NIM and OpenRouter models, with OpenAI as an option, routed by tier: cheap, mid, strong and judge. A monthly call ceiling and a reply cache keep costs bounded.
+Any OpenAI-compatible provider, with OpenRouter first, then NVIDIA NIM and OpenAI, routed by tier: cheap, mid, strong and judge. You can also use Claude Code as the model, after a check and a warning about vendor terms; Codex and Gemini CLI cannot be used that way. A monthly call ceiling and a reply cache keep costs bounded.
+
+### Can I use Athena from Claude Code, Codex or another coding agent?
+Yes, as tools: `athena agents setup <agent>` prints the MCP configuration. See [Use Athena from a coding agent](#use-athena-from-a-coding-agent).
 
 ### How is Athena different from other AI trading agent projects?
 The models never compute figures; code does, and a numeric consistency check rejects any number that is not in the data (a number that is in the data but attached to the wrong metric is caught only under the typed-claims contract). Every analysis respects the as-of date, so backtests see no future data. Each verdict is turned into a typed decision and settled after costs against the Nifty 50. And it ships a full live terminal, not just a notebook.

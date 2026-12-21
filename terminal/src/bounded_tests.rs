@@ -1209,9 +1209,11 @@ async fn a_real_command_that_overruns_is_ended_and_really_gone_before_its_place_
         sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(freed, true, "the place came back after the exit was confirmed: {}", adm.status());
-    let size = std::fs::metadata(&beat).map(|m| m.len()).unwrap_or(0);
+    // The size is read through an open handle: on Windows a lookup by path can report the size from before a late write while the writer's handle was still open.
+    let len = |p: &std::path::Path| std::fs::File::open(p).and_then(|f| f.metadata()).map(|m| m.len()).unwrap_or(0);
+    let size = len(&beat);
     sleep(Duration::from_millis(400)).await;
-    assert_eq!(std::fs::metadata(&beat).map(|m| m.len()).unwrap_or(0), size, "nothing is writing any more: the process is gone");
+    assert_eq!(len(&beat), size, "nothing is writing any more: the process is gone");
 }
 
 // ---- recovery: what a restart knows, and what it will not guess ----

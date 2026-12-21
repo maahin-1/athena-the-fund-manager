@@ -7,6 +7,9 @@ A local axum server (127.0.0.1 only) that holds the live price feed, serves the 
 | Task | Open |
 |---|---|
 | Routes, WebSocket, local-only checks | `terminal/src/server.rs` |
+| The launch token private API routes need | `terminal/src/launch_token.rs`; the rule is `access` in `terminal/src/server.rs` |
+| Model status and provider keys (the API routes under models) | `terminal/src/models.rs`; Python side `src/athena/terminal_models.py` |
+| Chat turns as jobs, chat history, model settings and the agent check (the routes under chat, models/settings, models/check and setup) | `terminal/src/chat_job.rs`, `terminal/src/models.rs`, `terminal/src/server.rs`; Python side `src/athena/chat/job.py`, `src/athena/terminal_chat.py`; `docs/agents.md` |
 | Start-up and wiring | `terminal/src/main.rs`, `terminal/src/config.rs` |
 | Quote fan-out to pages | `terminal/src/hub.rs`, `terminal/src/quote.rs` |
 | Angel One login and stream | `terminal/src/angel/` |

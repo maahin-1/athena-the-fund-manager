@@ -54,6 +54,14 @@ export function buildStrategy(form: StrategyForm): Built {
     sides[side] = r.value.tree;
   }
   const tree: StrategyTree = { version: 1, name, entry: sides.entry, exit: sides.exit };
+  const risk = readRisk(form);
+  if (!risk.ok) return risk;
+  return { ok: true, tree: { ...tree, ...risk.values } };
+}
+
+/** The risk options as typed, checked against the engine's limits; the numbers of those that are filled in. */
+export function readRisk(form: StrategyForm): { ok: true; values: Partial<StrategyTree> } | { ok: false; field: StrategyField; message: string } {
+  const values: Partial<StrategyTree> = {};
   for (const r of RISK) {
     const text = form[r.field].trim();
     if (!text) continue;
@@ -61,9 +69,24 @@ export function buildStrategy(form: StrategyForm): Built {
     if (!Number.isFinite(n)) return { ok: false, field: r.field, message: `${r.label} must be a number` };
     if (r.whole && !Number.isInteger(n)) return { ok: false, field: r.field, message: `${r.label} must be a whole number` };
     if (!(n > 0 && n <= r.max)) return { ok: false, field: r.field, message: `${r.label} must be above 0 and at most ${r.max}` };
-    tree[r.field] = n;
+    values[r.field] = n;
   }
-  return { ok: true, tree };
+  return { ok: true, values };
+}
+
+/** A tree's risk options as the form's text. */
+export function riskText(tree: StrategyTree): Pick<StrategyForm, 'stop_atr' | 'trailing_stop_atr' | 'take_profit_pct' | 'max_hold_bars' | 'position_pct'> {
+  const text = (n: unknown) => (typeof n === 'number' ? String(n) : '');
+  return { stop_atr: text(tree.stop_atr), trailing_stop_atr: text(tree.trailing_stop_atr), take_profit_pct: text(tree.take_profit_pct), max_hold_bars: text(tree.max_hold_bars), position_pct: text(tree.position_pct) };
+}
+
+/** The tree with its risk options replaced by those in the form (an empty box means none). */
+export function withRisk(tree: StrategyTree, form: StrategyForm): { ok: true; tree: StrategyTree } | { ok: false; field: StrategyField; message: string } {
+  const risk = readRisk(form);
+  if (!risk.ok) return risk;
+  const { stop_atr, trailing_stop_atr, take_profit_pct, max_hold_bars, position_pct, ...rest } = tree;
+  void stop_atr, void trailing_stop_atr, void take_profit_pct, void max_hold_bars, void position_pct;
+  return { ok: true, tree: { ...rest, ...risk.values } };
 }
 
 /** The built-in strategies as formulas: where a user can start. A test requires each to build to the tree the engine's own preset holds. */
