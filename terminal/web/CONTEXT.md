@@ -16,7 +16,7 @@ TypeScript and Vite page served by the Rust server: docked panels (dockview), ch
 | Chart Lab, drawings, indicators | `terminal/web/src/chartlab/`, `terminal/web/src/indicators.ts` |
 | Options chain and payoff | `terminal/web/src/options/` |
 | Company fundamentals | `terminal/web/src/fundamentals/` |
-| Strategy builder and backtest view | `terminal/web/src/strategybuilder.ts`, `terminal/web/src/backtestview.ts` |
+| Strategy builder, saved strategies and the backtest view (date range, several symbols, comparison table) | `terminal/web/src/strategybuilder.ts`, `terminal/web/src/formula/strategies.ts`, `terminal/web/src/backtestview.ts` |
 | Unit tests | `terminal/web/test/` |
 | Browser tests | `terminal/web/e2e/` |
 | Build and scripts | `terminal/web/package.json`, `terminal/web/vite.config.ts` |
