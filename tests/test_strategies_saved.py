@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
 
 from athena.strategies import saved
 from athena.strategies.parse import parse_strategy, to_dict
-from athena.strategies.presets import PRESET_DATA, PRESETS
+from athena.strategies.presets import PRESETS
 
 FIXTURE = Path(__file__).resolve().parents[1] / "terminal" / "web" / "test" / "fixtures" / "strategies-doc.json"
 
@@ -73,7 +74,7 @@ def test_a_taken_name_is_refused_unless_replace(tmp_path):
 
 def test_fifty_is_the_limit_as_in_the_panel(tmp_path):
     assert (saved.MAX_STRATEGIES, saved.MAX_NAME) == (50, 60)
-    path = doc(tmp_path / "strategies.json", *({"name": f"S{n}", "form": {}} for n in range(saved.MAX_STRATEGIES)))
+    path = doc(tmp_path / "strategies.json", *({"name": f"S{n}", "form": {}, "source": "agent"} for n in range(saved.MAX_STRATEGIES)))
     with pytest.raises(ValueError, match="at most 50"):
         saved.save_saved("One more", PRESETS["golden_cross"], path=path)
     saved.save_saved("S3", PRESETS["golden_cross"], replace=True, path=path)  # replacing needs no room
@@ -99,7 +100,9 @@ def test_the_cross_language_fixture_loads():
     assert [entry.source for entry in loaded] == ["panel", "", "agent"]
     with pytest.raises(ValueError, match="save it once"):
         saved.saved_strategy("Old panel entry", FIXTURE)
-    assert PRESET_DATA  # the fixture trees are in the engine's own format
+    for entry in loaded:
+        if entry.tree is not None:
+            parse_strategy(entry.tree)  # every fixture tree is one the engine reads
 
 
 def test_tests_never_touch_the_owners_lists_folder():
@@ -107,3 +110,102 @@ def test_tests_never_touch_the_owners_lists_folder():
     assert saved.load_saved() == ([], "")  # the owner's file reads as absent, whatever is on the disk
     with pytest.raises(AssertionError, match="owner"):
         saved.save_saved("Never written", PRESETS["golden_cross"])
+
+
+# ---- what Python writes is what the panel and the terminal accept ----
+
+NAMES = json.loads((FIXTURE.parent / "strategy-names.json").read_text(encoding="utf-8"))  # the same table the web and Rust tests read
+
+
+def units(text):
+    return len(text.encode("utf-16-le")) // 2
+
+
+def big_strategy():
+    """Eight crossings in each of the entry and the exit: its description is just over the panel's 2000 characters."""
+    def crossing(i):
+        return {"op": "crosses_above", "left": {"ind": "bbands", "params": {"length": 20 + i, "width": 2.0}, "line": "lower"},
+                "right": {"ind": "bbands", "params": {"length": 30 + i, "width": 2.5}, "line": "upper"}}
+
+    return parse_strategy({"name": "big", "entry": {"all": [crossing(i) for i in range(8)]}, "exit": {"all": [crossing(i + 10) for i in range(8)]}})
+
+
+def test_one_name_rule_for_python_the_panel_and_the_terminal():
+    for name in NAMES["ok"]:
+        assert saved.name_ok(name), name
+    for name in NAMES["bad"]:
+        assert not saved.name_ok(name), repr(name)
+    assert not saved.name_ok("a" + "\U0001f4c8" * 30)  # 31 characters but 61 UTF-16 units: the panel counts units
+
+
+def test_a_name_the_panel_or_the_route_would_refuse_is_refused_here(tmp_path):
+    path = tmp_path / "strategies.json"
+    for name in NAMES["bad"]:
+        with pytest.raises(ValueError, match="name"):
+            saved.save_saved(name, PRESETS["golden_cross"], path=path)
+    assert not path.exists()
+
+
+def test_a_long_description_is_cut_to_the_panels_limit_and_the_document_validates(tmp_path):
+    from athena.strategies.describe import describe
+
+    assert units(describe(big_strategy())) > 2000  # the case the review found
+    path = tmp_path / "strategies.json"
+    made = saved.save_saved("Big one", big_strategy(), path=path)
+    assert units(made.description) <= 2000 and made.description.endswith("\u2026")
+    assert units(json.loads(path.read_text(encoding="utf-8"))["strategies"][0]["description"]) <= 2000
+
+
+def test_a_tree_or_a_document_larger_than_the_panel_can_keep_is_refused(tmp_path, monkeypatch):
+    path = tmp_path / "strategies.json"
+    monkeypatch.setattr(saved, "MAX_TREE_BYTES", 300)
+    with pytest.raises(ValueError, match="larger"):
+        saved.save_saved("Big", big_strategy(), path=path)
+    monkeypatch.setattr(saved, "MAX_TREE_BYTES", 20_000)
+    saved.save_saved("First", PRESETS["golden_cross"], path=path)
+    before = path.read_text(encoding="utf-8")
+    monkeypatch.setattr(saved, "MAX_DOCUMENT_BYTES", len(before) + 100)
+    with pytest.raises(ValueError, match="larger"):
+        saved.save_saved("Second", PRESETS["rsi_reversion"], path=path)
+    assert path.read_text(encoding="utf-8") == before
+
+
+def test_names_that_differ_only_in_case_make_a_damaged_document(tmp_path):
+    path = doc(tmp_path / "strategies.json", {"name": "A", "form": {}}, {"name": "a", "form": {}})
+    entries, problem = saved.load_saved(path)
+    assert entries == [] and "twice" in problem
+
+
+def test_an_agent_cannot_replace_a_strategy_typed_in_the_panel(tmp_path):
+    path = doc(tmp_path / "strategies.json", {"name": "Typed", "form": {"entry": "close > 1", "exit": "close < 1"}, "source": "panel"},
+               {"name": "Old", "form": {"entry": "close > 1", "exit": "close < 1"}})
+    for name in ("typed", "Old"):
+        with pytest.raises(ValueError, match="new name"):
+            saved.save_saved(name, PRESETS["golden_cross"], replace=True, path=path)
+    saved.save_saved("Mine", PRESETS["golden_cross"], path=path)
+    saved.save_saved("mine", PRESETS["rsi_reversion"], replace=True, path=path)  # an agent's own entry can be replaced
+    assert [entry.name for entry in saved.load_saved(path)[0]] == ["Typed", "Old", "mine"]
+
+
+def test_a_write_that_fails_does_not_name_the_path(tmp_path, monkeypatch):
+    def broken(path, text):
+        raise PermissionError(13, "denied", str(path))
+
+    monkeypatch.setattr(saved, "_write_text", broken)
+    with pytest.raises(ValueError) as caught:
+        saved.save_saved("Mine", PRESETS["golden_cross"], path=tmp_path / "secret-folder" / "strategies.json")
+    assert "secret-folder" not in str(caught.value)
+
+
+def test_the_document_python_writes_is_the_one_the_web_tests_validate(tmp_path):
+    path = tmp_path / "strategies.json"
+    saved.save_saved("Golden cross agent", PRESETS["golden_cross"], path=path)
+    saved.save_saved("Big one", big_strategy(), path=path)
+    saved.save_saved("RSI dip", PRESETS["rsi_reversion"], path=path)
+    written = json.loads(path.read_text(encoding="utf-8"))
+    target = FIXTURE.parent / "strategies-doc-python.json"
+    if os.environ.get("ATHENA_UPDATE_FIXTURES") == "1":
+        target.write_text(json.dumps(written, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    assert json.loads(target.read_text(encoding="utf-8")) == written, "run with ATHENA_UPDATE_FIXTURES=1 to rewrite the fixture"
+    for entry in written["strategies"]:
+        assert parse_strategy(entry["tree"]).name == entry["name"]

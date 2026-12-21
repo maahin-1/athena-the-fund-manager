@@ -259,3 +259,18 @@ def test_years_and_from_together_are_refused(capsys):
     assert stopped.value.code == 2 and "--years" in capsys.readouterr().err
     with pytest.raises(SystemExit):  # not a date
         main(["sbin", "--from", "last tuesday"], factory=lambda years: market)
+
+
+def test_years_is_refused_with_either_date_and_zero_is_not_the_default(capsys):
+    market, days, _ = dated_world()
+    for dates in (["--to", days[400].isoformat()], ["--from", days[300].isoformat(), "--to", days[400].isoformat()]):
+        with pytest.raises(SystemExit) as stopped:
+            main(["sbin", "--years", "5", *dates], factory=lambda years: market)
+        assert stopped.value.code == 2 and "--years" in capsys.readouterr().err
+    for bad in ("0", "-3"):
+        with pytest.raises(SystemExit) as stopped:
+            main(["sbin", "--years", bad], factory=lambda years: market)
+        assert stopped.value.code == 2 and "--years" in capsys.readouterr().err
+    seen = []
+    assert main(["sbin", "--rule", "trend"], factory=lambda years: seen.append(years) or world()) == 0 and seen == [8]  # no flag: the default, as always
+    assert main(["sbin", "--rule", "trend", "--years", "3"], factory=lambda years: seen.append(years) or world()) == 0 and seen == [8, 3]

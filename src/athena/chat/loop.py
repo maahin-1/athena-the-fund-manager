@@ -37,6 +37,8 @@ EMPTY = "The model gave an empty answer."
 TOKEN_KEPT = "token kept for the confirm card"
 _LINE_CHARS = 500
 _NAME_CHARS = 60
+_SAVE_LINE_CHARS = 30_000  # a card that saves a strategy shows it whole (a tree is at most 20,000 bytes), not cut at a line's usual length
+_REPLACE_TITLE = "Replace the saved strategy?"
 _TITLES = {
     "analyse": "Run a fresh analysis?",
     "verdict": "Make a new verdict?",
@@ -133,9 +135,9 @@ class _Turn:
         return TurnResult(text, None, self.disclaimer, self.steps, stopped)
 
     def ask(self, kind: Literal["tool", "paper_order"], tool: str, args: dict, title: str, lines: list[str], steps_left: int,
-            secret: str | None = None) -> TurnResult:
+            secret: str | None = None, limit: int = _LINE_CHARS) -> TurnResult:
         """End the turn with a card."""
-        card = Card(secrets.token_hex(8), kind, tool, title, [tools.redact(line)[:_LINE_CHARS] for line in lines])
+        card = Card(secrets.token_hex(8), kind, tool, title, [tools.redact(line)[:limit] for line in lines])
         history.save_pending(Pending(card.id, kind, tool, args, steps_left, self.now().isoformat(), secret), self.root)
         self.add("card", card.title, tool=tool, args=args, card=asdict(card), disclaimer=self.disclaimer)
         return TurnResult(None, card, self.disclaimer, self.steps, None)
@@ -218,10 +220,15 @@ class _Turn:
                 self.record(name, args, refused)
             elif policy.needs_confirm(name, args):
                 described = [schema.describe(tools.REGISTRY[name])]
+                title, limit = _TITLES.get(name, f"Run {name}?"), _LINE_CHARS
                 if name == "backtest":  # the symbols, the dates and the time it may take, in words, before the raw arguments
                     described.append(t_backtest.backtest_card_line(args))
+                elif name == "strategies_save":  # what is saved and what it overwrites, and the strategy itself in full: the person approves what they can read
+                    described += t_backtest.strategies_save_card_line(args)
+                    limit = _SAVE_LINE_CHARS
+                    title = _REPLACE_TITLE if args.get("replace") is True else title
                 lines = [*described, *_argument_lines(args)]
-                return self.ask("tool", name, args, _TITLES.get(name, f"Run {name}?"), lines, budget - self.steps)
+                return self.ask("tool", name, args, title, lines, budget - self.steps, limit=limit)
             elif name == "trade_preview":
                 card = self.preview(args, self.call(name, args), budget - self.steps)
                 if card is not None:
@@ -284,16 +291,37 @@ def _backtest_for_the_model(result: dict) -> dict:
     notes. The per-rule panels, the trades and the long text are left out, so that the symbols not run (the last thing the answer
     says) are never cut off; the rest is in the dashboard's backtest view."""
     data = result.get("data")
-    if result.get("ok") is not True or not isinstance(data, dict):
-        return result
-    symbols = [
-        {key: row.get(key) for key in ("symbol", "identifier", "ok", "error", "window", "notes") if key in row}
-        for row in data.get("symbols", [])
-        if isinstance(row, dict)
-    ]
-    kept = {"request": data.get("request"), "not_run": data.get("not_run", []), "comparison": data.get("comparison", []), "symbols": symbols}
-    kept.update({key: data[key] for key in ("limitations", "disclaimer") if key in data})
-    kept["left_out"] = "the per-rule tables, the trades and the full text are in the dashboard's backtest view"
+    if result.get("ok") is not True or not isinstance(data, dict) or len(dumps(result)) <= protocol.RESULT_CHARS:
+        return result  # an answer that fits is shown whole
+    rows = [row for row in data.get("symbols", []) if isinstance(row, dict)]
+    differs = [f"{row.get('symbol')}/{panel.get('rule')}" for row in rows for panel in row.get("panels", []) if isinstance(panel, dict) and panel.get("blinded_identical") is False]
+    windows: list[str] = []
+    said: dict[str, list[str]] = {}  # each distinct note or moved start, with the symbols it belongs to
+    for row in rows:
+        if row.get("ok") is not True:
+            continue
+        window = row.get("window") if isinstance(row.get("window"), dict) else {}
+        windows.append(f"{row.get('symbol')} {window.get('from')}..{window.get('to')} {window.get('bars')} bars")
+        for text in [window.get("moved"), window.get("clipped"), *(row.get("notes") or [])]:
+            if text:
+                said.setdefault(str(text)[:200], []).append(str(row.get("symbol")))
+    columns = ["symbol", "rule", "return", "buy_hold", "excess", "yearly", "drawdown", "sharpe", "trades", "win_rate", "window_differs"]
+    keys = ["symbol", "rule", "total_return", "benchmark_total_return", "excess_return", "cagr", "max_drawdown", "sharpe", "trades", "win_rate", "window_differs"]
+    table = [[round(value, 3) if isinstance(value, float) else value for value in (row.get(key) for key in keys)] for row in data.get("comparison", []) if isinstance(row, dict)]
+    assumptions = next((str(row["assumptions"])[:200] for row in rows if row.get("assumptions")), "")
+    kept = {
+        "request": data.get("request"),
+        "not_run": data.get("not_run", []),
+        "failed": [{"symbol": row.get("symbol"), "error": str(row.get("error"))[:240]} for row in rows if row.get("ok") is not True],
+        "blinding_differs": differs,  # a rule whose trades changed when the ticker and dates were hidden: its result is not to be trusted
+        "windows": windows,
+        "window_notes": [{"symbols": symbols, "note": note} for note, symbols in said.items()],
+        "columns": columns,
+        "comparison": table,
+        "assumptions": assumptions,
+        "limitations": data.get("limitations", []),
+        "left_out": "the per-rule tables and trades: run it again in the dashboard's backtest panel to see them",
+    }
     return {**result, "data": kept}
 
 

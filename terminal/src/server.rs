@@ -410,6 +410,20 @@ async fn api_backtest(State(state): State<AppState>, body: Result<Json<crate::an
         Ok(request) => request,
         Err(e) => return analyse_error_response(e),
     };
+    // a saved strategy is looked up in the lists folder this terminal runs with, so the worker (which has no say in where that is) reads no file of its own
+    let request = if request.saved.is_some() {
+        let document = match state.lists.get(STRATEGIES) {
+            Ok(text) => Some(text),
+            Err(LayoutError::Missing) => None,
+            Err(_) => return analyse_error_response(crate::analyse_worker::AnalyseError::BadRequest("the saved strategies could not be read")),
+        };
+        match crate::analyse_worker::resolve_saved(request, document.as_deref()) {
+            Ok(request) => request,
+            Err(e) => return analyse_error_response(e),
+        }
+    } else {
+        request
+    };
     match state.analyse.backtest(request).await {
         Ok(view) => Json(view).into_response(),
         Err(e) => analyse_error_response(e),
@@ -2730,6 +2744,25 @@ for line in sys.stdin:
         assert_eq!(r.status(), 403);
         assert_eq!(r.text().await.unwrap(), "", "the Origin refusal, not the token's");
         assert_eq!(post().header("Sec-Fetch-Site", "cross-site").send().await.unwrap().status(), 403);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_saved_strategy_is_looked_up_in_the_lists_folder_the_terminal_runs_with() {
+        let (port, state, stop) = start().await;
+        let url = format!("http://127.0.0.1:{port}/api/backtest");
+        let origin = format!("http://127.0.0.1:{port}");
+        let ask = |name: &str| with_token(reqwest::Client::new().post(&url)).header("Origin", &origin).json(&serde_json::json!({"symbols": ["SBIN"], "saved": name})).send();
+        let said = |r: reqwest::Response| async move { (r.status(), r.json::<serde_json::Value>().await.unwrap_or_default()["error"].as_str().unwrap_or("").to_string()) };
+        let (status, error) = said(ask("Mine").await.unwrap()).await;
+        assert_eq!(status, 400, "{error}");
+        assert!(error.contains("no saved strategy"), "this terminal's folder has none, whatever any other folder holds: {error}");
+        state.lists.put(STRATEGIES, br#"{"version":1,"strategies":[{"name":"Typed","form":{"entry":"close > 1"}},{"name":"Mine","form":{},"tree":{"name":"Mine"}}]}"#).unwrap();
+        let (status, error) = said(ask("typed").await.unwrap()).await;
+        assert_eq!(status, 400);
+        assert!(error.contains("no strategy tree"), "{error}");
+        let (status, error) = said(ask("mine").await.unwrap()).await;
+        assert_ne!(status, 400, "a saved strategy of this folder reaches the worker (which here cannot start): {error}");
         stop.cancel();
     }
 

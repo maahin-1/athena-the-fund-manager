@@ -1,6 +1,6 @@
 import { compile } from './formula/parse';
 import { SavedStrategies, StrategiesError, type SavedStrategy, type StrategiesIO } from './formula/strategies';
-import { PRESET_FORMS, blankForm, buildStrategy, type StrategyField, type StrategyForm, type StrategyTree } from './formula/strategy';
+import { PRESET_FORMS, blankForm, buildStrategy, riskText, withRisk, type StrategyField, type StrategyForm, type StrategyTree } from './formula/strategy';
 import { el } from './panels/base';
 
 const RISK_LABELS: [Exclude<StrategyField, 'name' | 'entry' | 'exit'>, string, string][] = [
@@ -112,6 +112,7 @@ export class StrategyBuilder {
   private open(s: SavedStrategy): void {
     this.fill(s.form.name ? s.form : { ...s.form, name: s.name });
     if (s.tree && !s.form.entry.trim() && !s.form.exit.trim()) {
+      for (const [field, text] of Object.entries(riskText(s.tree))) this.risk.get(field)!.value = text; // the options it was saved with, to look at and change
       this.opened = s;
       this.say(`Saved by an agent: run it as saved; its formulas cannot be shown as text.${s.description ? ` ${s.description}` : ''}`);
     }
@@ -142,8 +143,10 @@ export class StrategyBuilder {
 
   private run(): void {
     if (this.opened?.tree) {
+      const risked = withRisk(this.opened.tree, this.form()); // the options as shown, so an edit is what runs
+      if (!risked.ok) return this.say(`${risked.field}: ${risked.message}`.replace(/^[a-z_]+: the /, 'The '), true);
       this.say('');
-      this.onRun(this.opened.tree);
+      this.onRun(risked.tree);
       return;
     }
     const built = buildStrategy(this.form());
@@ -173,7 +176,9 @@ export class StrategyBuilder {
     if (!name) return this.say('Give the strategy a name first.', true);
     let entry: SavedStrategy;
     if (this.opened?.tree) {
-      entry = { ...this.opened, name, form: blankForm(), tree: { ...this.opened.tree, name } };
+      const risked = withRisk(this.opened.tree, f);
+      if (!risked.ok) return this.say(`${risked.field}: ${risked.message}`.replace(/^[a-z_]+: the /, 'The '), true);
+      entry = { ...this.opened, name, form: blankForm(), tree: { ...risked.tree, name } };
     } else {
       const built = buildStrategy(f); // a form that does not build yet is still kept, without a tree that would be stale
       entry = { name, form: f, source: 'panel', ...(built.ok ? { tree: built.tree } : {}) };

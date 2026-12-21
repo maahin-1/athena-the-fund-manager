@@ -100,6 +100,30 @@ fn name_ok(name: &str) -> bool {
     !name.trim().is_empty() && name.chars().count() <= 60 && name.chars().all(|c| c.is_alphanumeric() || " _-".contains(c))
 }
 
+/// Put the tree of the saved strategy a request names into the request, from the terminal's own saved-strategies document (`document`, None when none
+/// is kept), so that the worker never reads a file of its own: a terminal started with another lists folder (a test copy, the end-to-end run) uses that one.
+/// A strategy given as a tree beside it stays; the two run together.
+pub fn resolve_saved(mut request: BacktestRequest, document: Option<&str>) -> Result<BacktestRequest, AnalyseError> {
+    let Some(name) = request.saved.take() else { return Ok(request) };
+    let doc: Value = match document {
+        None => return Err(AnalyseError::BadRequest("no saved strategy has that name; save one in the strategy builder first")),
+        Some(text) => serde_json::from_str(text).map_err(|_| AnalyseError::BadRequest("the saved strategies could not be read"))?,
+    };
+    let wanted = name.trim().to_lowercase();
+    let Some(entry) = doc["strategies"].as_array().into_iter().flatten().find(|e| e["name"].as_str().is_some_and(|n| n.trim().to_lowercase() == wanted)) else {
+        return Err(AnalyseError::BadRequest("no saved strategy has that name"));
+    };
+    let tree = match &entry["tree"] {
+        tree if tree.is_object() && tree.to_string().len() <= MAX_STRATEGY_BYTES => tree.clone(),
+        _ => return Err(AnalyseError::BadRequest("that saved strategy has no strategy tree: open it in the strategy builder and save it once, then it can run")),
+    };
+    request.strategy = Some(match request.strategy.take() {
+        None => tree,
+        Some(own) => Value::Array(vec![own, tree]),
+    });
+    Ok(request)
+}
+
 /// The earliest date a backtest may name, and how far ahead of today (in India) the latest may be: the worker's own bounds.
 const EARLIEST_DAY: (i32, u32, u32) = (1990, 1, 1);
 const DAYS_AHEAD: i64 = 366;
@@ -281,6 +305,39 @@ impl AnalyseWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_name_follows_the_one_rule_the_python_and_the_web_tests_use_too() {
+        let table: Value = serde_json::from_str(include_str!("../web/test/fixtures/strategy-names.json")).unwrap();
+        for name in table["ok"].as_array().unwrap() {
+            assert!(name_ok(name.as_str().unwrap()), "{name}");
+        }
+        for name in table["bad"].as_array().unwrap() {
+            assert!(!name_ok(name.as_str().unwrap()), "{name}");
+        }
+    }
+
+    fn asking_for(saved: &str) -> BacktestRequest {
+        BacktestRequest { symbols: vec!["SBIN".into()], from: None, to: None, rule: None, preset: None, strategy: None, saved: Some(saved.into()) }
+    }
+
+    #[test]
+    fn a_saved_strategy_is_taken_from_the_terminals_own_document() {
+        let doc = r#"{"version":1,"strategies":[
+            {"name":"Typed","form":{"entry":"close > 1"}},
+            {"name":"Agent one","form":{},"source":"agent","tree":{"name":"Agent one","entry":{},"exit":{}}}]}"#;
+        let found = resolve_saved(asking_for("agent ONE"), Some(doc)).unwrap();
+        assert_eq!((found.saved.clone(), found.strategy.clone()), (None, Some(json!({"name": "Agent one", "entry": {}, "exit": {}}))));
+        let mut both = asking_for("Agent one");
+        both.strategy = Some(json!({"name": "Own"}));
+        assert_eq!(resolve_saved(both, Some(doc)).unwrap().strategy.unwrap().as_array().map(|a| a.len()), Some(2), "a tree given beside it runs too");
+        assert!(matches!(resolve_saved(asking_for("Typed"), Some(doc)), Err(AnalyseError::BadRequest(m)) if m.contains("no strategy tree")));
+        assert!(matches!(resolve_saved(asking_for("nope"), Some(doc)), Err(AnalyseError::BadRequest(m)) if m.contains("no saved strategy")));
+        assert!(matches!(resolve_saved(asking_for("x"), None), Err(AnalyseError::BadRequest(m)) if m.contains("no saved strategy")));
+        assert!(matches!(resolve_saved(asking_for("x"), Some("not json")), Err(AnalyseError::BadRequest(m)) if m.contains("could not be read")));
+        let plain = BacktestRequest { saved: None, ..asking_for("x") };
+        assert_eq!(resolve_saved(plain.clone(), None).unwrap(), plain, "a request that names none is left alone");
+    }
 
     #[test]
     fn queries_are_names_tickers_and_isins_only() {

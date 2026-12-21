@@ -627,7 +627,82 @@ def test_a_confirmed_backtest_finishes_inside_the_turn_limit(chat, monkeypatch):
     assert len(ran) == 1 and ran[0].ok is True
     answer = json.loads(ran[0].text)
     assert answer["data"]["not_run"] == ["III", "JJJ"]  # eight start before the 480 s deadline, the last two are listed
-    assert [row["symbol"] for row in answer["data"]["symbols"]] == names[:8] and len(ran[0].text) < 20_000  # short enough that nothing is cut off
+    assert [line.split()[0] for line in answer["data"]["windows"]] == names[:8] and len(ran[0].text) <= protocol.RESULT_CHARS  # short enough that the model sees all of it
     assert len(answer["data"]["comparison"]) == 8
     assert second.reply == "done" and second.stopped is None  # the turn ends normally inside its limit
     assert "III" in llm.sent[-1][1] and "JJJ" in llm.sent[-1][1]  # the model was shown the not-run list
+
+
+def _names_world(names):
+    """A fake world with these symbols resolvable, each with 700 bars; the clock is the caller's."""
+    from bar_factory import NOW as BARS_NOW
+    from bar_factory import make_bars
+    from test_backtest_request import day_of, wiggly
+
+    from athena.backtest.cli import BacktestWorld
+    from athena.contracts import Record
+    from athena.loaders.nse_masters import EQUITY_DATASET, ETF_DATASET
+    from athena.resolver import InstrumentIndex, InstrumentResolver
+    from athena.store import DataStore
+
+    store = DataStore()
+    for name in names:
+        store.put(Record(EQUITY_DATASET, name, BARS_NOW, "x", {"name": f"Zed {name} Holdings Limited", "isin": "INE000000000"}))
+    store.put(Record(ETF_DATASET, "NIFTYBEES", BARS_NOW, "x", {"name": "NIPINDETFNIFTYBEES", "isin": "INF000000000"}))
+    bars = make_bars(wiggly(700), symbol="AAA")
+    days = [day_of(bar) for bar in bars]
+    rate = {day: 100.0 * 1.0002**i for i, day in enumerate(days)}
+    index = {day: 1000.0 + i for i, day in enumerate(days)}
+
+    def since(symbol, first):
+        return [bar for bar in bars if day_of(bar) >= first]
+
+    from datetime import timedelta
+
+    return BacktestWorld(InstrumentResolver(InstrumentIndex.from_store(store, now=BARS_NOW)), lambda symbol: list(bars), rate, index,
+                         fetch_since=since, market_since=lambda first: (rate, index), today=lambda: days[-1] + timedelta(days=1)), days
+
+
+def test_the_model_sees_the_failures_the_windows_and_the_blinding_check_inside_its_4000_characters(monkeypatch):
+    from athena.agent import t_backtest
+    from athena.agent.envelope import dumps
+
+    names = ["AAA", "BBB", "CCC", "DDD", "EEE", "FFF", "GGG", "HHH"]
+    world, days = _names_world(names)
+    monkeypatch.setattr(t_backtest, "_world", lambda: world)
+    answer = tools.call("backtest", {"symbols": [*names, "ZZZ"], "from": days[100].isoformat()})  # ZZZ is unknown; the start is too early for the warm-up
+    assert answer["ok"] is True
+    answer["data"]["symbols"][0]["panels"][0]["blinded_identical"] = False  # as a run whose blinding check failed would be
+    slim = {"disclaimer": answer["disclaimer"], **loop._backtest_for_the_model(answer)}  # the loop puts the notice first
+    shown = protocol._cut(dumps(slim), protocol.RESULT_CHARS)  # what the model is given of it
+    assert len(dumps(answer)) > protocol.RESULT_CHARS and "[cut" not in shown.split('"limitations"')[0]  # only the least important part may be cut
+    assert '"failed"' in shown and "ZZZ" in shown.split('"failed"')[1][:400]  # the failed symbol, with its reason
+    assert "was moved to" in shown  # the start that moved
+    assert "AAA/trend" in shown or "AAA/persona" in shown  # the blinding check that differed
+    assert '"limitations"' in shown
+    small = {"ok": True, "data": {"symbols": [], "comparison": [], "not_run": []}, "as_of": "x"}
+    assert loop._backtest_for_the_model(small) == small  # an answer that fits is left as it is
+
+
+def test_a_strategies_save_card_shows_what_will_be_saved_and_what_it_replaces(chat, tmp_path, monkeypatch):
+    from athena.strategies import saved
+    from athena.strategies.presets import PRESET_DATA
+
+    path = tmp_path / "lists" / "strategies.json"
+    monkeypatch.setattr(saved, "SAVED_PATH", path)
+    path.parent.mkdir()
+    path.write_text(json.dumps({"version": 1, "strategies": [{"name": "Typed", "form": {"entry": "close > 1", "exit": "close < 1"}, "source": "panel"},
+                                                              {"name": "Agent one", "form": {}, "source": "agent", "tree": PRESET_DATA["golden_cross"]}]}), encoding="utf-8")
+    long_tree = json.dumps({**PRESET_DATA["rsi_reversion"], "name": "x" * 40, "padding_is_refused_later": "y" * 900})  # more than 500 characters in one argument
+    fresh = chat.send("save it", FakeLLM(say("strategies_save", name="Brand new", strategy=json.dumps(PRESET_DATA["golden_cross"]))))
+    assert fresh.card.title == "Save this strategy?"
+    text = "\n".join(fresh.card.lines)
+    assert "Brand new" in text and "Buy when" in text and "no saved strategy has this name" in text.lower()
+    replacing = chat.send("replace it", FakeLLM(say("strategies_save", name="agent ONE", strategy=json.dumps(PRESET_DATA["rsi_reversion"]), replace=True)))
+    assert replacing.card.title == "Replace the saved strategy?"
+    text = "\n".join(replacing.card.lines)
+    assert "replaces the saved strategy 'Agent one'" in text and "its formulas are replaced" in text
+    panel = chat.send("replace typed", FakeLLM(say("strategies_save", name="Typed", strategy=json.dumps(PRESET_DATA["rsi_reversion"]), replace=True)))
+    assert "typed in the dashboard panel" in "\n".join(panel.card.lines) and "will be refused" in "\n".join(panel.card.lines)
+    wide = chat.send("long", FakeLLM(say("strategies_save", name="Wide", strategy=long_tree)))
+    assert any(line.startswith("strategy: ") and len(line) > 900 for line in wide.card.lines)  # the argument is shown whole, not cut at 500

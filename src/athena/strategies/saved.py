@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import time
 import dataclasses
 from dataclasses import dataclass, field
 from collections.abc import Callable
@@ -26,6 +27,9 @@ SAVED_PATH = paths.ROOT / ".athena" / "terminal" / "lists" / "strategies.json"  
 MAX_STRATEGIES = 50
 MAX_NAME = 60
 MAX_BYTES = 2_000_000  # a document larger than this is not read
+MAX_DESCRIPTION = 2000  # UTF-16 units, as the panel counts
+MAX_TREE_BYTES = 20_000  # the backtest route's limit for one tree (UTF-8 bytes of its compact JSON)
+MAX_DOCUMENT_BYTES = 200 * 1024  # the terminal's lists store refuses a larger document, so the panel could never save again
 
 
 @dataclass(frozen=True)
@@ -35,6 +39,33 @@ class Saved:
     description: str = ""
     source: str = ""
     form: dict = field(default_factory=dict)
+
+
+def _units(text: str) -> int:
+    """The length the panel (JavaScript) sees: UTF-16 code units."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+def name_ok(name: str) -> bool:
+    """The one rule for a saved strategy's name, the same in the panel and in the terminal's route: 1 to 60 letters, digits, spaces, ``_`` and ``-``
+    (60 UTF-16 units, no leading or trailing space). The table in ``terminal/web/test/fixtures/strategy-names.json`` is tested in all three places."""
+    return (
+        isinstance(name, str) and name == name.strip() and 1 <= len(name) <= MAX_NAME and _units(name) <= MAX_NAME
+        and all(char.isalnum() or char in " _-" for char in name)
+    )
+
+
+def _cut_description(text: str) -> str:
+    if _units(text) <= MAX_DESCRIPTION:
+        return text
+    kept = text
+    while _units(kept) > MAX_DESCRIPTION - 1:
+        kept = kept[: max(0, len(kept) - max(1, _units(kept) - (MAX_DESCRIPTION - 1)))]
+    return kept.rstrip() + "\u2026"
+
+
+def _compact(value: Any) -> str:
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
 
 
 def _read_text(path: Path) -> str | None:
@@ -53,7 +84,14 @@ def _write_text(path: Path, text: str) -> None:
     try:
         with open(temporary, "w", encoding="utf-8") as handle:
             handle.write(text)
-        os.replace(temporary, path)
+        for attempt in range(5):  # on Windows a scanner or the terminal reading the file can hold it for a moment
+            try:
+                os.replace(temporary, path)
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
     finally:
         with contextlib.suppress(OSError):
             temporary.unlink()
@@ -75,10 +113,14 @@ def _document(path: Path) -> tuple[dict | None, str]:
         return None, "the saved strategies file is not valid JSON"
     if not isinstance(raw, dict) or raw.get("version") != 1 or not isinstance(raw.get("strategies", []), list):
         return None, "the saved strategies file is not a version 1 strategies document"
+    seen: set[str] = set()
     for entry in raw.get("strategies", []):
         name = entry.get("name") if isinstance(entry, dict) else None
         if not isinstance(name, str) or not 1 <= len(name.strip()) <= MAX_NAME:
             return None, f"a saved strategy has no usable name (1 to {MAX_NAME} characters)"
+        if name.strip().lower() in seen:  # the panel refuses such a document and would start empty
+            return None, "the saved strategies file uses a name twice"
+        seen.add(name.strip().lower())
     return raw, ""
 
 
@@ -133,8 +175,8 @@ def save_saved(name: str, strategy: Strategy, replace: bool = False, path: Path 
     (it is never overwritten).
     """
     clean = name.strip() if isinstance(name, str) else ""
-    if not 1 <= len(clean) <= MAX_NAME:
-        raise ValueError(f"a strategy's name must be 1 to {MAX_NAME} characters")
+    if not name_ok(clean):
+        raise ValueError(f"a strategy's name must be 1 to {MAX_NAME} letters, digits, spaces, _ or - (the dashboard and the terminal take no other)")
     raw, problem = _document(path)
     if problem:
         raise ValueError(f"the saved strategies are not changed: {problem}")
@@ -143,15 +185,25 @@ def save_saved(name: str, strategy: Strategy, replace: bool = False, path: Path 
     at = next((i for i, entry in enumerate(entries) if entry["name"].strip().lower() == clean.lower()), None)
     if at is not None and not replace:
         raise ValueError(f"a strategy named {entries[at]['name']!r} is already saved; use replace to overwrite it")
+    if at is not None and (entries[at].get("source") != "agent"):
+        raise ValueError(f"{entries[at]['name']!r} was saved in the dashboard panel and replacing it would erase the formulas typed there: save this one under a new name")
     if at is None and len(entries) >= MAX_STRATEGIES:
         raise ValueError(f"at most {MAX_STRATEGIES} strategies can be saved")
     named = dataclasses.replace(strategy, name=clean)
     tree = to_dict(named)
     parse_strategy(tree)  # what is written is what the engine will read
-    entry = {"name": clean, "form": {}, "tree": tree, "description": describe(named), "source": "agent"}
+    if len(_compact(tree).encode("utf-8")) > MAX_TREE_BYTES:
+        raise ValueError(f"the strategy is larger than the dashboard can keep ({MAX_TREE_BYTES} bytes)")
+    entry = {"name": clean, "form": {}, "tree": tree, "description": _cut_description(describe(named)), "source": "agent"}
     if at is None:
         entries.append(entry)
     else:
         entries[at] = entry
-    _write_text(path, json.dumps({**document, "strategies": entries}, indent=1))
+    document = {**document, "strategies": entries}
+    if len(_compact(document).encode("utf-8")) > MAX_DOCUMENT_BYTES:  # the terminal would refuse the panel's next save
+        raise ValueError(f"the saved strategies would be larger than the dashboard can keep ({MAX_DOCUMENT_BYTES // 1024} KiB): delete one first")
+    try:
+        _write_text(path, json.dumps(document, indent=1))
+    except OSError:  # its text names the folder
+        raise ValueError("the saved strategies could not be written") from None
     return _saved(entry)

@@ -133,3 +133,56 @@ describe('the strategy builder', () => {
   });
 });
 
+describe('an entry saved by an agent, with its risk options', () => {
+  const tree = { version: 1, name: 'Agent risk', entry: { op: 'lt', left: { ind: 'rsi', params: { length: 14 } }, right: { const: 30 } }, exit: { op: 'gt', left: { ind: 'rsi', params: { length: 14 } }, right: { const: 55 } }, stop_atr: 2.5, take_profit_pct: 40, max_hold_bars: 90 };
+  const open = async () => {
+    const made = make({ version: 1, strategies: [{ name: 'Agent risk', form: {}, tree, description: 'Buy when RSI is low.', source: 'agent' }] });
+    made.b.setSymbol('TCS');
+    await vi.waitFor(() => expect([...made.q('saved strategies').querySelectorAll('option')].map((o) => o.textContent)).toContain('Agent risk'));
+    made.q('saved strategies').value = 'Agent risk';
+    made.q('saved strategies').dispatchEvent(new Event('change'));
+    return made;
+  };
+
+  it('shows the risk options of its tree', async () => {
+    const { q } = await open();
+    expect([q('protective stop').value, q('profit target').value, q('longest hold').value, q('trailing stop').value, q('cash per entry').value]).toEqual(['2.5', '40', '90', '', '']);
+  });
+
+  it('runs what the page shows: an edited risk option is in the tree that runs', async () => {
+    const { b, run, q, type, click } = await open();
+    click('Run on');
+    expect(run.mock.calls[0][0]).toEqual(tree);
+    type('protective stop', '3');
+    type('profit target', '');
+    click('Run on');
+    const edited = run.mock.calls[1][0];
+    expect(edited).toMatchObject({ stop_atr: 3, max_hold_bars: 90, entry: tree.entry });
+    expect('take_profit_pct' in edited).toBe(false);
+    type('protective stop', '99');
+    click('Run on');
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(b.element.querySelector('.sb-message')?.textContent).toMatch(/protective stop must be above 0 and at most 10/);
+    expect(q('entry formula').value).toBe('');
+  });
+
+  it('saves what the page shows, as an agent entry', async () => {
+    const { saved, type, click } = await open();
+    type('longest hold', '120');
+    click('Save');
+    await vi.waitFor(() => expect(saved).toHaveLength(1));
+    expect(JSON.parse(saved[0]).strategies[0]).toMatchObject({ name: 'Agent risk', source: 'agent', form: {}, tree: { stop_atr: 2.5, max_hold_bars: 120 } });
+  });
+
+  it('says so, and writes nothing, when the saved strategies on the server cannot be read', async () => {
+    const damaged = { version: 1, strategies: [{ name: 'Big', form: {}, description: 'x'.repeat(2001) }] };
+    const { b, saved, type, click } = make(damaged);
+    await vi.waitFor(() => expect(b.element.querySelector('.sb-message')?.textContent).toMatch(/could not be read/));
+    type('strategy name', 'Mine');
+    type('entry formula', 'close > 1');
+    type('exit formula', 'close < 1');
+    click('Save');
+    await vi.waitFor(() => expect(b.element.querySelector('.sb-message')?.textContent).toMatch(/nothing was changed/));
+    expect(saved).toEqual([]);
+  });
+});

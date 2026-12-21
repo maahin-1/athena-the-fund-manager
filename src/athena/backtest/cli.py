@@ -214,19 +214,21 @@ def main(argv: list[str] | None = None, factory: Callable[..., BacktestWorld] = 
     parser.add_argument("--rule", choices=[*RULES, "both"], default=None, help="the built-in rules (the default when no strategy is given)")
     parser.add_argument("--preset", action="append", default=[], choices=list(PRESETS), help="a ready-made strategy; may be repeated")
     parser.add_argument("--strategy", action="append", default=[], metavar="FILE", help="a strategy in a JSON file; may be repeated")
-    parser.add_argument("--years", type=int, default=None, help=f"years of history to fetch (default {BACKTEST_YEARS}); not with --from")
+    parser.add_argument("--years", type=int, default=None, help=f"years of history to fetch (default {BACKTEST_YEARS}); not with --from or --to")
     parser.add_argument("--from", dest="start", type=_day, metavar="DATE", help="first day of the window, for example 2024-01-31")
     parser.add_argument("--to", dest="end", type=_day, metavar="DATE", help="last day of the window, for example 2024-12-31")
     args = parser.parse_args(argv)
-    if args.years is not None and args.start is not None:
-        parser.error("--years and --from cannot be used together: --from chooses where the history starts")
+    if args.years is not None and args.years < 1:
+        parser.error("--years must be 1 or more")
+    if args.years is not None and (args.start is not None or args.end is not None):
+        parser.error("--years cannot be used with --from or --to: the dates choose where the history starts and ends")
     try:
         rules: list[str | SeriesRule] = []
         if args.rule or not (args.preset or args.strategy):
             rules += [args.rule] if args.rule in RULES else list(RULES)
         rules += [strategy_rule(PRESETS[key]) for key in args.preset]
         rules += [load_strategy_rule(path) for path in args.strategy]
-        text, code = analyze(factory(years=args.years or BACKTEST_YEARS), " ".join(args.query), rules, args.start, args.end)
+        text, code = analyze(factory(years=BACKTEST_YEARS if args.years is None else args.years), " ".join(args.query), rules, args.start, args.end)
     except (AthenaError, ValueError) as exc:
         print(f"error: {exc}")
         return 1

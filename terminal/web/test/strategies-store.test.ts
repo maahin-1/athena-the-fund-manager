@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import fixture from './fixtures/strategies-doc.json';
+import pythonFixture from './fixtures/strategies-doc-python.json';
+import names from './fixtures/strategy-names.json';
 import { blankForm, type StrategyForm } from '../src/formula/strategy';
-import { MAX_STRATEGIES, MAX_STRATEGY_BYTES, SavedStrategies, StrategiesError, deleteStrategy, saveStrategy, validateStrategies, type StrategiesDoc, type StrategiesIO } from '../src/formula/strategies';
+import { MAX_STRATEGIES, MAX_STRATEGY_BYTES, SavedStrategies, isSaveableName, StrategiesError, deleteStrategy, saveStrategy, validateStrategies, type StrategiesDoc, type StrategiesIO } from '../src/formula/strategies';
 
 const form = (extra: Partial<StrategyForm> = {}): StrategyForm => ({ ...blankForm(), entry: 'close > sma(50)', exit: 'close < sma(50)', ...extra });
 const one = (name: string, f: Partial<StrategyForm> = {}) => ({ name, form: form(f) });
@@ -118,3 +120,43 @@ describe('the tree, description and source of an entry', () => {
   });
 });
 
+describe('what Python writes and the one rule for a name', () => {
+  it('validates the document Python wrote, with a description inside the limit', () => {
+    const parsed = validateStrategies(pythonFixture);
+    expect(parsed.strategies.map((s) => s.name)).toEqual(['Golden cross agent', 'Big one', 'RSI dip']);
+    expect(parsed.strategies.every((s) => s.source === 'agent' && s.tree && (s.description ?? '').length <= 2000)).toBe(true);
+    expect(parsed.strategies[1].description?.endsWith('\u2026')).toBe(true); // the long description was cut where Python wrote it
+  });
+
+  it('takes the names the table says, the same table Python and the terminal test', () => {
+    for (const name of names.ok) expect(isSaveableName(name), name).toBe(true);
+    for (const name of names.bad) expect(isSaveableName(name), JSON.stringify(name)).toBe(false);
+    expect(() => saveStrategy(doc(), one('RSI(14) dip'))).toThrow(/letters, digits/);
+    expect(saveStrategy(doc(), one('RSI dip')).strategies[0].name).toBe('RSI dip');
+    // an entry already in a document stays readable whatever its name (it is offered a new one when it is saved again)
+    expect(validateStrategies({ version: 1, strategies: [one("Mom's")] }).strategies[0].name).toBe("Mom's");
+  });
+
+  it('never writes over a document it could not read', async () => {
+    const bad = { version: 1, strategies: [one('A'), { name: 'Agent', form: {}, description: 'x'.repeat(2001) }] };
+    const io = (() => {
+      const state = { held: bad as unknown, saved: [] as string[] };
+      return { state, async load() { return state.held; }, async save(body: string) { state.saved.push(body); state.held = JSON.parse(body); } };
+    })();
+    const store = new SavedStrategies(io);
+    await store.load();
+    expect(store.problem).toMatch(/could not be read/);
+    await expect(store.save(one('B'))).rejects.toThrow(/nothing was changed/);
+    await expect(store.remove('A')).rejects.toThrow(/nothing was changed/);
+    expect(io.state.saved).toEqual([]);
+    expect(io.state.held).toEqual(bad); // the server's document is untouched
+    // a document that was fine when loaded and was damaged since is not overwritten either
+    const fine = new SavedStrategies(io);
+    io.state.held = doc('A');
+    await fine.load();
+    io.state.held = bad;
+    await expect(fine.save(one('C'))).rejects.toThrow(/nothing was changed/);
+    expect(io.state.saved).toEqual([]);
+    expect(fine.names()).toEqual(['A']); // what the page holds is kept
+  });
+});

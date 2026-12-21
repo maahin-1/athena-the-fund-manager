@@ -26,6 +26,10 @@ export interface StrategiesDoc {
 
 export class StrategiesError extends Error {}
 
+/** The one rule for a name that is saved now, the same in Python and in the terminal's route (`strategy-names.json` is tested in all three): letters, digits,
+ *  spaces, `_` and `-`. An entry already in a document stays readable whatever its name. */
+export const isSaveableName = (name: string): boolean => name.length >= 1 && name.length <= MAX_NAME && name === name.trim() && /^[\p{L}\p{N} _-]+$/u.test(name);
+
 function validOne(raw: unknown): SavedStrategy {
   if (!raw || typeof raw !== 'object') throw new StrategiesError('a saved strategy is not an object');
   const s = raw as Record<string, unknown>;
@@ -76,6 +80,7 @@ export function validateStrategies(raw: unknown): StrategiesDoc {
 
 export function saveStrategy(doc: StrategiesDoc, strategy: SavedStrategy): StrategiesDoc {
   const clean = validOne(strategy);
+  if (!isSaveableName(clean.name)) throw new StrategiesError(`a strategy's name may use letters, digits, spaces, _ and - only (1 to ${MAX_NAME} characters)`);
   const at = doc.strategies.findIndex((s) => s.name.toLowerCase() === clean.name.toLowerCase());
   if (at < 0 && doc.strategies.length >= MAX_STRATEGIES) throw new StrategiesError(`at most ${MAX_STRATEGIES} strategies can be saved`);
   const strategies = [...doc.strategies];
@@ -106,9 +111,13 @@ export function serverStrategiesIO(fetcher: typeof fetch = fetch): StrategiesIO 
   };
 }
 
+const UNREADABLE = 'The saved strategies on the server could not be read, so nothing was changed. Fix or remove the file, then try again.';
+
 export class SavedStrategies {
   doc: StrategiesDoc = { version: 1, strategies: [] };
   problem: string | null = null;
+  /** The server's document could not be read: nothing is written until it can be, so what is saved there is never replaced by what this page holds. */
+  private unreadable = false;
 
   constructor(private io: StrategiesIO) {}
 
@@ -124,7 +133,9 @@ export class SavedStrategies {
     try {
       this.doc = validateStrategies(raw);
       this.problem = null;
+      this.unreadable = false;
     } catch (e) {
+      this.unreadable = true;
       this.problem = `Saved strategies could not be read (${e instanceof Error ? e.message : 'unknown'}); starting with none.`;
     }
   }
@@ -139,11 +150,21 @@ export class SavedStrategies {
 
   /** The document as the server has it now (an agent may have saved since this page loaded); the one held here when the server cannot be read. */
   private async fresh(): Promise<StrategiesDoc> {
+    let raw: unknown;
     try {
-      const raw = await this.io.load();
-      return raw === null ? { version: 1, strategies: [] } : validateStrategies(raw);
+      raw = await this.io.load();
     } catch {
+      if (this.unreadable) throw new StrategiesError(UNREADABLE); // the server cannot be asked and its document was damaged: not this page's to replace
       return this.doc;
+    }
+    if (raw === null) return { version: 1, strategies: [] };
+    try {
+      const fresh = validateStrategies(raw);
+      this.unreadable = false;
+      return fresh;
+    } catch {
+      this.unreadable = true;
+      throw new StrategiesError(UNREADABLE);
     }
   }
 

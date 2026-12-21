@@ -143,6 +143,34 @@ def backtest_card_line(args: dict) -> str:
     return f"Backtest {shown} {window}. It fetches prices and may take about a minute per symbol."
 
 
+def strategies_save_card_line(args: dict) -> list[str]:
+    """What the chat's confirm card says about saving a strategy: the name, the strategy in words and what an existing entry of that name would
+    lose. Never raises: a bad argument is the call's to refuse, and the card says so."""
+    name = args.get("name") if isinstance(args, dict) else None
+    shown = str(name).strip()[:60] if isinstance(name, str) and name.strip() else "(no name)"
+    lines = [f"Save as {shown!r} in the dashboard's saved strategies."]
+    text = args.get("strategy") if isinstance(args, dict) else None
+    if not isinstance(text, str) or not text.strip():
+        return lines + ["No strategy was given, so the save will be refused."]
+    try:
+        tree, _ = _strategy_tree(text)
+        lines.append("What it does: " + describe(parse_strategy(tree)))
+    except ValueError as exc:  # the card never quotes a file's content: the messages of _strategy_tree and the parser are already scrubbed of it
+        lines.append("The strategy is refused as given: " + _QUOTED.sub("...", str(exc))[:300])
+    entries, problem = saved.load_saved(saved.SAVED_PATH)
+    if problem:
+        return lines + [f"The saved strategies cannot be read ({problem}), so the save will be refused."]
+    taken = next((entry for entry in entries if isinstance(name, str) and entry.name.lower() == name.strip().lower()), None)
+    if taken is None:
+        return lines + ["No saved strategy has this name, so nothing is overwritten."]
+    replace = args.get("replace") is True
+    if not replace:
+        return lines + [f"A saved strategy named {taken.name!r} exists: without replace the save will be refused."]
+    if taken.source != "agent":
+        return lines + [f"{taken.name!r} was typed in the dashboard panel; replacing it by an agent will be refused, because its formulas would be lost."]
+    return lines + [f"This replaces the saved strategy {taken.name!r}: its formulas are replaced by the ones above."]
+
+
 def _strategy_row(key: str) -> dict:
     strategy = PRESETS[key]
     return {"name": key, "title": strategy.name, "description": describe(strategy), "kind": "preset", "runnable": True}
