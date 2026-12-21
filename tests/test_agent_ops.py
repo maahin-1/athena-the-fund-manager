@@ -12,12 +12,18 @@ from __future__ import annotations
 import json
 import sys
 import threading
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
 
-from athena.agent import cli, paths, t_dashboard, t_jobs, t_status, tools
+from bar_factory import make_bars
+from test_backtest_request import SWING, wiggly
+from test_backtest_request import world as backtest_world
+
+from athena.agent import cli, envelope, paths, schema, t_backtest, t_dashboard, t_jobs, t_status, tools
+from athena.contracts import AthenaError
 from athena.llm import router as routing
 from athena.llm import store
 from athena.llm.agent_client import AGENTS, RunResult
@@ -113,146 +119,191 @@ def test_tools_are_registered_with_the_right_flags():
 # ---- backtest ----------------------------------------------------------------------------------
 
 @pytest.fixture
-def fake_backtest(monkeypatch):
-    """A fake ``athena.backtest.cli.main`` that records its argv and the strategy file it was given."""
-    seen: dict = {"argv": [], "strategy": None, "exists_after": None}
+def fake_world(monkeypatch):
+    """The tool's `_world` seam replaced by a synthetic world (SBIN 700 bars, TCS 450); records how often it was built and what was asked of it."""
+    seen: dict = {"built": 0, "calls": []}
 
-    def main(argv):
-        seen["argv"].append(list(argv))
-        given = [item for item in argv if item.startswith("--strategy=")]
-        if given:
-            path = Path(given[0].removeprefix("--strategy="))
-            seen["strategy"] = (path, path.read_text(encoding="utf-8") if path.exists() else None)
-        print("SBIN trend: total return 12.5%")
-        sys.stderr.write("a library warning\n")
-        return seen.get("code", 0)
+    def build():
+        seen["built"] += 1
+        return backtest_world(calls=seen["calls"])
 
-    monkeypatch.setattr("athena.backtest.cli.main", main)
+    monkeypatch.setattr(t_backtest, "_world", build)
     return seen
 
 
-def test_backtest_passes_flags_through(fake_backtest, capsys):
-    got = tools.call("backtest", {"symbol": " sbin ", "rule": "both", "preset": "golden_cross", "years": 5})
-    assert got["ok"] is True
-    assert "total return 12.5%" in got["data"]["text"]
-    assert fake_backtest["argv"] == [["SBIN", "--rule", "both", "--preset", "golden_cross", "--years", "5"]]
-    assert capsys.readouterr().out == ""  # nothing the command printed reaches stdout
+def run_tool(args):
+    return tools.call("backtest", args)
 
 
-def test_backtest_with_only_a_symbol_adds_no_flags(fake_backtest):
-    assert tools.call("backtest", {"symbol": "SBIN"})["ok"]
-    assert fake_backtest["argv"] == [["SBIN"]]
+def test_backtest_takes_several_symbols_and_a_date_range(fake_world, capsys):
+    got = run_tool({"symbols": [" sbin ", "TCS"], "from": "2026-03-02", "to": "2026-09-01", "rule": "trend"})
+    assert got["ok"] is True, got
+    data = got["data"]
+    assert data["request"]["symbols"] == ["SBIN", "TCS"] and data["request"]["from"] == "2026-03-02" and data["request"]["to"] == "2026-09-01"
+    assert [s["identifier"] for s in data["symbols"]] == ["SBIN", "TCS"] and all(s["ok"] for s in data["symbols"])
+    assert data["symbols"][0]["window"]["from"] >= "2026-03-02" and data["symbols"][0]["window"]["to"] <= "2026-09-01"
+    assert [panel["rule"] for panel in data["symbols"][0]["panels"]] == ["trend"]
+    assert data["comparison"] and "Comparison" in data["text"]
+    assert ("fetch_since", "SBIN") == fake_world["calls"][0][:2]  # a dated request fetches from a date, not the long history
+    assert capsys.readouterr().out == ""  # nothing the library printed reaches stdout
+    assert all("curve" not in panel for symbol in data["symbols"] for panel in symbol["panels"])  # curves are off unless asked for
+    with_curves = run_tool({"symbols": "SBIN", "rule": "trend", "curves": True})
+    assert "curve" in with_curves["data"]["symbols"][0]["panels"][0]
 
 
-def test_backtest_treats_null_options_as_absent(fake_backtest):
-    got = tools.call("backtest", {"symbol": "SBIN", "rule": None, "preset": None, "strategy": None, "years": None})
-    assert got["ok"] is True
-    assert fake_backtest["argv"] == [["SBIN"]]
+def test_backtest_null_options_are_absent(fake_world):
+    got = run_tool({"symbols": ["SBIN"], "from": None, "to": "", "rule": None, "preset": None, "strategy": None, "saved": None, "curves": None})
+    assert got["ok"] is True, got
+    request = got["data"]["request"]
+    assert (request["from"], request["to"], request["rule"], request["presets"], request["strategies"], request["saved"]) == (None, None, None, [], [], [])
+    assert [panel["rule"] for panel in got["data"]["symbols"][0]["panels"]] == ["trend", "persona"]  # the built-in rules, as always
+    assert fake_world["calls"][0][0] == "fetch_bars"  # no dates: today's long fetch
 
 
-def test_backtest_strategy_text_goes_through_a_temporary_file(fake_backtest):
-    text = json.dumps({"name": "mine", "entry": {}, "exit": {}})
-    assert tools.call("backtest", {"symbol": "SBIN", "strategy": text})["ok"]
-    path, content = fake_backtest["strategy"]
-    assert content == text
-    assert not path.exists()  # removed afterwards
+def test_old_symbol_and_years_arguments_are_named_as_unknown_with_the_new_names(fake_world):
+    for args in ({"symbol": "SBIN"}, {"symbols": ["SBIN"], "years": 5}, {"symbol": "SBIN", "years": 5}):
+        got = schema.unknown_arguments("backtest", args)
+        assert got is not None and got["ok"] is False and "unknown argument(s)" in got["error"], args
+        assert "symbols, from, to, rule, preset, strategy, saved, curves" in got["hint"]
+    assert schema.unknown_arguments("backtest", {"symbol": "SBIN", "years": 5})["error"].endswith("symbol, years")
+    assert schema.unknown_arguments("backtest", {"symbols": ["SBIN"], "from": "2020-01-01", "curves": True}) is None
+    # and a call that reaches the tool itself with them is refused the same way, never run with a default
+    for args in ({"symbol": "SBIN"}, {"symbols": ["SBIN"], "years": 5}):
+        got = run_tool(args)
+        assert got["ok"] is False and "symbols" in (got["error"] + got["hint"]), args
+    assert fake_world["built"] == 0
 
 
-def test_backtest_strategy_path_inside_the_root_is_passed_as_its_full_path(fake_backtest, tmp_path, monkeypatch):
+def test_backtest_strategy_text_and_file_rules_are_unchanged(fake_world, tmp_path, monkeypatch):
+    # JSON text is accepted wherever the root is
+    monkeypatch.setattr(paths, "ROOT", tmp_path / "root")
+    text = json.dumps(SWING)
+    got = run_tool({"symbols": ["SBIN"], "strategy": text})
+    assert got["ok"] is True and got["data"]["request"]["strategies"] == ["swing"]
+    assert [panel["rule"] for panel in got["data"]["symbols"][0]["panels"]] == ["swing"]  # that strategy alone
+    # a file inside the root is read where it is, and left alone; a path is relative to the root
     monkeypatch.setattr(paths, "ROOT", tmp_path)
     spec = tmp_path / "strategies" / "mine.json"
     spec.parent.mkdir()
-    spec.write_text("{}", encoding="utf-8")
-    assert tools.call("backtest", {"symbol": "SBIN", "strategy": str(spec)})["ok"]
-    assert fake_backtest["argv"] == [["SBIN", f"--strategy={spec.resolve()}"]]
-    assert tools.call("backtest", {"symbol": "SBIN", "strategy": "strategies/../strategies/mine.json"})["ok"]  # relative to the root the tools run in
-    assert spec.exists()  # the person's own file is left alone
-
-
-def test_backtest_refuses_a_strategy_file_outside_the_root(fake_backtest, tmp_path, monkeypatch):
-    root, outside = tmp_path / "root", tmp_path / "outside"
-    root.mkdir()
+    spec.write_text(text, encoding="utf-8")
+    assert run_tool({"symbols": ["SBIN"], "strategy": str(spec)})["ok"] is True
+    assert run_tool({"symbols": ["SBIN"], "strategy": "strategies/../strategies/mine.json"})["ok"] is True
+    assert spec.exists()
+    # a file outside the root is refused, without saying anything about what is in it, and nothing runs
+    outside = tmp_path.parent / (tmp_path.name + "-outside")
     outside.mkdir()
-    monkeypatch.setattr(paths, "ROOT", root)
-    monkeypatch.chdir(root)
     (outside / "secret.json").write_text('{"token": "x"}', encoding="utf-8")
-    for path in (outside / "secret.json", "../outside/secret.json", outside / "missing.json"):
-        got = tools.call("backtest", {"symbol": "SBIN", "strategy": str(path)})
+    built = fake_world["built"]
+    for path in (outside / "secret.json", "../" + outside.name + "/secret.json", outside / "missing.json"):
+        got = run_tool({"symbols": ["SBIN"], "strategy": str(path)})
         assert got["ok"] is False and "inside the Athena folder" in got["error"], path
         assert "secret" not in got["error"]
-    assert fake_backtest["argv"] == []  # the command never saw the path
+    assert fake_world["built"] == built  # the world was never built
+    # text that is not JSON says where, not what
+    bad = run_tool({"symbols": ["SBIN"], "strategy": '{"entry": '})
+    assert bad["ok"] is False and "not valid JSON" in bad["error"]
 
 
-def test_backtest_strategy_text_is_accepted_wherever_it_comes_from(fake_backtest, tmp_path, monkeypatch):
-    monkeypatch.setattr(paths, "ROOT", tmp_path / "root")  # not where the temporary file lives
-    assert tools.call("backtest", {"symbol": "SBIN", "strategy": json.dumps({"name": "mine"})})["ok"]
-
-
-def test_backtest_does_not_echo_the_contents_of_a_bad_strategy(monkeypatch, tmp_path):
+def test_backtest_does_not_echo_the_contents_of_a_bad_strategy(fake_world, tmp_path, monkeypatch):
     monkeypatch.setattr(paths, "ROOT", tmp_path)
     spec = tmp_path / "mine.json"
-    spec.write_text("{}", encoding="utf-8")
-    monkeypatch.setattr("athena.backtest.cli.main", lambda argv: print("error: strategy: unexpected key 'PRIVATE_WORD'") or 1)
-    got = tools.call("backtest", {"symbol": "SBIN", "strategy": str(spec)})
+    spec.write_text(json.dumps({**SWING, "PRIVATE_WORD": 1}), encoding="utf-8")
+    got = run_tool({"symbols": ["SBIN"], "strategy": str(spec)})
     assert got["ok"] is False and "PRIVATE_WORD" not in json.dumps(got)
-    assert "unexpected key" in got["error"]  # what is wrong is still said
-    bad_text = tools.call("backtest", {"symbol": "SBIN", "strategy": '{"entry": PRIVATE_WORD'})
+    assert got["error"], got  # what is wrong is still said
+    bad_text = run_tool({"symbols": ["SBIN"], "strategy": '{"entry": PRIVATE_WORD'})
     assert bad_text["ok"] is False and "PRIVATE_WORD" not in json.dumps(bad_text) and "line 1 column" in bad_text["error"]
+    assert fake_world["built"] == 0
 
 
-def test_backtest_refuses_bad_arguments_without_running(fake_backtest):
+def test_backtest_refuses_bad_arguments_without_running(fake_world):
     for args in (
-        {"symbol": "SBIN", "rule": "random"},
-        {"symbol": "SBIN", "preset": "nope"},
-        {"symbol": "SBIN", "years": 0},
-        {"symbol": "SBIN", "years": 99},
-        {"symbol": "SBIN", "years": True},
-        {"symbol": "SBIN", "strategy": '{"entry": '},
-        {"symbol": "not a symbol!"},
+        {"symbols": ["SBIN"], "rule": "random"},
+        {"symbols": ["SBIN"], "preset": "nope"},
+        {"symbols": ["SBIN"], "from": "yesterday"},
+        {"symbols": ["SBIN"], "from": "2024-02-01", "to": "2024-01-01"},
+        {"symbols": ["SBIN"], "strategy": '{"entry": '},
+        {"symbols": ["not a symbol!"]},
+        {"symbols": [f"S{n}" for n in range(11)]},
+        {"symbols": []},
+        {},
+        {"symbols": ["SBIN"], "saved": "my strategy"},  # the shared store of saved strategies comes with its own task
     ):
-        got = tools.call("backtest", args)
+        got = run_tool(args)
         assert got["ok"] is False, args
-    assert fake_backtest["argv"] == []
-
-
-def test_backtest_failure_and_ambiguity_become_failures(fake_backtest):
-    fake_backtest["code"] = 1
-    got = tools.call("backtest", {"symbol": "SBIN"})
-    assert got["ok"] is False and "failed" in got["error"]
-    fake_backtest["code"] = 2
-    got = tools.call("backtest", {"symbol": "SBIN"})
-    assert got["ok"] is False and "athena search SBIN" in got["hint"]
-
-
-def test_backtest_failure_with_empty_stdout_uses_stderr(monkeypatch):
-    def main(argv):
-        sys.stderr.write("boom at https://example.test/x?apikey=SECRET\n")
-        return 1
-
-    monkeypatch.setattr("athena.backtest.cli.main", main)
-    got = tools.call("backtest", {"symbol": "SBIN"})
-    assert got["ok"] is False
-    assert "boom at" in got["error"] and "SECRET" not in got["error"]
+    assert fake_world["built"] == 0
 
 
 def test_backtest_error_text_hides_every_secret_shape(monkeypatch):
     monkeypatch.setattr(tools, "read_setting", lambda name, *a, **k: "sk-test-1234567890" if name == "NVIDIA_API_KEY" else "")
     monkeypatch.setattr(tools, "_secret_cache", None)
 
-    def on_stderr(argv):
-        sys.stderr.write("refused: Bearer TOK12345 https://u:p@h.io/x token=abc123 sk-test-1234567890\n")
-        return 1
+    def on_athena_error(symbol):
+        raise AthenaError("refused: Bearer TOK12345 https://u:p@h.io/x token=abc123 sk-test-1234567890")
 
-    def on_stdout(argv):
-        print("failed with password=hunter22 and sk-test-1234567890")
-        return 1
+    def on_value_error(symbol):
+        raise ValueError("failed with password=hunter22 and sk-test-1234567890")
 
-    for main in (on_stderr, on_stdout):
-        monkeypatch.setattr("athena.backtest.cli.main", main)
-        got = tools.call("backtest", {"symbol": "SBIN"})
+    def on_library_error(symbol):
+        raise RuntimeError("password=hunter22 sk-test-1234567890")
+
+    for fetch in (on_athena_error, on_value_error, on_library_error):
+        monkeypatch.setattr(t_backtest, "_world", lambda fetch=fetch: replace(backtest_world(), fetch_bars=fetch))
+        got = run_tool({"symbols": ["SBIN"]})
         assert got["ok"] is False
         for leaked in ("TOK12345", "u:p@", "abc123", "hunter22", "sk-test-1234567890"):
-            assert leaked not in json.dumps(got), (main.__name__, leaked)
+            assert leaked not in json.dumps(got), (fetch.__name__, leaked)
+
+
+def test_backtest_answer_carries_the_disclaimer_and_the_text(fake_world):
+    got = run_tool({"symbols": ["SBIN"]})
+    assert got["ok"] is True
+    assert got["disclaimer"] and "not financial advice" in got["data"]["disclaimer"]
+    text = got["data"]["text"]
+    assert "SBIN" in text and "not financial advice" in text
+    assert json.loads(envelope.dumps(got))["data"]["text"] == text  # strict JSON all the way down
+
+
+def test_backtest_partial_failure_is_ok_and_names_the_failed_symbol(monkeypatch):
+    short = {"SBIN": make_bars(wiggly(700), symbol="SBIN"), "TCS": make_bars(wiggly(100, base=300.0), symbol="TCS")}
+    monkeypatch.setattr(t_backtest, "_world", lambda: backtest_world(short))
+    got = run_tool({"symbols": ["SBIN", "TCS"]})
+    assert got["ok"] is True, got  # one ran: the failure is inside the report (BT9)
+    ran, failed = got["data"]["symbols"]
+    assert ran["ok"] is True and failed["ok"] is False and failed["symbol"] == "TCS" and failed["error"]
+    assert "TCS" in got["data"]["text"] and failed["error"] in got["data"]["text"]
+    only = run_tool({"symbols": ["TCS"]})  # every symbol failing is a failed call, with the reason of each
+    assert only["ok"] is False and "TCS" in only["error"] and failed["error"] in only["error"]
+
+
+def test_backtest_stops_starting_symbols_after_its_deadline(monkeypatch):
+    histories = {name: make_bars(wiggly(700), symbol=name) for name in ("SBIN", "TCS", "SBILIFE")}
+    clock = [1000.0]
+
+    def slow(world):
+        def fetch(symbol):  # each symbol takes five minutes of the fake clock
+            clock[0] += 300
+            return world.fetch_bars(symbol)
+
+        return replace(world, fetch_bars=fetch)
+
+    monkeypatch.setattr(t_backtest, "_now", lambda: clock[0])
+    monkeypatch.setattr(t_backtest, "_world", lambda: slow(backtest_world(histories)))
+    assert t_backtest.TOOL_DEADLINE_SECONDS == 480
+    got = run_tool({"symbols": ["SBIN", "TCS", "SBILIFE"]})
+    assert got["ok"] is True, got
+    assert [s["symbol"] for s in got["data"]["symbols"]] == ["SBIN", "TCS"]  # the second started at 300 s, the third would start at 600 s
+    assert got["data"]["not_run"] == ["SBILIFE"] and "SBILIFE" in got["data"]["text"] and "Not run" in got["data"]["text"]
+
+
+def test_the_card_line_names_the_symbols_the_dates_and_the_time():
+    line = t_backtest.backtest_card_line({"symbols": ["sbin", "TCS"], "from": "2019-01-01", "to": "2023-12-31"})
+    assert "SBIN" in line and "TCS" in line and "2019-01-01" in line and "2023-12-31" in line and "about a minute per symbol" in line
+    undated = t_backtest.backtest_card_line({"symbols": ["SBIN"]})
+    assert "SBIN" in undated and "about a minute per symbol" in undated and "2019" not in undated
+    assert "from 2020-05-01" in t_backtest.backtest_card_line({"symbols": "SBIN", "from": "2020-05-01"})
+    assert isinstance(t_backtest.backtest_card_line({"symbols": 5, "from": ["x"]}), str)  # a card is never refused for a bad argument: the call is
+    assert isinstance(t_backtest.backtest_card_line({}), str)
 
 
 # ---- strategies --------------------------------------------------------------------------------

@@ -1,55 +1,55 @@
 """The backtest and strategies tools.
 
-``backtest`` runs the existing ``python -m athena.backtest`` command and keeps its report.
-It is not read-only: the command refreshes the reference data in the local store and
-fetches prices over the network. ``strategies_list`` and ``strategies_show`` only read the
+``backtest`` takes one or more symbols and an optional start and end, and runs them through
+``athena.backtest.request.run_request``, the one runner the dashboard uses too, so the same request gives the
+same numbers on both. It is not read-only: the world it builds refreshes the reference data in the local
+store and fetches prices over the network. ``strategies_list`` and ``strategies_show`` only read the
 ready-made strategies that ship with the code.
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
-import os
 import re
-import tempfile
-from pathlib import Path
+import time
 from typing import Any
 
 from athena.agent import paths
-from athena.agent.capture import run_main
 from athena.agent.envelope import fail, ok, rated
-from athena.agent.tools import Param, Tool, clean_symbol, redact, register
+from athena.agent.schema import unknown_arguments
+from athena.agent.tools import Param, Tool, redact, register
+from athena.backtest.cli import BacktestWorld
+from athena.backtest.request import MAX_SYMBOLS, format_report, parse_request, report_json, run_request
 from athena.strategies.describe import describe
 from athena.strategies.presets import PRESET_DATA, PRESETS
 
 RULES = ("trend", "persona", "both")
-MAX_YEARS = 30
+TOOL_DEADLINE_SECONDS = 480  # no new symbol is started after this; with the work in progress it keeps a chat turn under 900 s
 STRATEGY_TEXT_MAX = 100_000
 _QUOTED = re.compile(r"""'[^']{0,200}'|"[^"]{0,200}\"""")  # a name or value the strategy parser quotes back in its message
-DEFAULT_YEARS = 8  # what ``python -m athena.backtest`` uses when no years are given
+
+
+def _world() -> BacktestWorld:
+    """The world a backtest runs over (the seam the tests replace): real sources, the same as the dashboard's."""
+    from athena.backtest.cli import live_world  # heavy imports, only needed to run one
+
+    return live_world()
+
+
+def _now() -> float:
+    return time.monotonic()
+
+
+def _saved_lookup() -> Any:
+    """How a saved strategy's name becomes its strategy; None until the shared strategy store exists (a request naming one is refused)."""
+    return None
 
 
 def _opt(args: dict, name: str) -> Any:
     """An optional argument; JSON null and an empty string both mean it was left out."""
     value = args.get(name)
     return None if value is None or value == "" else value
-
-
-def _years(args: dict) -> int | None:
-    years = _opt(args, "years")
-    if years is None:
-        return None
-    if isinstance(years, bool) or not isinstance(years, int) or not 1 <= years <= MAX_YEARS:
-        raise ValueError(f"years must be a whole number from 1 to {MAX_YEARS}, got {years!r}")
-    return years
-
-
-def _choice(args: dict, name: str, allowed: tuple[str, ...]) -> str | None:
-    value = _opt(args, name)
-    if value is None:
-        return None
-    if value not in allowed:
-        raise ValueError(f"{name} must be one of {', '.join(allowed)}, got {value!r}")
-    return value
 
 
 def _strategy_text(args: dict) -> str | None:
@@ -80,62 +80,56 @@ def _own_file(text: str) -> str:
     return str(resolved)
 
 
-def _strategy_file(text: str) -> tuple[str, str | None]:
-    """The path to give the command, and a temp file to delete afterwards (or None).
-
-    The command reads a strategy from a file, so JSON text is checked here and written to
-    a temporary one; a path must lead to a file inside the Athena folder.
-    """
-    if not text.lstrip().startswith("{"):
-        return _own_file(text), None
+def _strategy_tree(text: str) -> tuple[Any, bool]:
+    """The strategy's JSON, and whether it came from a file: JSON text is read as it is, a path must lead to a file inside the Athena folder."""
+    from_file = not text.lstrip().startswith("{")
+    if from_file:
+        try:
+            text = open(_own_file(text), encoding="utf-8").read(STRATEGY_TEXT_MAX + 1)
+        except OSError:
+            raise ValueError("the strategy file cannot be read") from None
     try:
-        json.loads(text)
+        return json.loads(text), from_file
     except json.JSONDecodeError as exc:  # the position only: the message of a parse error can quote the text
         raise ValueError(f"strategy is not valid JSON ({exc.msg} at line {exc.lineno} column {exc.colno})") from None
     except ValueError:
         raise ValueError("strategy is not valid JSON") from None
-    handle, name = tempfile.mkstemp(prefix="athena-strategy-", suffix=".json")
-    with os.fdopen(handle, "w", encoding="utf-8") as out:
-        out.write(text)
-    return name, name
 
 
 def _backtest(args: dict) -> dict:
-    symbol = clean_symbol(args.get("symbol"))
-    rule = _choice(args, "rule", RULES)
-    preset = _choice(args, "preset", tuple(PRESETS))
-    strategy = _strategy_text(args)
-    years = _years(args)
-    argv = [symbol]
-    if rule:
-        argv += ["--rule", rule]
-    if preset:
-        argv += ["--preset", preset]
-    temp: str | None = None
+    stale = unknown_arguments("backtest", args)  # `symbol` and `years` went with the new names: never run them as a default
+    if stale is not None:
+        return stale
+    raw: dict[str, Any] = {name: _opt(args, name) for name in ("symbols", "from", "to", "rule", "preset", "saved")}
+    text = _strategy_text(args)
     from_file = False
+    if text:
+        raw["strategy"], from_file = _strategy_tree(text)
     try:
-        if strategy:
-            path, temp = _strategy_file(strategy)
-            from_file = temp is None
-            argv.append(f"--strategy={path}")  # one item, so a path that starts with "-" is still a value
-        if years:
-            argv += ["--years", str(years)]
-        from athena.backtest import cli as backtest_cli  # heavy imports, only needed to run one
+        request = parse_request(raw, _saved_lookup())
+    except ValueError as exc:
+        if from_file:  # the message may quote a key or value out of the person's file: say what is wrong, not what it said
+            raise ValueError(_QUOTED.sub(lambda found: found.group(0)[0] + "..." + found.group(0)[0], str(exc))) from None
+        raise
+    deadline = _now() + TOOL_DEADLINE_SECONDS
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):  # nothing a library prints reaches the protocol
+        report = run_request(_world(), request, deadline=deadline, now=_now)
+    if not report.ok:
+        reasons = [f"{symbol.symbol}: {symbol.error}" for symbol in report.symbols if symbol.error] + [f"{name}: not run, the time limit came first" for name in report.not_run]
+        return fail(redact("no symbol ran. " + "; ".join(reasons)), "check the symbols and the dates; `athena search NAME` finds the exact symbol")
+    data = report_json(report, curves=bool(_opt(args, "curves")))
+    return rated(ok({**data, "text": redact(format_report(report))}))
 
-        got = run_main(backtest_cli.main, argv)
-    finally:
-        if temp:
-            Path(temp).unlink(missing_ok=True)
-    text = redact(got.out.rstrip())
-    if got.code == 0:
-        return ok({"text": text})
-    # the command reports its errors on stdout; when it says nothing there, what it wrote to stderr is the reason
-    short = " ".join((text or redact(got.err)).split())[:300]
-    if from_file:  # the message may quote a key or value out of the person's file: say what is wrong, not what it said
-        short = _QUOTED.sub(lambda found: found.group(0)[0] + "..." + found.group(0)[0], short)
-    if got.code == 2:  # the name fits more than one instrument
-        return fail(f"{symbol} could be more than one instrument: {short}", f"find the exact symbol with `athena search {symbol}`")
-    return fail(f"the backtest of {symbol} failed: {short}", "check the symbol, the strategy and the years, then try again")
+
+def backtest_card_line(args: dict) -> str:
+    """What the chat's confirm card says about a backtest: the symbols, the dates and the time it may take. Never raises: a bad argument is the call's to refuse."""
+    given = args.get("symbols") if isinstance(args, dict) else None
+    names = [given] if isinstance(given, str) else list(given) if isinstance(given, (list, tuple)) else []
+    shown = ", ".join(str(name).strip().upper()[:20] for name in names[:MAX_SYMBOLS] if str(name).strip()) or "no symbol"
+    start, end = (args.get(key) if isinstance(args, dict) else None for key in ("from", "to"))
+    dates = [f"from {start}" if isinstance(start, str) and start else "", f"to {end}" if isinstance(end, str) and end else ""]
+    window = " ".join(part for part in dates if part) or "over the default window (about eight years)"
+    return f"Backtest {shown} {window}. It fetches prices and may take about a minute per symbol."
 
 
 def _strategy_row(key: str) -> dict:
@@ -158,17 +152,20 @@ register(
     Tool(
         name="backtest",
         summary=(
-            "Backtest the built-in rules, a ready-made strategy or your own strategy on one stock or ETF. "
+            "Backtest the built-in rules, a ready-made strategy, a saved one or your own strategy on one or more stocks or ETFs, over all the history or between two dates. "
             "It fetches prices over the network and refreshes reference data in the local store"
         ),
         params=(
-            Param("symbol", str, "ticker, for example SBIN"),
+            Param("symbols", str, f"one or more tickers, for example SBIN TCS (at most {MAX_SYMBOLS})", many=True),
+            Param("from", str, "first day, written like 2024-01-31 (default: the long history, as always)", required=False),
+            Param("to", str, "last day, written like 2024-01-31 (default: the latest bar)", required=False),
             Param("rule", str, "built-in rule: trend, persona or both (the default when no strategy is given)", required=False, choices=RULES),
             Param("preset", str, "a ready-made strategy; see `athena strategies list`", required=False, choices=tuple(PRESETS)),
             Param("strategy", str, "your own strategy: the path of a JSON file, or the JSON text", required=False),
-            Param("years", int, f"years of history (default {DEFAULT_YEARS})", required=False),
+            Param("saved", str, "the name of a saved strategy", required=False),
+            Param("curves", bool, "include the equity curves (large; off by default)", required=False),
         ),
-        run=lambda args: rated(_backtest(args)),
+        run=lambda args: _backtest(args),
         read_only=False,  # it refreshes reference data in the local store
     )
 )

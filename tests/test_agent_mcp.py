@@ -20,7 +20,7 @@ import anyio
 import pytest
 from mcp import Client
 
-from athena.agent import cli, envelope, mcp as mcp_server, paths, t_status, t_trade, tools
+from athena.agent import cli, envelope, mcp as mcp_server, paths, t_backtest, t_status, t_trade, tools
 
 tools.load_all()
 
@@ -149,6 +149,17 @@ def test_input_schemas_come_from_the_registry():
     assert kinds["type"] == "array" and kinds["items"] == {"type": "string"}
     assert by_name["backtest"]["properties"]["rule"]["enum"] == ["trend", "persona", "both"]
     assert "default" not in by_name["backtest"]["properties"]["rule"]
+
+
+def test_mcp_backtest_schema_has_a_symbols_array_and_date_strings():
+    schema = {tool.name: tool.input_schema for tool in _session(lambda client: client.list_tools()).tools}["backtest"]
+    props = schema["properties"]
+    assert list(props) == ["symbols", "from", "to", "rule", "preset", "strategy", "saved", "curves"]
+    assert props["symbols"]["type"] == "array" and props["symbols"]["items"] == {"type": "string"}
+    assert schema["required"] == ["symbols"]
+    for name in ("from", "to"):
+        assert props[name]["type"] == "string" and "2024-01-31" in props[name]["description"]
+    assert props["curves"]["type"] == "boolean" and "years" not in props and "symbol" not in props
 
 
 def test_a_many_parameter_with_choices_keeps_them_on_the_items(monkeypatch):
@@ -280,16 +291,16 @@ def test_bad_arguments_are_a_failure_with_the_tools_own_message(quiet_status):
 
 def test_an_argument_the_tool_does_not_have_is_an_error_not_silently_dropped(monkeypatch):
     ran: list[dict] = []
-    monkeypatch.setattr("athena.backtest.cli.main", lambda argv: ran.append(list(argv)) or 0)
-    for args in ({"from": "2019-01-01"}, {"symbol": "SBIN", "from": "2019-01-01", "years": 5}, {"symbol": "SBIN", "yeras": 5}):
+    monkeypatch.setattr(t_backtest, "_backtest", lambda args: ran.append(dict(args)) or envelope.ok({"text": "x"}))
+    for args in ({"symbol": "SBIN"}, {"symbols": ["SBIN"], "years": 5}, {"symbols": ["SBIN"], "yeras": 5}):
         got = _session(lambda client, args=args: client.call_tool("backtest", args))
         assert got.is_error is True, args
         result = _envelope(got)
         assert result["ok"] is False and "unknown argument" in result["error"]
-        assert "symbol, rule, preset, strategy, years" in result["hint"]  # what it does take
+        assert "symbols, from, to, rule, preset, strategy, saved, curves" in result["hint"]  # what it does take
     assert ran == []  # the backtest never started
-    ok_call = _session(lambda client: client.call_tool("backtest", {"symbol": "SBIN", "years": None}))  # a known option left null is still fine
-    assert ok_call.is_error is False and ran == [["SBIN"]]
+    ok_call = _session(lambda client: client.call_tool("backtest", {"symbols": ["SBIN"], "from": None}))  # a known option left null is still fine
+    assert ok_call.is_error is False and ran == [{"symbols": ["SBIN"], "from": None}]
 
 
 def test_the_text_is_strict_ascii_json_even_with_nan_and_non_ascii(monkeypatch):
