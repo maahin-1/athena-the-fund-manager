@@ -34,21 +34,29 @@ def _saved_lookup() -> Any:
 
 
 def _deadline(request: dict[str, Any]) -> float | None:
-    """The `time.monotonic()` instant after which no new symbol is started, from the request's `deadline_seconds` (the terminal sends its own
-    deadline less 30 s); None when none was given."""
-    seconds = request.get("deadline_seconds")
+    """The `time.monotonic()` instant after which no new symbol is started; None when the request gives none.
+
+    `deadline_unix_ms` is an absolute time (milliseconds since the epoch) set by the terminal when it accepted the request, so the time the job waited
+    in the queue and for this process to start is already counted; one that has passed starts nothing. `deadline_seconds` is a duration from now."""
+    absolute, seconds = request.get("deadline_unix_ms"), request.get("deadline_seconds")
+    if absolute is not None:
+        if isinstance(absolute, bool) or not isinstance(absolute, (int, float)) or not absolute > 0:
+            raise ValueError("deadline_unix_ms must be a time in milliseconds since the epoch")
+        ahead = absolute / 1000 - time.time()
+        if ahead > MAX_DEADLINE_SECONDS:
+            raise ValueError(f"deadline_unix_ms is more than {MAX_DEADLINE_SECONDS} seconds ahead")
+        return time.monotonic() + ahead
     if seconds is None:
         return None
-    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 0 < seconds <= MAX_DEADLINE_SECONDS:
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 1 <= seconds <= MAX_DEADLINE_SECONDS:
         raise ValueError(f"deadline_seconds must be a number from 1 to {MAX_DEADLINE_SECONDS}")
     return time.monotonic() + float(seconds)
 
 
-def _all_failed(report: Any) -> str:
-    """One message with each symbol's reason, for a report in which no symbol ran."""
-    reasons = [f"{symbol.symbol}: {symbol.error}" for symbol in report.symbols if symbol.error]
-    reasons += [f"{name}: not run, the time limit came first" for name in report.not_run]
-    return "; ".join(reasons) or "the backtest did not run"
+def _failures(report: Any) -> list[dict[str, str]]:
+    """Each symbol that did not run and why, one entry apiece (so a length limit on one reason cannot hide another)."""
+    rows = [{"symbol": symbol.symbol, "error": symbol.error} for symbol in report.symbols if symbol.error]
+    return rows + [{"symbol": name, "error": "not run, the time limit came first"} for name in report.not_run]
 
 
 def handle(service: Any, request: dict[str, Any]) -> dict[str, Any]:
@@ -69,7 +77,9 @@ def handle(service: Any, request: dict[str, Any]) -> dict[str, Any]:
             parsed = parse_request(request, _saved_lookup())
             report = service.backtest(parsed, _deadline(request))
             if not report.ok:
-                raise ValueError(_all_failed(report))
+                rows = _failures(report)
+                reply.update(ok=False, error=f"no symbol could be backtested ({len(rows)}); each reason is under symbols", symbols=rows)
+                return reply
             reply.update(ok=True, result=report_json(report, curves=True))
         else:
             raise ValueError(f"unknown operation {op!r}")

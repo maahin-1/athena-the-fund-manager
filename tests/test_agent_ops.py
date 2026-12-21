@@ -255,6 +255,34 @@ def test_backtest_error_text_hides_every_secret_shape(monkeypatch):
             assert leaked not in json.dumps(got), (fetch.__name__, leaked)
 
 
+def test_a_failure_building_the_world_names_only_its_class(monkeypatch):
+    errors = [
+        ConnectionError("HTTPSConnectionPool(host='h.example', port=443): Max retries exceeded url: /private/path"),
+        FileNotFoundError(2, "No such file", "D:/owner/secret/path"),
+        ValueError("pandas said: PRIVATE-WORD"),
+        PermissionError(13, "denied", "C:/Users/owner/.athena/x.duckdb"),
+    ]
+    for error in errors:
+        def build(error=error):
+            raise error
+
+        monkeypatch.setattr(t_backtest, "_world", build)
+        got = run_tool({"symbols": ["SBIN"]})
+        assert got["ok"] is False and type(error).__name__ in got["error"], got
+        for leaked in ("h.example", "private", "owner", "PRIVATE-WORD", "secret", ".duckdb", "Max retries"):
+            assert leaked not in json.dumps(got), (type(error).__name__, leaked)
+
+    def project_error():
+        raise AthenaError("the NSE holiday list is empty")
+
+    monkeypatch.setattr(t_backtest, "_world", project_error)
+    assert "holiday list" in run_tool({"symbols": ["SBIN"]})["error"]  # the project's own sentences are written to be shown
+
+
+def test_curves_means_true_only_when_it_is_true(fake_world):
+    assert "curve" not in run_tool({"symbols": ["SBIN"], "rule": "trend", "curves": "false"})["data"]["symbols"][0]["panels"][0]
+
+
 def test_backtest_answer_carries_the_disclaimer_and_the_text(fake_world):
     got = run_tool({"symbols": ["SBIN"]})
     assert got["ok"] is True

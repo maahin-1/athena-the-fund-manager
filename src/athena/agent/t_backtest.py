@@ -20,6 +20,7 @@ from athena.agent.envelope import fail, ok, rated
 from athena.agent.schema import unknown_arguments
 from athena.agent.tools import Param, Tool, redact, register
 from athena.backtest.cli import BacktestWorld
+from athena.contracts import AthenaError
 from athena.backtest.request import MAX_SYMBOLS, format_report, parse_request, report_json, run_request
 from athena.strategies.describe import describe
 from athena.strategies.presets import PRESET_DATA, PRESETS
@@ -85,7 +86,8 @@ def _strategy_tree(text: str) -> tuple[Any, bool]:
     from_file = not text.lstrip().startswith("{")
     if from_file:
         try:
-            text = open(_own_file(text), encoding="utf-8").read(STRATEGY_TEXT_MAX + 1)
+            with open(_own_file(text), encoding="utf-8") as handle:
+                text = handle.read(STRATEGY_TEXT_MAX + 1)
         except OSError:
             raise ValueError("the strategy file cannot be read") from None
     try:
@@ -113,11 +115,17 @@ def _backtest(args: dict) -> dict:
         raise
     deadline = _now() + TOOL_DEADLINE_SECONDS
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):  # nothing a library prints reaches the protocol
-        report = run_request(_world(), request, deadline=deadline, now=_now)
+        try:
+            world = _world()
+        except AthenaError as exc:  # the project's own sentence
+            return fail(redact(str(exc)), "check the network and try again")
+        except Exception as exc:  # a library's text can carry a host, a path or a key: only its class is said
+            return fail(f"the backtest sources could not be loaded ({type(exc).__name__})", "check the network and the local store, then try again")
+        report = run_request(world, request, deadline=deadline, now=_now)
     if not report.ok:
         reasons = [f"{symbol.symbol}: {symbol.error}" for symbol in report.symbols if symbol.error] + [f"{name}: not run, the time limit came first" for name in report.not_run]
         return fail(redact("no symbol ran. " + "; ".join(reasons)), "check the symbols and the dates; `athena search NAME` finds the exact symbol")
-    data = report_json(report, curves=bool(_opt(args, "curves")))
+    data = report_json(report, curves=_opt(args, "curves") is True)
     return rated(ok({**data, "text": redact(format_report(report))}))
 
 

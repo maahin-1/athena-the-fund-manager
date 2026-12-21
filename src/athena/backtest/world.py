@@ -25,6 +25,7 @@ from athena.store import DataStore
 from athena.trading_calendar import ist_date
 
 CACHE_ENTRIES = 16  # fetched histories kept, least recently used first out
+RETRY_AFTER = timedelta(minutes=12)  # a failed market load is not tried again sooner than this
 
 
 def build_world(
@@ -46,7 +47,7 @@ def build_world(
     downloads once, and a day later downloads again, so a long-lived dashboard never serves yesterday's last bar. The NIFTY 50 and overnight-rate
     series are read warehouse first (`refresh_risk_data_from`), then from the index site, and live as long as an India day, as the bars do: the
     first request on a new day reloads them, so a dashboard left running gives the numbers a fresh command gives. When a request starts before what is
-    loaded they are extended once to reach it. A load that fails is not tried again that day for the same start or a later one (the request fails at
+    loaded they are extended once to reach it. A load that fails is not tried again for the same start or a later one for twelve minutes (the request fails at
     once with a sentence that hides the library's own message); the downloads run with no lock held. `notes_sink`, if given, receives the notes that
     loading the market series produced."""
     lock = RLock()
@@ -97,15 +98,17 @@ def build_world(
             if first is not None and first < target:
                 target = first
             failed = state["failed"]
-            if failed is not None and failed[0] == today and target >= failed[1]:
-                raise AthenaError("the market series could not be loaded earlier today, so a request that needs them is not retried until tomorrow")
+            if failed is not None and target >= failed[0] and clock() - failed[1] < RETRY_AFTER:
+                raise AthenaError("the market series could not be loaded a few minutes ago, so this request is refused for now; try again in about 12 minutes")
         try:  # the downloads, with no lock held: another request may read what is loaded meanwhile
-            refresh_risk_data_from(store, target, warehouse, clock=clock)
+            # (a reload reads the NIFTY 50 and the rate only: the total-return index is for the dashboard's risk panel, which loaded it at the start)
+            refresh_risk_data_from(store, target, warehouse, clock=clock, tri_fetch=lambda *_: [])
             reloaded = risk_world_from_store(store)
         except Exception as exc:  # a library's message may carry a URL or a key: it is not forwarded
             with lock:
-                state["failed"] = (today, target if state["failed"] is None or state["failed"][0] != today else min(target, state["failed"][1]))
-            raise AthenaError(f"the market series could not be loaded ({type(exc).__name__}); not retried until tomorrow") from None
+                earlier = state["failed"][0] if state["failed"] is not None else target
+                state["failed"] = (min(target, earlier), clock())
+            raise AthenaError(f"the market series could not be loaded ({type(exc).__name__}); not retried for about 12 minutes") from None
         with lock:
             state.update(day=today, since=target, rate=reloaded.rate, index=reloaded.price_index, failed=None)
             return state["rate"], state["index"]

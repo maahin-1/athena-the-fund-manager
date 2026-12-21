@@ -336,6 +336,11 @@ pub fn analyse_error_response(error: crate::analyse_worker::AnalyseError) -> Res
     use crate::analyse_worker::AnalyseError;
     match error {
         AnalyseError::BadQuery => StatusCode::BAD_REQUEST.into_response(),
+        AnalyseError::BacktestFailed(rows) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({"error": "no symbol could be backtested; each reason is under symbols", "symbols": rows.into_iter().map(|(symbol, error)| serde_json::json!({"symbol": symbol, "error": error})).collect::<Vec<_>>()})),
+        )
+            .into_response(),
         AnalyseError::BadRequest(reason) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": reason}))).into_response(),
         AnalyseError::Unavailable => (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": "the analysis service did not answer; try again"}))).into_response(),
         AnalyseError::Failed(message) => (StatusCode::UNPROCESSABLE_ENTITY, Json(serde_json::json!({"error": message}))).into_response(),
@@ -393,7 +398,14 @@ async fn api_work_resolve(State(state): State<AppState>, Json(body): Json<WorkRe
 
 /// A backtest of one to ten symbols, optionally between two dates, each rule against buy and hold. The body is checked here (`backtest_request`) and again by the worker;
 /// a refusal is 400 with the reason. The job's deadline grows with the symbols (five minutes, a minute more each, at most fifteen) and the route is private.
-async fn api_backtest(State(state): State<AppState>, Json(body): Json<crate::analyse_worker::BacktestBody>) -> Response {
+async fn api_backtest(State(state): State<AppState>, body: Result<Json<crate::analyse_worker::BacktestBody>, axum::extract::rejection::JsonRejection>) -> Response {
+    let body = match body {
+        Ok(Json(body)) => body,
+        Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return (StatusCode::PAYLOAD_TOO_LARGE, Json(serde_json::json!({"error": "the request is too large"}))).into_response();
+        }
+        Err(_) => return analyse_error_response(crate::analyse_worker::AnalyseError::BadRequest("the body must be JSON: symbols a list of tickers, dates written like 2024-01-31, the others text")),
+    };
     let request = match crate::analyse_worker::backtest_request(body) {
         Ok(request) => request,
         Err(e) => return analyse_error_response(e),
@@ -1351,7 +1363,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/pyind/run", axum::routing::post(pyind_run).layer(axum::extract::DefaultBodyLimit::max(crate::pyind::MAX_BODY + 64 * 1024)))
         .route("/api/drawings/:symbol", get(drawings_get).put(drawings_put))
         .route("/api/analyse", axum::routing::post(api_analyse))
-        .route("/api/backtest", axum::routing::post(api_backtest))
+        .route("/api/backtest", axum::routing::post(api_backtest).layer(axum::extract::DefaultBodyLimit::max(crate::analyse_worker::MAX_STRATEGY_BYTES + 16 * 1024)))
         .route("/api/work", get(api_work))
         .route("/api/work/resolve", axum::routing::post(api_work_resolve))
         .route("/api/fund-status", get(api_fund_status))
@@ -2451,6 +2463,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn all_failing_backtest_symbols_are_a_422_that_names_every_one() {
+        use crate::analyse_worker::AnalyseError;
+        use axum::body::to_bytes;
+        let body = |r: Response| async move { (r.status(), serde_json::from_slice::<serde_json::Value>(&to_bytes(r.into_body(), 1 << 20).await.unwrap()).unwrap()) };
+        let rows: Vec<(String, String)> = (0..10).map(|n| (format!("S{n}"), format!("reason {n}"))).collect();
+        let (status, v) = body(analyse_error_response(AnalyseError::BacktestFailed(rows))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let listed: Vec<(&str, &str)> = v["symbols"].as_array().unwrap().iter().map(|r| (r["symbol"].as_str().unwrap(), r["error"].as_str().unwrap())).collect();
+        assert_eq!(listed.len(), 10);
+        assert_eq!(listed[9], ("S9", "reason 9"));
+        assert!(v["error"].as_str().unwrap().contains("symbols"));
+    }
+
+    #[tokio::test]
     async fn the_work_status_says_what_kind_of_work_each_job_was_and_totals_each_kind() {
         let (port, _state, stop) = start().await;
         let origin = format!("http://127.0.0.1:{port}");
@@ -2727,6 +2753,13 @@ for line in sys.stdin:
         assert_eq!(bad.status(), 400);
         assert_eq!(bad.json::<serde_json::Value>().await.unwrap(), serde_json::json!({"error": "the start date is after the end date"}));
         assert_eq!(ask(serde_json::json!({"symbols": ["a;b"]})).await.unwrap().status(), 400);
+        for wrong in [serde_json::json!({"symbols": "SBIN"}), serde_json::json!({"symbol": "SBIN", "from": 20240101}), serde_json::json!([1])] {
+            let r = ask(wrong.clone()).await.unwrap();
+            assert_eq!(r.status(), 400, "{wrong}");
+            assert!(r.json::<serde_json::Value>().await.unwrap()["error"].as_str().unwrap().contains("JSON"), "{wrong}"); // a reason in the usual shape, not a plain-text rejection
+        }
+        let huge = serde_json::json!({"symbol": "SBIN", "strategy": {"name": "x".repeat(200_000)}});
+        assert_eq!(ask(huge).await.unwrap().status(), 413, "the route's own body limit, not the framework's 2 MB");
         assert_eq!(ask(dated).await.unwrap().status(), 502);
         stop.cancel();
     }

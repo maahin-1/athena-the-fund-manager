@@ -504,3 +504,17 @@ def test_the_report_states_its_limits_without_touching_the_default_text():
     assert len(data["limitations"]) == 3 and all(isinstance(line, str) for line in data["limitations"])
     one = run_request(world(), parse_request({"symbols": "SBIN", "preset": "golden_cross"}))
     assert "delisted" not in format_report(one)  # one symbol, no dates: exactly the command's text (the Task 1 pin)
+
+
+def test_the_engines_own_value_errors_are_shown():
+    fake = world()
+    last = day_of(make_bars(wiggly(700), symbol="SBIN")[-1])
+    after = run_request(fake, parse_request({"symbols": "SBIN", "preset": "golden_cross", "from": (last + timedelta(days=30)).isoformat()}))
+    assert after.symbols[0].error and "the run failed" not in after.symbols[0].error, after.symbols[0].error
+    ticker = run_request(fake, parse_request({"symbols": "NIFTYBEES", "preset": "golden_cross"}))
+    assert ticker.ok  # an ETF is allowed
+    resolved = fake.resolver.resolve("SBIN")
+    assert resolved.asset_class == "equity"
+    bond = replace(fake, resolver=type("R", (), {"resolve": lambda self, q: replace(resolved, asset_class="index")})())
+    bad = run_request(bond, parse_request({"symbols": "SBIN", "preset": "golden_cross"}))
+    assert "backtests cover stocks and ETFs" in bad.symbols[0].error

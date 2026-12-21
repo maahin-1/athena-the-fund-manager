@@ -97,6 +97,12 @@ def test_no_dates_on_every_path_gives_the_pinned_numbers(monkeypatch, capsys):
             assert [golden._clean(panel["summary"]) for panel in symbol["panels"]] == [run["summary"] for run in recorded["runs"]], symbol["symbol"]
             assert [[golden._clean(trade) for trade in panel["trades"]] for panel in symbol["panels"]] == [run["trades"] for run in recorded["runs"]]
             assert [panel["blinded_identical"] for panel in symbol["panels"]] == [run["blinded_identical"] for run in recorded["runs"]]
+    for symbol in reply["symbols"]:  # the worker's curves: the first and last ten points are the pinned ones
+        recorded = pinned["symbols"][symbol["symbol"]]
+        for panel, run in zip(symbol["panels"], recorded["runs"]):
+            assert golden._clean(panel["curve"]["strategy"][:10]) == [point[1] for point in run["curve_first"]]
+            assert golden._clean(panel["curve"]["strategy"][-10:]) == [point[1] for point in run["curve_last"]]
+            assert golden._clean(panel["curve"]["buy_and_hold"][:10]) == [point[2] for point in run["curve_first"]]
     # one symbol: the text of the tool and of the command is the pinned text
     first = next(iter(golden.SYMBOLS))
     one = tool_answer(monkeypatch, fake, {"symbols": [first], **GOLDEN_RULES})["data"]["text"]

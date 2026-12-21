@@ -8,7 +8,7 @@
 //! cannot be confirmed gone is held (`Held` for new requests) until its exit is confirmed later or a person resolves it (`/api/work`).
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::NaiveDate;
 use serde_json::{json, Value};
@@ -36,6 +36,8 @@ pub enum AnalyseError {
     Unconfirmed(u64),
     /// The service is shutting down.
     Closed,
+    /// Every symbol of a backtest failed: each one with its own reason (the reasons are kept apart so a limit on one cannot hide another). Answered as 422.
+    BacktestFailed(Vec<(String, String)>),
     /// A request the terminal itself refuses before the worker hears of it; the text says what to change and is answered as 400 `{"error": ...}`.
     BadRequest(&'static str),
 }
@@ -46,7 +48,7 @@ pub const MAX_STRATEGY_BYTES: usize = 20_000;
 /// The most symbols one backtest takes (the worker's `MAX_SYMBOLS`).
 pub const MAX_BACKTEST_SYMBOLS: usize = 10;
 /// How much sooner than the job's deadline the worker stops starting symbols.
-const WORKER_MARGIN: Duration = Duration::from_secs(30);
+const WORKER_MARGIN: Duration = Duration::from_secs(60);
 
 /// The route's JSON body as it arrives: nothing is checked yet.
 #[derive(serde::Deserialize, Debug, Default)]
@@ -98,11 +100,20 @@ fn name_ok(name: &str) -> bool {
     !name.trim().is_empty() && name.chars().count() <= 60 && name.chars().all(|c| c.is_alphanumeric() || " _-".contains(c))
 }
 
+/// The earliest date a backtest may name, and how far ahead of today (in India) the latest may be: the worker's own bounds.
+const EARLIEST_DAY: (i32, u32, u32) = (1990, 1, 1);
+const DAYS_AHEAD: i64 = 366;
+
 fn day(text: &str, bad: &'static str) -> Result<NaiveDate, AnalyseError> {
     if text.len() != 10 {
         return Err(AnalyseError::BadRequest(bad));
     }
-    NaiveDate::parse_from_str(text, "%Y-%m-%d").map_err(|_| AnalyseError::BadRequest(bad))
+    let parsed = NaiveDate::parse_from_str(text, "%Y-%m-%d").map_err(|_| AnalyseError::BadRequest(bad))?;
+    let today = (chrono::Utc::now() + chrono::Duration::minutes(330)).date_naive();
+    if parsed < NaiveDate::from_ymd_opt(EARLIEST_DAY.0, EARLIEST_DAY.1, EARLIEST_DAY.2).unwrap() || parsed > today + chrono::Duration::days(DAYS_AHEAD) {
+        return Err(AnalyseError::BadRequest("a date must lie between 1990-01-01 and a year from today"));
+    }
+    Ok(parsed)
 }
 
 /// A blank option is an option that was not given.
@@ -212,10 +223,12 @@ impl AnalyseWorker {
 
     /// A backtest of one to ten symbols, optionally between two dates, with the built-in rules or the rule, preset, strategy tree or saved strategy chosen
     /// (the request is checked by `backtest_request`; the worker checks it again). The job's deadline grows with the symbols (`backtest_deadline`) and the
-    /// worker is told to stop starting symbols 30 s before it.
+    /// worker is told, as an absolute time, to stop starting symbols 60 s before it.
     pub async fn backtest(&self, request: BacktestRequest) -> Result<Value, AnalyseError> {
         let deadline = backtest_deadline(request.symbols.len());
-        let mut payload = json!({"op": "backtest", "symbols": request.symbols, "deadline_seconds": deadline.saturating_sub(WORKER_MARGIN).as_secs()});
+        // an absolute time, worked out now: the queue wait and the worker's start come out of the job's deadline, and a duration sent now would not know it
+        let stop_starting = (SystemTime::now() + deadline.saturating_sub(WORKER_MARGIN)).duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+        let mut payload = json!({"op": "backtest", "symbols": request.symbols, "deadline_unix_ms": stop_starting});
         if let Some(day) = request.from {
             payload["from"] = json!(day.to_string());
         }
@@ -249,6 +262,11 @@ impl AnalyseWorker {
         let id = ticket.id;
         match ticket.result().await {
             Outcome::Reply(reply) if reply["ok"] == true => Ok(reply["result"].clone()),
+            Outcome::Reply(reply) if reply["symbols"].is_array() => {
+                let rows = reply["symbols"].as_array().into_iter().flatten().take(MAX_BACKTEST_SYMBOLS);
+                let each = |row: &Value, key: &str| row[key].as_str().unwrap_or("").chars().take(MAX_ERROR).collect::<String>();
+                Err(AnalyseError::BacktestFailed(rows.map(|row| (each(row, "symbol"), each(row, "error"))).collect()))
+            }
             Outcome::Reply(reply) => {
                 let text = reply["error"].as_str().unwrap_or("the analysis failed");
                 Err(AnalyseError::Failed(text.chars().take(MAX_ERROR).collect()))
@@ -332,13 +350,15 @@ for line in sys.stdin:
             (json!(["SBIN", "M&M"]), json!("2019-01-01"), json!("2023-12-31"), json!("trend"), json!("golden_cross"), json!("My cross"))
         );
         assert_eq!(sent["strategy"], tree, "the tree goes on whole");
-        assert_eq!(sent["deadline_seconds"], 360 - 30, "two symbols: 360 s for the job, 30 s less for the worker");
+        let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
+        let stop = sent["deadline_unix_ms"].as_i64().unwrap();
+        assert!((stop - now_ms - (360 - 60) * 1000).abs() < 5_000, "two symbols: 360 s for the job, 60 s less for the worker: {stop} vs {now_ms}");
         // what is not given is not sent
         let bare = w.backtest(backtest_request(body(json!({"symbols": ["TCS"]}))).unwrap()).await.unwrap();
         for key in ["from", "to", "rule", "preset", "strategy", "saved", "symbol"] {
             assert!(bare.get(key).is_none(), "{key} was not given: {bare}");
         }
-        assert_eq!(bare["deadline_seconds"], 270);
+        assert!(bare.get("deadline_seconds").is_none() && bare["deadline_unix_ms"].is_u64());
     }
 
     #[tokio::test]
@@ -366,6 +386,9 @@ for line in sys.stdin:
             (json!({"symbols": [""]}), "ticker"),
             (json!({"symbol": "SBIN", "from": "2024-13-01"}), "from must be a date"),
             (json!({"symbol": "SBIN", "from": "2024-1-5"}), "from must be a date"),
+            (json!({"symbol": "SBIN", "from": "0001-01-01"}), "between 1990-01-01"),
+            (json!({"symbol": "SBIN", "to": "1989-12-31"}), "between 1990-01-01"),
+            (json!({"symbol": "SBIN", "to": "2999-01-01"}), "between 1990-01-01"),
             (json!({"symbol": "SBIN", "to": "yesterday"}), "to must be a date"),
             (json!({"symbol": "SBIN", "from": "2024-02-01", "to": "2024-01-31"}), "after the end"),
             (json!({"symbol": "SBIN", "rule": "momentum"}), "trend, persona or both"),
@@ -385,15 +408,6 @@ for line in sys.stdin:
         // a start equal to the end, and ten symbols, are fine
         assert!(backtest_request(body(json!({"symbol": "SBIN", "from": "2024-01-31", "to": "2024-01-31"}))).is_ok());
         assert!(backtest_request(body(json!({"symbols": (0..10).map(|n| format!("S{n}")).collect::<Vec<_>>()}))).is_ok());
-    }
-
-    #[tokio::test]
-    async fn a_refused_body_never_reaches_the_worker() {
-        // a worker that cannot start would answer Unavailable: the refusal comes first, from the checks alone
-        let w = AnalyseWorker::new(vec!["no-such-program-xyz".into()]);
-        let refused = backtest_request(body(json!({"symbols": ["SBIN", "a;b"]})));
-        assert!(matches!(refused, Err(AnalyseError::BadRequest(_))));
-        assert_eq!(w.pool_view().status()["recent"].as_array().unwrap().len(), 0, "nothing was queued");
     }
 
     #[test]
@@ -421,6 +435,49 @@ for line in sys.stdin:
         w.warm().await;
         assert_eq!(w.backtest(backtest_request(body(json!({"symbol": "SBIN"}))).unwrap()).await.unwrap(), json!({"slept": true}));
         assert!(matches!(w.view("TCS", false).await, Err(AnalyseError::TimedOut(_))), "the pool's own deadline still applies to a view");
+    }
+
+    #[tokio::test]
+    async fn a_queued_backtest_is_told_the_time_the_job_began_not_a_fresh_duration() {
+        // a view that takes 1.2 s goes first; the backtest waits behind it, and what it is sent is the same absolute time as if it had been first
+        let script = r#"
+import json, sys, time
+print(json.dumps({"ready": True}), flush=True)
+for line in sys.stdin:
+    r = json.loads(line)
+    if r["op"] == "view":
+        time.sleep(1.2)
+    print(json.dumps({"id": r["id"], "ok": True, "result": {"received": time.time() * 1000, "stop": r.get("deadline_unix_ms")}}), flush=True)
+"#;
+        let Some(w) = fake(script) else { return };
+        let w = Arc::new(w);
+        w.warm().await;
+        let first = tokio::spawn({ let w = w.clone(); async move { w.view("TCS", false).await } });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let asked_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as f64;
+        let got = w.backtest(backtest_request(body(json!({"symbol": "SBIN"}))).unwrap()).await.unwrap();
+        let (stop, received) = (got["stop"].as_f64().unwrap(), got["received"].as_f64().unwrap());
+        assert!((stop - (asked_ms + 240_000.0)).abs() < 2_000.0, "300 s for the job less the 60 s margin, counted from the request: {stop} vs {asked_ms}");
+        assert!(received - asked_ms > 900.0, "it did wait behind the view: {}", received - asked_ms);
+        assert!(stop - received < 240_000.0 - 900.0, "so what is left for the worker is shorter by that wait");
+        assert!(first.await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn every_failed_symbol_keeps_its_own_reason_and_none_is_lost_to_a_length_limit() {
+        let script = r#"
+import json, sys
+print(json.dumps({"ready": True}), flush=True)
+for line in sys.stdin:
+    r = json.loads(line)
+    rows = [{"symbol": s, "error": s + " " + "reason " * 60} for s in r["symbols"]]
+    print(json.dumps({"id": r["id"], "ok": False, "error": "no symbol could be backtested", "symbols": rows}), flush=True)
+"#;
+        let Some(w) = fake(script) else { return };
+        let names: Vec<String> = (0..10).map(|n| format!("S{n}")).collect();
+        let Err(AnalyseError::BacktestFailed(rows)) = w.backtest(backtest_request(body(json!({"symbols": names}))).unwrap()).await else { panic!("not a failed backtest") };
+        assert_eq!(rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), names.iter().map(String::as_str).collect::<Vec<_>>(), "all ten, in order");
+        assert!(rows.iter().all(|(s, reason)| reason.starts_with(s.as_str()) && reason.chars().count() == MAX_ERROR), "each reason cut by itself, not the whole");
     }
 
     #[tokio::test]

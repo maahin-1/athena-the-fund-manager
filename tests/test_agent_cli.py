@@ -172,7 +172,7 @@ def test_a_relative_strategy_path_means_the_directory_the_command_was_typed_in(m
     seen: list[dict] = []
     monkeypatch.setattr(t_backtest, "_backtest", lambda args: seen.append(dict(args)) or envelope.ok({"text": "x"}))
     assert cli.main(["backtest", "SBIN", "--strategy", "mine.json"]) == 0
-    assert seen[0]["strategy"] == str((elsewhere / "mine.json").resolve()) or seen[0]["strategy"].endswith("mine.json")
+    assert seen[0]["strategy"].endswith("mine.json") and "sub" in seen[0]["strategy"]
     assert os.path.isabs(seen[0]["strategy"])  # the command moves to the root next: the path must not stay relative
     seen.clear()
     assert cli.main(["backtest", "SBIN", "--strategy", '{"name": "x"}']) == 0  # JSON text is not a path

@@ -127,7 +127,8 @@ def test_all_symbols_failing_is_a_failed_reply_with_each_reason():
 
     reply = handle(Service(), {"id": 8, "op": "backtest", "symbols": ["AAA", "BBB"]})
     assert reply["ok"] is False
-    assert "AAA has too little history" in reply["error"] and "BBB has too little history" in reply["error"]
+    assert len(reply["error"]) < 120  # a short summary: the reasons are kept apart, one per symbol, so none is lost to a length limit
+    assert reply["symbols"] == [{"symbol": "AAA", "error": "AAA has too little history"}, {"symbol": "BBB", "error": "BBB has too little history"}]
 
     class Partial(FakeService):
         def backtest(self, request, deadline=None):
@@ -169,3 +170,24 @@ def test_a_strategy_that_is_not_valid_is_refused_with_the_engines_own_words_and_
     assert not reply["ok"] and "entry.right.ind" in reply["error"] and ran == []
     assert not handle(Service(), {"id": 8, "op": "backtest", "symbol": "SBIN", "strategy": "close > 1"})["ok"]  # text is not a tree
     assert not handle(Service(), {"id": 9, "op": "backtest", "symbol": "SBIN", "strategy": {"entry": 1}})["ok"]
+
+
+def test_an_absolute_deadline_counts_from_when_the_terminal_set_it_not_from_when_the_worker_got_the_job():
+    seen = []
+
+    class Service(FakeService):
+        def backtest(self, request, deadline=None):
+            seen.append(deadline)
+            return a_report(request)
+
+    before = time.monotonic()
+    ahead = lambda seconds: (time.time() + seconds) * 1000  # noqa: E731 - as the terminal writes it: milliseconds since the epoch
+    assert handle(Service(), {"id": 1, "op": "backtest", "symbol": "SBIN", "deadline_unix_ms": ahead(100)})["ok"]
+    assert before + 99 <= seen[0] <= time.monotonic() + 101
+    # a deadline that has passed while the job waited in the queue: nothing is started, every symbol is listed as not run
+    handle(Service(), {"id": 2, "op": "backtest", "symbols": ["AAA", "BBB"], "deadline_unix_ms": ahead(-5)})
+    assert seen[1] < time.monotonic()  # (the real service starts no symbol at or after it)
+    for bad in (0, -1, "soon", True, ahead(10_000)):
+        assert not handle(Service(), {"id": 3, "op": "backtest", "symbol": "SBIN", "deadline_unix_ms": bad})["ok"]
+    assert len(seen) == 2
+    assert not handle(Service(), {"id": 4, "op": "backtest", "symbol": "SBIN", "deadline_seconds": 0.5})["ok"]  # 1 to 3600, as the message says

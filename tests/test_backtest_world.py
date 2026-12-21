@@ -230,7 +230,7 @@ def test_the_market_series_are_reloaded_on_a_new_india_day_and_not_before(loads)
     assert world.market() == (rate, index) and len(loads.refreshes) == 2  # once per day
 
 
-def test_a_dated_request_after_midnight_runs_on_the_new_days_series(loads, monkeypatch):
+def test_an_undated_request_after_midnight_runs_on_the_new_days_series(loads, monkeypatch):
     clock = Clock()
     world = replace(make_world(FakeChain(), clock, years=8), resolver=request_resolver())
     seen = []
@@ -257,7 +257,7 @@ def test_a_failed_market_extension_is_not_retried_for_each_symbol_or_each_call_t
     for _ in range(3):
         with pytest.raises(AthenaError) as raised:
             world.market_since(date(2018, 1, 1))
-        assert "SECRET" not in str(raised.value) and "example.test" not in str(raised.value) and "tomorrow" in str(raised.value)
+        assert "SECRET" not in str(raised.value) and "example.test" not in str(raised.value) and "minutes" in str(raised.value)
     assert attempts == [date(2018, 1, 1)]  # one try, then it fails fast
     with pytest.raises(AthenaError):
         world.market_since(date(2010, 1, 1))  # a still earlier start is a different question
@@ -285,3 +285,88 @@ def test_three_symbols_with_the_extension_down_make_one_attempt(loads, monkeypat
     report = run_request(world, parse_request({"symbols": ["SBIN", "TCS", "SBILIFE"], "preset": "golden_cross", "from": "2015-01-01"}))
     assert not report.ok and len(report.symbols) == 3 and all("market" in (s.error or "") for s in report.symbols)
     assert len(attempts) == 1
+
+
+def test_a_dated_request_after_midnight_reloads_once_and_reaches_back_in_the_same_load(loads, monkeypatch):
+    clock = Clock()
+    world = replace(make_world(FakeChain(), clock, years=8), resolver=request_resolver())
+    seen = []
+    real = request_module.run_rules
+    monkeypatch.setattr(request_module, "run_rules", lambda bars, rules, rate, index, **kw: seen.append((rate, index)) or real(bars, rules, rate, index, **kw))
+    request = parse_request({"symbols": "SBIN", "rule": "trend", "from": "2025-06-02"})
+    assert run_request(world, request).ok and len(loads.refreshes) == 1  # (the series loaded at the start reach back far enough)
+    clock.moment = AFTER_MIDNIGHT_IST
+    assert run_request(world, request).ok
+    assert len(loads.refreshes) == 2 and loads.refreshes[1][0] == date(2026, 10, 6) - timedelta(days=365 * 8)
+    assert seen[0] != seen[1]  # the second day's run used the reloaded series
+
+
+def test_a_failed_reload_is_tried_again_after_a_cooldown_not_the_next_day(loads, monkeypatch):
+    clock = Clock()
+    world = make_world(clock=clock, years=8)
+    attempts = []
+
+    def down(store, since, warehouse, clock=None, **rest):
+        attempts.append(since)
+        raise AthenaError("down")
+
+    monkeypatch.setattr(world_module, "refresh_risk_data_from", down)
+    clock.moment = AFTER_MIDNIGHT_IST  # the first request of a new day finds the index site down
+    with pytest.raises(AthenaError):
+        world.market()
+    assert len(attempts) == 1
+    clock.moment = AFTER_MIDNIGHT_IST + timedelta(minutes=5)
+    with pytest.raises(AthenaError):
+        world.market()
+    assert len(attempts) == 1  # inside the cooldown: no second download, a fast refusal
+    clock.moment = AFTER_MIDNIGHT_IST + timedelta(minutes=16)
+    with pytest.raises(AthenaError):
+        world.market()
+    assert len(attempts) == 2  # after it: exactly one more try
+    monkeypatch.setattr(world_module, "refresh_risk_data_from", loads.refresh)  # the site is back
+    clock.moment = AFTER_MIDNIGHT_IST + timedelta(minutes=40)
+    rate, _ = world.market()
+    assert rate and len(loads.refreshes) == 2  # build, then the successful reload
+    assert world.market() == (rate, _) and len(loads.refreshes) == 2
+
+
+def test_a_reload_does_not_fetch_the_total_return_index_backtests_never_use(monkeypatch):
+    seen = []
+
+    def refresh(store, since, warehouse, clock=None, tri_fetch=None, **rest):
+        seen.append(tri_fetch)
+        return []
+
+    monkeypatch.setattr(world_module, "refresh_risk_data_from", refresh)
+    monkeypatch.setattr(world_module, "risk_world_from_store", Loads().risk_world)
+    clock = Clock()
+    world = make_world(clock=clock, years=8)
+    clock.moment = AFTER_MIDNIGHT_IST
+    world.market()
+    world.market_since(date(2012, 1, 1))
+    assert seen[0] is None  # the first load is the dashboard's own, as it was
+    assert all(fetch is not None and fetch("TRI", date(2020, 1, 1), date(2020, 2, 1)) == [] for fetch in seen[1:]) and len(seen) == 3
+
+
+def test_the_downloads_run_with_no_lock_held(loads, monkeypatch):
+    import threading
+
+    world = make_world(years=8)
+    started, release = threading.Event(), threading.Event()
+
+    def slow(store, since, warehouse, clock=None, **rest):
+        started.set()
+        release.wait(5)
+        return []
+
+    monkeypatch.setattr(world_module, "refresh_risk_data_from", slow)
+    loader = threading.Thread(target=lambda: world.market_since(date(2012, 1, 1)))
+    loader.start()
+    assert started.wait(5)
+    answered = []
+    reader = threading.Thread(target=lambda: answered.append(world.market()))  # another request, meanwhile
+    reader.start()
+    reader.join(2)
+    release.set()
+    loader.join(5)
+    assert answered and not reader.is_alive()  # it was not made to wait for the download
