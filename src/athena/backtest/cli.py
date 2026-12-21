@@ -40,6 +40,7 @@ class BacktestWorld:
     fetch_since: Callable[[str, date], list[Bar]] | None = None  # checked bars from a date to the latest, for a dated request
     market_since: Callable[[date], tuple[Series, Series]] | None = None  # (rate, NIFTY 50) covering a date, when it is earlier than `riskfree`
     today: Callable[[], date] = lambda: ist_date(utc_now())  # the India date, which a dated request counts its fetch back from
+    market: Callable[[], tuple[Series, Series]] | None = None  # (rate, NIFTY 50) as of today, reloaded when the India day changes; None: `riskfree` and `index` stand
 
 
 def live_world(years: int = BACKTEST_YEARS) -> BacktestWorld:

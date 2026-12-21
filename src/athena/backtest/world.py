@@ -14,7 +14,7 @@ from typing import Any
 
 from athena.backtest.cli import BACKTEST_YEARS, BacktestWorld
 from athena.clock import utc_now
-from athena.contracts import Bar
+from athena.contracts import AthenaError, Bar
 from athena.dashboard.risk import refresh_risk_data_from, risk_world_from_store
 from athena.orchestrator.builders import history_fetcher
 from athena.price_integrity.actions import CorporateAction
@@ -44,8 +44,11 @@ def build_world(
     Bars come through `CheckedHistory(history_fetcher(...))`, so recorded splits and bonuses are applied and what could not be explained is a
     note. A fetch is remembered by (symbol, first day fetched, India date), at most `CACHE_ENTRIES` of them: the same request twice in a day
     downloads once, and a day later downloads again, so a long-lived dashboard never serves yesterday's last bar. The NIFTY 50 and overnight-rate
-    series are read warehouse first (`refresh_risk_data_from`), then from the index site; when a request starts before what is loaded they are
-    extended once to reach it. `notes_sink`, if given, receives the notes that loading the market series produced."""
+    series are read warehouse first (`refresh_risk_data_from`), then from the index site, and live as long as an India day, as the bars do: the
+    first request on a new day reloads them, so a dashboard left running gives the numbers a fresh command gives. When a request starts before what is
+    loaded they are extended once to reach it. A load that fails is not tried again that day for the same start or a later one (the request fails at
+    once with a sentence that hides the library's own message); the downloads run with no lock held. `notes_sink`, if given, receives the notes that
+    loading the market series produced."""
     lock = RLock()
     cache: OrderedDict[tuple[str, date, date], tuple[list[Bar], tuple[str, ...]]] = OrderedDict()
     latest_notes: dict[str, tuple[str, ...]] = {}
@@ -74,20 +77,38 @@ def build_world(
             latest_notes[symbol] = notes
         return list(bars)
 
-    loaded_since = india_day() - timedelta(days=365 * years)
-    found = refresh_risk_data_from(store, loaded_since, warehouse, clock=clock)
+    def base_since(day: date) -> date:
+        return day - timedelta(days=365 * years)
+
+    first_day = india_day()
+    found = refresh_risk_data_from(store, base_since(first_day), warehouse, clock=clock)
     if notes_sink is not None:
         notes_sink.extend(found)
     market = risk_world_from_store(store)
-    series = {"rate": market.rate, "index": market.price_index, "since": loaded_since}
+    state: dict[str, Any] = {"day": first_day, "since": base_since(first_day), "rate": market.rate, "index": market.price_index, "failed": None}
 
-    def market_since(since: date) -> tuple[Any, Any]:
+    def series(first: date | None) -> tuple[Any, Any]:
+        """The rate and NIFTY 50 for today, reloaded when the India day has changed and reaching back to `first` when it is earlier than what is loaded."""
+        today = india_day()
         with lock:
-            if since < series["since"]:
-                refresh_risk_data_from(store, since, warehouse, clock=clock)  # reaches back once; a later request for the same start finds it loaded
-                reloaded = risk_world_from_store(store)
-                series.update(rate=reloaded.rate, index=reloaded.price_index, since=since)
-            return series["rate"], series["index"]
+            if state["day"] == today and (first is None or first >= state["since"]):
+                return state["rate"], state["index"]
+            target = base_since(today) if state["day"] != today else state["since"]
+            if first is not None and first < target:
+                target = first
+            failed = state["failed"]
+            if failed is not None and failed[0] == today and target >= failed[1]:
+                raise AthenaError("the market series could not be loaded earlier today, so a request that needs them is not retried until tomorrow")
+        try:  # the downloads, with no lock held: another request may read what is loaded meanwhile
+            refresh_risk_data_from(store, target, warehouse, clock=clock)
+            reloaded = risk_world_from_store(store)
+        except Exception as exc:  # a library's message may carry a URL or a key: it is not forwarded
+            with lock:
+                state["failed"] = (today, target if state["failed"] is None or state["failed"][0] != today else min(target, state["failed"][1]))
+            raise AthenaError(f"the market series could not be loaded ({type(exc).__name__}); not retried until tomorrow") from None
+        with lock:
+            state.update(day=today, since=target, rate=reloaded.rate, index=reloaded.price_index, failed=None)
+            return state["rate"], state["index"]
 
     return BacktestWorld(
         resolver,
@@ -96,6 +117,7 @@ def build_world(
         market.price_index,
         lambda symbol: latest_notes.get(symbol, ()),
         load,
-        market_since,
+        series,
         india_day,
+        lambda: series(None),
     )

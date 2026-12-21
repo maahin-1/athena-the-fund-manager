@@ -300,7 +300,7 @@ def test_an_argument_the_tool_does_not_have_is_an_error_not_silently_dropped(mon
         assert "symbols, from, to, rule, preset, strategy, saved, curves" in result["hint"]  # what it does take
     assert ran == []  # the backtest never started
     ok_call = _session(lambda client: client.call_tool("backtest", {"symbols": ["SBIN"], "from": None}))  # a known option left null is still fine
-    assert ok_call.is_error is False and ran == [{"symbols": ["SBIN"], "from": None}]
+    assert ok_call.is_error is False and ran == [{"symbols": ["SBIN"]}]  # (the server drops a null before the tool sees it)
 
 
 def test_the_text_is_strict_ascii_json_even_with_nan_and_non_ascii(monkeypatch):

@@ -8,13 +8,16 @@ from bar_factory import NOW, make_bars
 
 from athena.backtest import world as world_module
 from athena.backtest.cli import BacktestWorld
+from athena.backtest import request as request_module
 from athena.backtest.request import parse_request, run_request
+from athena.contracts import AthenaError
 from athena.backtest.world import CACHE_ENTRIES, build_world
 from athena.dashboard.risk import RiskWorld
 from athena.price_integrity.events import PriceEvent
 from athena.store import DataStore
 from athena.trading_calendar import ist_date
 from athena.warehouse.warehouse import DEFAULT_PATH as DEFAULT_WAREHOUSE
+from test_backtest_request import resolver as request_resolver
 
 BARS = make_bars([100.0 + i * 0.3 + ((i * 7) % 11) for i in range(500)], symbol="SBIN")
 NOON_IST = datetime(2026, 10, 5, 6, 30, tzinfo=timezone.utc)  # 12:00 in India on 5 October
@@ -208,3 +211,77 @@ def test_a_dated_request_on_a_world_without_fetch_since_fails_that_symbol_with_a
     assert run_request(old_fake, parse_request({"symbols": "SBIN", "preset": "golden_cross"})).ok
     dated = run_request(old_fake, parse_request({"symbols": "SBIN", "preset": "golden_cross", "from": "2025-06-01"}))
     assert not dated.ok and "cannot fetch history from a given date" in dated.symbols[0].error
+
+
+# ---- the market series live as long as the India day, as the bars do (review M1, M2) ----
+
+def test_the_market_series_are_reloaded_on_a_new_india_day_and_not_before(loads):
+    clock = Clock()
+    world = make_world(clock=clock, years=8)
+    assert len(loads.refreshes) == 1
+    first = world.market()
+    assert first == (world.riskfree, world.index) and len(loads.refreshes) == 1  # the same day: what was loaded at the start
+    clock.moment = NOON_IST + timedelta(hours=5)  # 17:00 in India, still the 5th
+    assert world.market() == first and len(loads.refreshes) == 1
+    clock.moment = AFTER_MIDNIGHT_IST  # the 6th in India
+    rate, index = world.market()
+    assert len(loads.refreshes) == 2 and loads.refreshes[1][0] == date(2026, 10, 6) - timedelta(days=365 * 8)  # asked again, warehouse first, from the new day's start
+    assert rate == {date(2026, 1, 1): 2.5} and index == {date(2026, 1, 1): 2.0}  # the new series, not Monday's
+    assert world.market() == (rate, index) and len(loads.refreshes) == 2  # once per day
+
+
+def test_a_dated_request_after_midnight_runs_on_the_new_days_series(loads, monkeypatch):
+    clock = Clock()
+    world = replace(make_world(FakeChain(), clock, years=8), resolver=request_resolver())
+    seen = []
+    real = request_module.run_rules
+    monkeypatch.setattr(request_module, "run_rules", lambda bars, rules, rate, index, **kw: seen.append((rate, index)) or real(bars, rules, rate, index, **kw))
+    request = parse_request({"symbols": "SBIN", "rule": "trend"})
+    run_request(world, request)
+    clock.moment = AFTER_MIDNIGHT_IST
+    run_request(world, request)
+    assert seen[0] == ({date(2026, 1, 1): 1.5}, {date(2026, 1, 1): 1.0})
+    assert seen[1] == ({date(2026, 1, 1): 2.5}, {date(2026, 1, 1): 2.0})  # the second day's run did not use the first day's series
+
+
+def test_a_failed_market_extension_is_not_retried_for_each_symbol_or_each_call_that_day(loads, monkeypatch):
+    clock = Clock()
+    world = make_world(clock=clock, years=8)
+    attempts = []
+
+    def down(store, since, warehouse, clock=None, **rest):
+        attempts.append(since)
+        raise AthenaError("the index site said no: https://example.test/x?apikey=SECRET")
+
+    monkeypatch.setattr(world_module, "refresh_risk_data_from", down)
+    for _ in range(3):
+        with pytest.raises(AthenaError) as raised:
+            world.market_since(date(2018, 1, 1))
+        assert "SECRET" not in str(raised.value) and "example.test" not in str(raised.value) and "tomorrow" in str(raised.value)
+    assert attempts == [date(2018, 1, 1)]  # one try, then it fails fast
+    with pytest.raises(AthenaError):
+        world.market_since(date(2010, 1, 1))  # a still earlier start is a different question
+    assert attempts == [date(2018, 1, 1), date(2010, 1, 1)]
+    assert world.market_since(date(2026, 1, 1)) == (world.riskfree, world.index)  # what is loaded is still served
+    with pytest.raises(AthenaError):
+        world.market_since(date(2012, 1, 1))  # no earlier than what failed already: not tried again
+    assert len(attempts) == 2
+    clock.moment = AFTER_MIDNIGHT_IST  # a new day tries again
+    for _ in range(2):
+        with pytest.raises(AthenaError):
+            world.market()
+    assert len(attempts) == 3
+
+
+def test_three_symbols_with_the_extension_down_make_one_attempt(loads, monkeypatch):
+    world = replace(make_world(FakeChain(), years=8), resolver=request_resolver())
+    attempts = []
+
+    def down(store, since, warehouse, clock=None, **rest):
+        attempts.append(since)
+        raise AthenaError("down")
+
+    monkeypatch.setattr(world_module, "refresh_risk_data_from", down)
+    report = run_request(world, parse_request({"symbols": ["SBIN", "TCS", "SBILIFE"], "preset": "golden_cross", "from": "2015-01-01"}))
+    assert not report.ok and len(report.symbols) == 3 and all("market" in (s.error or "") for s in report.symbols)
+    assert len(attempts) == 1

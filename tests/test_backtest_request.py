@@ -1,17 +1,19 @@
 import importlib.util
 import json
 from dataclasses import asdict, replace
-from datetime import timedelta
+from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
 from bar_factory import NOW, make_bars
 
 from athena.agent.envelope import dumps
+from athena.clock import utc_now
 from athena.backtest.cli import BacktestWorld, run_rules
 from athena.backtest.request import (
     MAX_SYMBOLS,
     BacktestReport,
+    SymbolReport,
     format_report,
     parse_request,
     report_json,
@@ -112,7 +114,9 @@ def test_parse_refuses_more_than_ten_symbols_and_names_the_limit():
     assert len(parse_request({"symbols": names[:MAX_SYMBOLS]}).symbols) == MAX_SYMBOLS == 10
     with pytest.raises(ValueError, match="at most 10 symbols, got 11"):
         parse_request({"symbols": names})
-    assert len(parse_request({"symbols": names[:10] + names[:3]}).symbols) == 10  # repeats do not count
+    with pytest.raises(ValueError, match="got 13"):
+        parse_request({"symbols": names[:10] + names[:3]})  # repeats count: the number asked for is what is bounded
+    assert len(parse_request({"symbols": names[:5] + names[:3]}).symbols) == 5  # and a few repeats under the limit are folded
 
 
 def test_parse_refuses_bad_dates_and_a_start_after_the_end():
@@ -424,3 +428,79 @@ def test_the_default_window_request_gives_the_numbers_the_task_one_pin_recorded(
         assert [run.blinded_identical for run in symbol.runs] == [r["blinded_identical"] for r in recorded["runs"]]
         one = BacktestReport(replace(request, symbols=(symbol.symbol,)), (symbol,), (), ())
         assert format_report(one) == recorded["text"]  # the exact text python -m athena.backtest prints for one symbol
+
+
+# ---- review fixes: bounds, types, per-row flags, messages and limits ----
+
+def test_dates_are_bounded_and_odd_values_are_value_errors_not_overflow(monkeypatch):
+    assert parse_request({"symbols": "SBIN", "from": "1990-01-01"}).start == date(1990, 1, 1)
+    for bad in ("0001-01-01", "1989-12-31", "9999-12-31", "2999-01-01"):
+        with pytest.raises(ValueError, match="between 1990-01-01"):
+            parse_request({"symbols": "SBIN", "from": bad})
+        with pytest.raises(ValueError, match="between 1990-01-01"):
+            parse_request({"symbols": "SBIN", "to": bad})
+    soon = ist_date(utc_now()) + timedelta(days=300)
+    assert parse_request({"symbols": "SBIN", "to": soon.isoformat()}).end == soon  # a year ahead is allowed: it only clips
+    for field, value in (("preset", [["golden_cross"]]), ("preset", 5), ("preset", [{}]), ("saved", [1]), ("saved", [["x"]]), ("symbols", [["SBIN"]]), ("symbols", [1]), ("symbols", [{"a": 1}])):
+        with pytest.raises(ValueError):
+            parse_request({"symbols": "SBIN", **{field: value}}, lambda name: parse_strategy(SWING))
+
+
+def test_the_raw_symbol_count_is_checked_before_any_symbol_is_cleaned():
+    with pytest.raises(ValueError, match="at most 10 symbols, got 11"):
+        parse_request({"symbols": ["SBIN"] * 11})  # eleven asked, one distinct: still too many
+    cleaned = []
+    import athena.agent.tools as agent_tools
+
+    original = agent_tools.clean_symbol
+    agent_tools.clean_symbol = lambda text: cleaned.append(text) or original(text)
+    try:
+        with pytest.raises(ValueError):
+            parse_request({"symbols": ["SBIN"] * 50_000})
+    finally:
+        agent_tools.clean_symbol = original
+    assert cleaned == []
+
+
+def _symbol_report(name, runs, start_shift=0, bars_shift=0):
+    shifted = tuple(
+        replace(run, summary=replace(run.summary, start=run.summary.start + timedelta(days=start_shift), bars=run.summary.bars + bars_shift)) for run in runs
+    )
+    return SymbolReport(name, name, None, None, shifted, (), "")
+
+
+def test_window_differs_is_per_row_and_a_different_bar_count_counts():
+    from athena.backtest.request import _comparison
+
+    runs = run_request(world(), parse_request({"symbols": "SBIN", "preset": "golden_cross"})).symbols[0].runs
+    same = [_symbol_report("AAA", runs), _symbol_report("BBB", runs), _symbol_report("CCC", runs, start_shift=7)]
+    flagged = {(row.symbol, row.window_differs) for row in _comparison(same)}
+    assert flagged == {("AAA", False), ("BBB", False), ("CCC", True)}  # only the odd one out is marked
+    fewer = [_symbol_report("AAA", runs), _symbol_report("BBB", runs), _symbol_report("CCC", runs, bars_shift=-3)]  # the same first and last day, a different number of bars
+    assert {(row.symbol, row.window_differs) for row in _comparison(fewer)} == {("AAA", False), ("BBB", False), ("CCC", True)}
+    two = [_symbol_report("AAA", runs), _symbol_report("BBB", runs, bars_shift=-3)]  # no window is the usual one: both are marked
+    assert all(row.window_differs for row in _comparison(two))
+    assert not any(row.window_differs for row in _comparison([_symbol_report("AAA", runs), _symbol_report("BBB", runs)]))
+
+
+def test_a_library_value_error_does_not_forward_its_text_but_the_engines_own_does():
+    from datetime import datetime
+
+    def parse_badly(symbol):
+        return datetime.strptime("PRIVATE-WORD", "%Y")  # a standard-library ValueError that quotes its input
+
+    report = run_request(replace(world(), fetch_bars=parse_badly), parse_request({"symbols": "SBIN", "preset": "golden_cross"}))
+    assert report.symbols[0].error == "the run failed (ValueError)" and "PRIVATE-WORD" not in report.symbols[0].error
+    thin = run_request(world({"SBIN": make_bars(wiggly(100), symbol="SBIN")}), parse_request({"symbols": "SBIN", "preset": "golden_cross"}))
+    assert thin.symbols[0].error and "the run failed" not in thin.symbols[0].error  # the engine's own sentence is written to be shown
+
+
+def test_the_report_states_its_limits_without_touching_the_default_text():
+    dated = run_request(world(), parse_request({"symbols": ["SBIN", "TCS"], "preset": "golden_cross"}))
+    text = format_report(dated)
+    for phrase in ("including any after the end date", "delisted", "seeded"):
+        assert phrase in text, phrase
+    data = report_json(dated)
+    assert len(data["limitations"]) == 3 and all(isinstance(line, str) for line in data["limitations"])
+    one = run_request(world(), parse_request({"symbols": "SBIN", "preset": "golden_cross"}))
+    assert "delisted" not in format_report(one)  # one symbol, no dates: exactly the command's text (the Task 1 pin)

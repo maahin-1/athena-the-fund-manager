@@ -13,7 +13,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from typing import Any
 
 from athena.backtest.cli import (
@@ -28,6 +28,7 @@ from athena.backtest.rules import RULES, SeriesRule
 from athena.backtest.summary import facts, format_summary, pct, table_rows
 from athena.backtest.engine import WARMUP_BARS
 from athena.backtest.window import Window, fetch_since, plan_window
+from athena.clock import utc_now
 from athena.contracts import AthenaError
 from athena.resolver import CLI_SHOWN, Ambiguity, more_candidates_line
 from athena.strategies.compile import strategy_rule
@@ -38,6 +39,12 @@ from athena.trading_calendar import ist_date
 
 MAX_SYMBOLS = 10
 RULE_CHOICES = (*RULES, "both")
+EARLIEST_DATE = date(1990, 1, 1)  # a request's dates lie between this and a year ahead
+LIMITATIONS = (
+    "Prices are adjusted with every corporate action known today, including any after the end date, so a rule that compares the price with a fixed level can decide differently than it would have at the time.",
+    "The symbols come from today's instrument list: a stock that has since been delisted cannot be found (it fails as unresolvable), so a basket of today's names flatters the past.",
+    "A rule's decisions can depend on how far back the fetched history starts (a moving average is seeded from the first bar), so the same dates can give slightly different trades after a different fetch.",
+)
 
 
 @dataclass(frozen=True)
@@ -65,14 +72,22 @@ def _date(raw: Mapping[str, Any], name: str) -> date | None:
     value = _present(raw, name)
     if value is None:
         return None
-    if isinstance(value, date):
-        return value
-    try:
-        if isinstance(value, str):
-            return date.fromisoformat(value)
-    except ValueError:
-        pass
-    raise ValueError(f"{name!r} must be a date written like 2024-01-31, got {value!r}")
+    day = value if isinstance(value, date) else None
+    if day is None and isinstance(value, str):
+        try:
+            day = date.fromisoformat(value)
+        except ValueError:
+            day = None
+    if day is not None:
+        return _bounded(name, day)
+    raise ValueError(f"{name!r} must be a date written like 2024-01-31, got {str(value)[:40]!r}")
+
+
+def _bounded(name: str, day: date) -> date:
+    latest = ist_date(utc_now()) + timedelta(days=366)
+    if not EARLIEST_DATE <= day <= latest:
+        raise ValueError(f"{name!r} must be between {EARLIEST_DATE} and {latest}, got {day}")
+    return day
 
 
 def parse_request(raw: Mapping[str, Any], saved: Callable[[str], Strategy] | None = None) -> BacktestRequest:
@@ -86,13 +101,14 @@ def parse_request(raw: Mapping[str, Any], saved: Callable[[str], Strategy] | Non
         given = _present(raw, "symbol")
     if given is None:
         raise ValueError("give at least one symbol, for example SBIN")
+    items = _as_list(given)
+    if len(items) > MAX_SYMBOLS:  # counted as asked, before any is cleaned
+        raise ValueError(f"a backtest takes at most {MAX_SYMBOLS} symbols, got {len(items)}")
     symbols: list[str] = []
-    for item in _as_list(given):
+    for item in items:
         symbol = clean_symbol(item)
         if symbol not in symbols:
             symbols.append(symbol)
-    if len(symbols) > MAX_SYMBOLS:
-        raise ValueError(f"a backtest takes at most {MAX_SYMBOLS} symbols, got {len(symbols)}")
     start, end = _date(raw, "from"), _date(raw, "to")
     if start is not None and end is not None and start > end:
         raise ValueError(f"the start {start} is after the end {end}")
@@ -101,12 +117,16 @@ def parse_request(raw: Mapping[str, Any], saved: Callable[[str], Strategy] | Non
         raise ValueError(f"rule must be one of {', '.join(RULE_CHOICES)}, got {rule!r}")
     presets = tuple(_as_list(_present(raw, "preset") or []))
     for name in presets:
+        if not isinstance(name, str):
+            raise ValueError("a preset is given by its name, a string")
         if name not in PRESETS:
-            raise ValueError(f"unknown preset {name!r}; choose from {sorted(PRESETS)}")
+            raise ValueError(f"unknown preset {name[:40]!r}; choose from {sorted(PRESETS)}")
     trees = _present(raw, "strategy")
     strategies = [parse_strategy(tree) for tree in (_as_list(trees) if trees is not None else [])]
     names = tuple(_as_list(_present(raw, "saved") or []))
     for name in names:
+        if not isinstance(name, str):
+            raise ValueError("a saved strategy is given by its name, a string")
         if saved is None:
             raise ValueError("saved strategies are not available here")
         strategies.append(saved(name))
@@ -157,7 +177,7 @@ class ComparisonRow:
     sharpe: float | None
     trades: int
     win_rate: float | None
-    window_differs: bool  # the symbols were not all measured over the same days, so their figures are not like for like
+    window_differs: bool  # this row was measured over other days, or another number of bars, than most rows: not like for like
 
 
 @dataclass(frozen=True)
@@ -184,11 +204,21 @@ def _ambiguous(query: str, found: Ambiguity) -> str:
 
 
 def _market(world: BacktestWorld, first_day: date | None) -> tuple[Any, Any]:
-    """The overnight-rate and index series, reaching back to the fetch's first day when the world's own do not."""
+    """The overnight-rate and index series as of today (a world that reloads them each India day says so with `market`), reaching back to the
+    fetch's first day when they do not."""
+    rate, index = world.market() if world.market is not None else (world.riskfree, world.index)
     if first_day is not None and world.market_since is not None:
-        if min(world.riskfree, default=first_day) > first_day or min(world.index, default=first_day) > first_day:
+        if min(rate, default=first_day) > first_day or min(index, default=first_day) > first_day:
             return world.market_since(first_day)
-    return world.riskfree, world.index
+    return rate, index
+
+
+def _raised_by_athena(exc: BaseException) -> bool:
+    """Whether the innermost Python frame of the error is the project's own code (its message is then written to be shown)."""
+    tb = exc.__traceback__
+    while tb is not None and tb.tb_next is not None:
+        tb = tb.tb_next
+    return tb is not None and str(tb.tb_frame.f_globals.get("__name__", "")).startswith("athena.")
 
 
 def _run_symbol(world: BacktestWorld, request: BacktestRequest, query: str, rules: Sequence[str | SeriesRule]) -> SymbolReport:
@@ -206,7 +236,8 @@ def _run_symbol(world: BacktestWorld, request: BacktestRequest, query: str, rule
         if not dated:
             # exactly today's run: the long fetch, the warm-up inside it, the engine's own refusal of a history that is too short
             bars = world.fetch_bars(identifier)
-            runs = run_rules(bars, rules, world.riskfree, world.index)
+            rate, index = _market(world, None)
+            runs = run_rules(bars, rules, rate, index)
             notes = ([resolved.note] if resolved.note else []) + list(world.notes(identifier))  # after the fetch: that is what fills them
             ordered = sorted(bars, key=lambda bar: bar.timestamp)
             window = Window(None, None, ist_date(ordered[WARMUP_BARS].timestamp), ist_date(ordered[-1].timestamp), WARMUP_BARS, tuple(ordered), None, None)
@@ -221,19 +252,27 @@ def _run_symbol(world: BacktestWorld, request: BacktestRequest, query: str, rule
             runs = run_rules(list(window.bars), rules, rate, index, start_index=window.start_index)
             notes += [note for note in (window.moved, window.clipped) if note]
         return SymbolReport(query, identifier, None, window, tuple(runs), tuple(notes), assumptions_for(runs))
-    except (AthenaError, ValueError) as exc:  # the project's own messages are written to be shown
+    except AthenaError as exc:  # the project's own messages are written to be shown
         return _failed(query, identifier, redact(str(exc)))
+    except ValueError as exc:  # the engine's and the strategy parser's sentences are shown; a ValueError a library raised may quote its input
+        return _failed(query, identifier, redact(str(exc)) if _raised_by_athena(exc) else redact(f"the run failed ({type(exc).__name__})"))
     except Exception as exc:  # one symbol must not stop the others; a library's message is not forwarded (it may carry a URL or a key)
         return _failed(query, identifier, redact(f"the run failed ({type(exc).__name__})"))
 
 
 def _comparison(symbols: Sequence[SymbolReport]) -> tuple[ComparisonRow, ...]:
     ran = [symbol for symbol in symbols if symbol.ok]
-    differs = len({(symbol.window.start, symbol.window.end) for symbol in ran if symbol.window}) > 1
+    keys = [(run.summary.start, run.summary.end, run.summary.bars) for symbol in ran for run in symbol.runs]
+    # a window that most rows share is the usual one, and only the rows measured over other days or another number of bars are marked; when no window
+    # has most of the rows, every row is marked as soon as two differ
+    top = max(dict.fromkeys(keys), key=keys.count) if keys else None
+    usual = top if keys and keys.count(top) * 2 > len(keys) else None
+    spread = len(set(keys)) > 1
     rows = []
     for symbol in ran:
         for run in symbol.runs:
             s = run.summary
+            differs = (s.start, s.end, s.bars) != usual if usual is not None else spread
             rows.append(
                 ComparisonRow(
                     symbol.identifier or symbol.symbol, s.rule, s.start, s.end, s.total_return, s.benchmark_total_return, s.excess_return,
@@ -341,6 +380,7 @@ def report_json(report: BacktestReport, curves: bool = True) -> dict[str, Any]:
             for row in report.comparison
         ],
         "not_run": list(report.not_run),
+        "limitations": list(LIMITATIONS),
         "disclaimer": DISCLAIMER,
     }
 
@@ -362,7 +402,7 @@ def _comparison_text(rows: Sequence[ComparisonRow]) -> str:
             f"{pct(row.benchmark_total_return):>9}{pct(row.excess_return):>9}{pct(row.cagr):>9}{pct(row.max_drawdown):>10}{row.trades:>8}{mark}"
         )
     if any(row.window_differs for row in rows):
-        lines.append("* the symbols were not measured over the same days, so these figures are not like for like.")
+        lines.append("* measured over other days, or another number of bars, than the other rows, so not like for like.")
     return "\n".join(lines)
 
 
@@ -399,5 +439,6 @@ def format_report(report: BacktestReport) -> str:
     ran = [run for symbol in report.symbols if symbol.ok for run in symbol.runs]
     if ran:
         parts.append(assumptions_for(ran))
+    parts.append("Limits: " + " ".join(LIMITATIONS))
     parts.append(DISCLAIMER)
     return "\n\n".join(parts)
