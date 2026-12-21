@@ -28,7 +28,7 @@ export interface AppContext {
   columnWidth(id: string): number; // the width of the dock group holding this panel now, 0 when it is not known
 }
 
-export const TITLES: Record<PanelType, string> = { watchlist: 'Watchlist', chart: 'Chart', depth: 'Depth', quote: 'Quote', tape: 'Tape', analysis: 'Analysis', verdict: 'Verdict', details: 'Details', notes: 'Notes', portfolio: 'Portfolio' };
+export const TITLES: Record<PanelType, string> = { watchlist: 'Watchlist', chart: 'Chart', depth: 'Depth', quote: 'Quote', tape: 'Tape', analysis: 'Analysis', verdict: 'Verdict', details: 'Details', notes: 'Notes', portfolio: 'Portfolio', chat: 'Chat' };
 
 export function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls = '', text = ''): HTMLElementTagNameMap[K] {
   const e = document.createElement(tag);

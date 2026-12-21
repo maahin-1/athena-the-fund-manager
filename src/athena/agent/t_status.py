@@ -15,7 +15,7 @@ from athena.llm.agent_client import AGENTS, find_agent, run_process
 from athena.llm.budget import USAGE_PATH, Meter
 from athena.llm.envfile import DEFAULT_ENV_FILE as ENV_FILE
 from athena.llm.envfile import read_setting
-from athena.llm.router import PROVIDERS, TIERS, build_router
+from athena.llm.router import PROVIDERS, build_router, provider_order
 from athena.llm.store import (
     CHECKS_PATH,
     KEYS_PATH,
@@ -187,8 +187,7 @@ def _check_agent(args: dict) -> dict:
 def _models(args: dict) -> dict:
     settings = load_settings(SETTINGS_PATH) or ModelSettings({}, (), None, False)
     keys = key_status(ENV_FILE, path=KEYS_PATH)
-    configured = (*settings.order, *(provider for provider, _ in TIERS["mid"]))  # ranked ones first, the rest as in a tier
-    order = [name for name in dict.fromkeys(configured) if name in PROVIDERS]
+    order = provider_order(settings.order)  # exactly what the router does with the saved order
     agents = [_agent_row(name, settings) for name in AGENTS]
     return ok(
         {
@@ -197,6 +196,7 @@ def _models(args: dict) -> dict:
                 for name in order
             ],
             "order": order,
+            "order_saved": bool(settings.order),  # false: the built-in order; a screen then saves no order unless the person moves one
             "agents": agents,
             "warning": SUBSCRIPTION_WARNING if any(a["found"] and a["supported"] for a in agents) else None,
             "judge_other_family": settings.judge_other_family,

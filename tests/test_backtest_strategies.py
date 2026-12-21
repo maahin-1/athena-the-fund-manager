@@ -117,3 +117,30 @@ def test_the_report_prints_each_strategy_description_and_a_blinding_verdict_per_
     assert "Backtest SBIN  rule: RSI mean reversion" in text and "Backtest SBIN  rule: Golden cross" in text
     assert "Buy when the RSI (length 14) is below 30." in text and "RSI mean reversion: " in text and "Golden cross: " in text
     assert "a stop that depends on the rule" in text
+
+
+# ---- a start index with series rules: the bars before the window warm the indicators ----
+
+
+def test_bars_before_the_start_warm_the_indicators():
+    closes = [100.0 + i * 0.5 for i in range(260)]
+    bars = make_bars(closes)
+    candles = candles_from_bars(bars)
+    above_average = strategy({"op": "gt", "left": CLOSE, "right": {"ind": "sma", "params": {"length": 200}}}, below(1))
+    start = 220  # the 200-day average has existed for twenty bars when the window opens
+    result = run_backtest(bars, above_average, SMALL, start_index=start)
+    assert result.trades == () or result.trades[0].entry_day == candles[start + 1].day  # decided at the first close, filled at the next open
+    assert result.in_market[1] is True and result.days[0] == candles[start].day
+    cut = run_backtest(bars[start:], above_average, SMALL)  # the same window with no history before it: the average never exists
+    assert not any(cut.in_market)
+
+
+def test_the_blinded_run_uses_the_same_start_index():
+    bars = make_bars([120.0 * 1.003**i + (i % 9) for i in range(700)], symbol="SBIN")
+    rate, index = market(bars)
+    ratio = strategy({"op": "gt", "left": CLOSE, "right": {"arith": "mul", "left": {"ind": "sma", "params": {"length": 50}}, "right": {"const": 1.0}}}, below(1))
+    level = strategy(above(700), below(650))  # real prices cross 700 about sixty bars before the rescaled ones do
+    runs = run_rules(bars, [replace(ratio, name="ratio"), replace(level, name="level")], rate, index, start_index=450)
+    assert [run.blinded_identical for run in runs] == [True, False]
+    assert all(len(run.result.days) == 700 - 450 and run.result.days[0] == candles_from_bars(bars)[450].day for run in runs)
+    assert runs[0].result.in_market[0] is False and any(runs[0].result.in_market)  # it did trade, from the day after the window opened

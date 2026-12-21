@@ -4,7 +4,7 @@ import argparse
 import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import date
 
 from athena.adapters.prices import JugaadPriceAdapter, YahooPriceAdapter, ohlcv_chain
 from athena.backtest.blinding import blind_bars
@@ -13,13 +13,10 @@ from athena.backtest.rules import RULES, Rule, SeriesRule
 from athena.backtest.summary import Summary, format_summary, summarize
 from athena.clock import utc_now
 from athena.contracts import AthenaError, Bar
-from athena.dashboard.risk import refresh_risk_data, risk_world_from_store
 from athena.loaders.nse_holidays import DATASET as HOLIDAY_DATASET
 from athena.loaders.nse_holidays import NseHolidayLoader, load_calendar
 from athena.loaders.nse_masters import EQUITY_DATASET, ETF_DATASET, NseMasterLoader
 from athena.metrics.series import Series
-from athena.orchestrator.builders import history_fetcher
-from athena.price_integrity.history import CheckedHistory
 from athena.price_integrity.live import live_price_checks
 from athena.resolver import CLI_SHOWN, Ambiguity, InstrumentIndex, InstrumentResolver, more_candidates_line
 from athena.store import DataStore
@@ -40,11 +37,18 @@ class BacktestWorld:
     riskfree: Series  # Nifty 1D Rate Index levels, for the Sharpe ratio
     index: Series  # NIFTY 50 closes, for the market comparison
     notes: Callable[[str], Sequence[str]] = lambda symbol: ()  # what was adjusted in a symbol's bars, or could not be explained
+    fetch_since: Callable[[str, date], list[Bar]] | None = None  # checked bars from a date to the latest, for a dated request
+    market_since: Callable[[date], tuple[Series, Series]] | None = None  # (rate, NIFTY 50) covering a date, when it is earlier than `riskfree`
+    today: Callable[[], date] = lambda: ist_date(utc_now())  # the India date, which a dated request counts its fetch back from
+    market: Callable[[], tuple[Series, Series]] | None = None  # (rate, NIFTY 50) as of today, reloaded when the India day changes; None: `riskfree` and `index` stand
 
 
 def live_world(years: int = BACKTEST_YEARS) -> BacktestWorld:
-    """Real sources: NSE master lists and holidays, jugaad-data then Yahoo prices, NIFTY 50 and overnight-rate series.
-    No language model and no API key is involved."""
+    """Real sources: NSE master lists and holidays, jugaad-data then Yahoo prices, NIFTY 50 and overnight-rate series. No language model and no
+    API key is involved. The world is built by `athena.backtest.world.build_world`, the same function the dashboard uses."""
+    from athena.backtest.world import build_world
+    from athena.warehouse.warehouse import DEFAULT_PATH as DEFAULT_WAREHOUSE
+
     store = DataStore()
     loader = NseMasterLoader(store)
     loader.refresh(EQUITY_DATASET)
@@ -54,11 +58,8 @@ def live_world(years: int = BACKTEST_YEARS) -> BacktestWorld:
     calendar = load_calendar(store, holiday_years) if holiday_years else TradingCalendar(frozenset())
     resolver = InstrumentResolver(InstrumentIndex.from_store(store, calendar=calendar), confirm_related=True, symbol_changes=SymbolChanges())
     chain = ohlcv_chain([JugaadPriceAdapter(), YahooPriceAdapter()], calendar)
-    refresh_risk_data(store, since=ist_date(utc_now()) - timedelta(days=365 * years))
-    market = risk_world_from_store(store)
     events, actions = live_price_checks()
-    history = CheckedHistory(history_fetcher(chain, days=365 * years), events, actions)
-    return BacktestWorld(resolver, history, market.rate, market.price_index, history.notes)
+    return build_world(store, resolver, chain, events, actions, DEFAULT_WAREHOUSE, years=years)
 
 
 @dataclass(frozen=True)
@@ -70,11 +71,17 @@ class RuleRun:
 
 
 def run_rules(
-    bars: list[Bar], rules: Sequence[str | Rule | SeriesRule], riskfree: Series, index: Series, config: Config = Config()
+    bars: list[Bar],
+    rules: Sequence[str | Rule | SeriesRule],
+    riskfree: Series,
+    index: Series,
+    config: Config = Config(),
+    start_index: int | None = None,
 ) -> list[RuleRun]:
     """Each rule (a built-in name, a packet rule or a strategy rule) on the real bars and again on blinded bars (ticker
     removed, dates shifted, prices rescaled). The bars are used as given: adjusting them for corporate actions is done before
-    they get here, and only against a recorded event."""
+    they get here, and only against a recorded event. `start_index` (default: the warm-up) is the bar where the evaluation
+    window starts; the blinded run starts at the same bar."""
     unknown = [rule for rule in rules if isinstance(rule, str) and rule not in RULES]
     if unknown:
         raise ValueError(f"unknown rule {unknown[0]!r}; choose from {sorted(RULES)}")
@@ -87,11 +94,11 @@ def run_rules(
     blinded = blind_bars(adjusted)
     runs = []
     for rule in resolved:
-        real = run_backtest(adjusted, rule, config)
+        real = run_backtest(adjusted, rule, config, start_index)
         runs.append(
             RuleRun(
                 summarize(real, riskfree, index),
-                same_decisions(real, run_backtest(blinded, rule, config)),
+                same_decisions(real, run_backtest(blinded, rule, config, start_index)),
                 real,
                 rule.description,
             )
@@ -147,8 +154,11 @@ def format_runs(symbol: str, runs: list[RuleRun], config: Config = Config(), not
     )
 
 
-def analyze(world: BacktestWorld, query: str, rules: Sequence[str | Rule | SeriesRule]) -> tuple[str, int]:
-    """The report text and an exit code: 0 ok, 2 when the name is ambiguous."""
+def analyze(
+    world: BacktestWorld, query: str, rules: Sequence[str | Rule | SeriesRule], start: date | None = None, end: date | None = None
+) -> tuple[str, int]:
+    """The report text and an exit code: 0 ok, 2 when the name is ambiguous. With a start or an end the run is the dated one
+    (`athena.backtest.request.run_request`, the runner the dashboard and the agents use); without, it is the long fetch as always."""
     resolved = world.resolver.resolve(query)
     if isinstance(resolved, Ambiguity):
         lines = [f"{query!r} could be more than one instrument ({resolved.reason}):"]
@@ -160,6 +170,16 @@ def analyze(world: BacktestWorld, query: str, rules: Sequence[str | Rule | Serie
         return "\n".join(lines + ["Re-run with the exact symbol."]), 2
     if resolved.asset_class not in ("equity", "etf"):
         raise ValueError(f"backtests cover stocks and ETFs, not {resolved.asset_class}")
+    if start is not None or end is not None:
+        from athena.backtest.request import BacktestRequest, format_report, run_request  # request.py imports this module
+
+        if start is not None and end is not None and start > end:
+            raise ValueError(f"the start {start} is after the end {end}")
+        report = run_request(world, BacktestRequest((resolved.identifier,), start, end), rules=rules)
+        only = report.symbols[0]
+        if not only.ok:
+            raise ValueError(only.error or "the run produced no result")
+        return format_report(report), 0
     runs = run_rules(world.fetch_bars(resolved.identifier), rules, world.riskfree, world.index)
     notes = ([resolved.note] if resolved.note else []) + list(world.notes(resolved.identifier))
     return format_runs(resolved.identifier, runs, notes=notes), 0
@@ -181,21 +201,42 @@ def load_strategy_rule(path: str) -> SeriesRule:
     return strategy_rule(parse_strategy(data))
 
 
+def _day(text: str) -> date:
+    from datetime import datetime, timedelta
+
+    try:
+        day = datetime.strptime(text, "%Y-%m-%d").date() if len(text) == 10 else None  # year-month-day only, as the route and the page take it
+    except ValueError:
+        day = None
+    if day is None:
+        raise argparse.ArgumentTypeError(f"{text[:40]!r} is not a date written like 2024-01-31")
+    latest = ist_date(utc_now()) + timedelta(days=366)
+    if not date(1990, 1, 1) <= day <= latest:
+        raise argparse.ArgumentTypeError(f"a date must be between 1990-01-01 and {latest}, got {day}")
+    return day
+
+
 def main(argv: list[str] | None = None, factory: Callable[..., BacktestWorld] = live_world) -> int:
     parser = argparse.ArgumentParser(prog="python -m athena.backtest", description="Backtest rules and strategies on one instrument.")
     parser.add_argument("query", nargs="+", help="ticker, ISIN or name, for example SBIN")
     parser.add_argument("--rule", choices=[*RULES, "both"], default=None, help="the built-in rules (the default when no strategy is given)")
     parser.add_argument("--preset", action="append", default=[], choices=list(PRESETS), help="a ready-made strategy; may be repeated")
     parser.add_argument("--strategy", action="append", default=[], metavar="FILE", help="a strategy in a JSON file; may be repeated")
-    parser.add_argument("--years", type=int, default=BACKTEST_YEARS)
+    parser.add_argument("--years", type=int, default=None, help=f"years of history to fetch (default {BACKTEST_YEARS}); not with --from or --to")
+    parser.add_argument("--from", dest="start", type=_day, metavar="DATE", help="first day of the window, for example 2024-01-31")
+    parser.add_argument("--to", dest="end", type=_day, metavar="DATE", help="last day of the window, for example 2024-12-31")
     args = parser.parse_args(argv)
+    if args.years is not None and args.years < 1:
+        parser.error("--years must be 1 or more")
+    if args.years is not None and (args.start is not None or args.end is not None):
+        parser.error("--years cannot be used with --from or --to: the dates choose where the history starts and ends")
     try:
         rules: list[str | SeriesRule] = []
         if args.rule or not (args.preset or args.strategy):
             rules += [args.rule] if args.rule in RULES else list(RULES)
         rules += [strategy_rule(PRESETS[key]) for key in args.preset]
         rules += [load_strategy_rule(path) for path in args.strategy]
-        text, code = analyze(factory(years=args.years), " ".join(args.query), rules)
+        text, code = analyze(factory(years=BACKTEST_YEARS if args.years is None else args.years), " ".join(args.query), rules, args.start, args.end)
     except (AthenaError, ValueError) as exc:
         print(f"error: {exc}")
         return 1
