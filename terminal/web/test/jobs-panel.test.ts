@@ -106,17 +106,57 @@ describe('the jobs panel', () => {
     expect(p.element.textContent).toContain('schedule: off');
   });
 
-  it('the switch sends PUT /api/jobs/prices with enabled false and repaints from the row the server returns', async () => {
-    serve({
-      'PUT /api/jobs/prices': () => respond(200, { job: job('prices', { enabled: false }) }),
+  it('the switch sends PUT /api/jobs/prices with enabled false and shows the row the server returns, whatever an older view says', async () => {
+    let serverOn = true;
+    const view = () => table({ supervisor: [job('prices', { enabled: serverOn }), job('derivs', { enabled: false })] });
+    const pending: Array<(r: Response) => void> = [];
+    let tableCalls = 0;
+    calls = [];
+    fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const method = init?.method ?? 'GET';
+      calls.push({ url, method, body: typeof init?.body === 'string' ? init.body : '' });
+      if (method === 'PUT') {
+        serverOn = false;
+        return respond(200, { job: job('prices', { enabled: false }) });
+      }
+      tableCalls += 1;
+      if (tableCalls === 2) {
+        const stale = respond(200, view()); // asked while the switch was still on ...
+        return new Promise<Response>((resolve) => pending.push(() => resolve(stale))); // ... and answered after the change
+      }
+      return respond(200, view());
     });
+    vi.stubGlobal('fetch', fetchMock);
     const p = await open();
+    expect(rowOf(p, 'prices').querySelector('.jobs-switch')?.textContent).toBe('on');
+    await vi.advanceTimersByTimeAsync(POLL_MS); // a poll is now running and waiting for its answer
     click(rowOf(p, 'prices').querySelector('.jobs-switch'));
     await settle();
     const put = calls.find((c) => c.method === 'PUT')!;
     expect(put.url).toBe('/api/jobs/prices');
     expect(JSON.parse(put.body)).toEqual({ enabled: false });
-    expect(calls.filter((c) => c.url === '/api/jobs/table').length).toBe(2); // and the table is asked again at once, not at the next 30 seconds
+    expect(rowOf(p, 'prices').querySelector('.jobs-switch')?.textContent).toBe('off'); // from the row the PUT returned, before any new view
+    pending[0]!(respond(200, {})); // the older view arrives (it says on) ...
+    await settle();
+    await settle();
+    expect(tableCalls).toBe(3); // ... and one more view was asked for after it, so it is not what stays
+    expect(rowOf(p, 'prices').querySelector('.jobs-switch')?.textContent).toBe('off');
+  });
+
+  it('a gap being typed is not thrown away when the table is asked for again', async () => {
+    const p = await open();
+    const box = rowOf(p, 'prices').querySelector('.jobs-hours') as HTMLInputElement;
+    box.focus();
+    box.value = '24';
+    await vi.advanceTimersByTimeAsync(POLL_MS + 10);
+    expect(calls.filter((c) => c.url === '/api/jobs/table').length).toBeGreaterThanOrEqual(2);
+    const same = rowOf(p, 'prices').querySelector('.jobs-hours') as HTMLInputElement;
+    expect(same).toBe(box);
+    expect(same.value).toBe('24');
+    expect(document.activeElement).toBe(box);
+    box.blur(); // leaving the box lets the table be rebuilt
+    await settle();
+    expect(rowOf(p, 'prices').querySelector('.jobs-hours')).not.toBe(box);
   });
 
   it('a gap typed in the box is sent when it is valid and refused on the page when it is not', async () => {

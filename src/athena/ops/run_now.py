@@ -34,10 +34,11 @@ class Refused:
         return f"{self.lock} is held by pid {self.pid} ({self.job})"
 
 
-def _clear_running(name: str, root: Path) -> None:
+def _clear_running(name: str, root: Path, judged: dict[str, Any]) -> None:
+    """Remove the `running` note that was judged dead, and only that one: a run that started since (the loop's, or another run now) has written its own, which stays."""
     def change(state: dict[str, Any]) -> bool:
         row = (state.get("tasks") or {}).get(name)
-        if not isinstance(row, dict) or "running" not in row:
+        if not isinstance(row, dict) or row.get("running") != judged:
             return False
         row.pop("running")
         return True
@@ -59,7 +60,7 @@ def _refusal(name: str, root: Path) -> Refused | None:
             pid = 0
         if pid > 0 and jobs.pid_alive(pid):
             return Refused(supervisor.job_lock(name), pid, name, str(running.get("by", "")))
-        _clear_running(name, root)  # a row left by a process that is gone says nothing about now
+        _clear_running(name, root, running)  # a row left by a process that is gone says nothing about now
     for lock in dict.fromkeys((supervisor.job_lock(name), *task.locks, *task.own_locks)):
         held = jobs.holder(lock, root / jobs.LOCK_DIR)
         if held is not None:

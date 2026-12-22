@@ -14,6 +14,8 @@ export class JobsPanel extends Panel {
   private endedAt = 0;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private inFlight = false;
+  private refreshAfter = false; // a refresh was asked for while a poll was running: the answer of that poll may be older than the change, so one more follows it
+  private deferred = false; // the table was not rebuilt because a gap box has the focus; it is, when the box loses it
   private readonly busy = new Set<string>(); // jobs with a request going
   private readonly notes = new Map<string, { text: string; bad: boolean }>(); // the last thing said about a job's request
   private confirming: string | null = null; // a switched-off job whose Run now waits for a second click
@@ -68,7 +70,10 @@ export class JobsPanel extends Panel {
     } finally {
       this.inFlight = false;
       this.endedAt = Date.now();
-      this.schedule();
+      if (this.refreshAfter) {
+        this.refreshAfter = false;
+        void this.poll();
+      } else this.schedule();
     }
   }
 
@@ -76,7 +81,10 @@ export class JobsPanel extends Panel {
   private async refreshNow(): Promise<void> {
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
-    if (this.inFlight) return; // the one that is going will be followed by the next
+    if (this.inFlight) {
+      this.refreshAfter = true; // the one that is going may have been asked before the change; another follows it
+      return;
+    }
     await this.poll();
   }
 
@@ -115,6 +123,10 @@ export class JobsPanel extends Panel {
     this.busy.delete(name);
     if (this.disposed) return;
     this.notes.set(name, { text: done(result), bad: result.kind !== 'ok' });
+    if (result.kind === 'ok' && result.row && this.view) {
+      const fresh = result.row;
+      this.view = { ...this.view, rows: this.view.rows.map((r) => (r.name === fresh.name ? fresh : r)) }; // the row the server answered with, at once
+    }
     this.paint();
     if (result.kind === 'ok' || (result.kind === 'error' && result.mayHaveRun)) void this.refreshNow(); // what the server holds now, not what this page guesses
   }
@@ -124,7 +136,9 @@ export class JobsPanel extends Panel {
   }
 
   private commitHours(row: JobRow, input: HTMLInputElement): void {
-    const hours = hoursOk(input.value);
+    const typed = input.value;
+    input.blur(); // leaving the box lets the table be rebuilt (see `paint`)
+    const hours = hoursOk(typed);
     if (hours === null) {
       this.notes.set(row.name, { text: 'hours: a number from 0.25 to 744', bad: true });
       this.paint();
@@ -160,6 +174,11 @@ export class JobsPanel extends Panel {
     this.paintHead();
     this.status.classList.toggle('jobs-bad', this.problem !== '' || Boolean(this.view?.problem));
     this.status.textContent = this.problem ? (this.view ? `could not refresh: ${this.problem}` : this.problem) : (this.view?.problem ?? '');
+    if (this.content.contains(document.activeElement) && document.activeElement instanceof HTMLInputElement) {
+      this.deferred = true; // a gap is being typed: the table is left as it is until the box is left, so the typed text is not thrown away
+      return;
+    }
+    this.deferred = false;
     this.content.replaceChildren();
     if (!this.view) {
       this.content.append(el('div', 'note', this.problem ? '' : 'loading…'));
@@ -195,6 +214,12 @@ export class JobsPanel extends Panel {
     hours.disabled = busy;
     hours.title = `Hours between runs after a good one (${row.defaultEveryHours} is the default; 0.25 to 744)`;
     hours.addEventListener('change', () => this.commitHours(row, hours));
+    hours.addEventListener('blur', () => {
+      if (this.deferred) {
+        this.deferred = false;
+        this.paint();
+      }
+    });
     hours.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') this.commitHours(row, hours);
     });

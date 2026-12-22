@@ -387,6 +387,8 @@ class Supervisor:
         self._deadline, self.hit_deadline = deadline, False  # `deadline` is a value of `monotonic`: a scheduled run's own end
         self._log_offset = 0  # where in the job's log the current run began
         self.refused_lock = ""  # the lock that was found held
+        self.refused_clearable = False  # whether it is an unresolved record with no known process (the only kind an operator clears)
+        self._held_back: dict[str, str] = {}  # job name -> when it is next due, kept in memory when its result could not be written, so a failed write never means "run it again at once"
         self.refused = ""  # why `_run` returned 6 without starting the job: the lock it found held, and by whom
         self.run_error = ""  # a note from `_run` about the run's end (a child whose exit could not be confirmed)
         self._spawn, self._clock, self._sleep, self._alive, self._monotonic = spawn or self._start, clock, sleep, alive, monotonic
@@ -423,6 +425,7 @@ class Supervisor:
         that cannot be written is still refused in this process, and the outcome is recorded in `self.unconfirmed`, the state file (so `recover` can reinstate it after a restart)
         and the job's status error. The exit code is still 124 or 130."""
         self.unconfirmed, self.refused, self.refused_lock, self.run_error, self.hit_deadline = None, "", "", "", False
+        self.refused_clearable = False
         # The job's own lock is kept apart from the task's locks. The task's locks have a status file, which is the supervisor's own record of the job; the job lock writes none, so a job
         # that keeps its own status file is not overwritten. An unconfirmed child keeps the task's locks in its name, which already refuses a second run of the job; the job lock is handed
         # over as well only when the task has no lock, since it is then the only thing that does.
@@ -431,14 +434,14 @@ class Supervisor:
         try:
             guard.__enter__()
         except JobLocked as exc:
-            self.refused, self.refused_lock = str(exc), exc.lock
+            self.refused, self.refused_lock, self.refused_clearable = str(exc), exc.lock, exc.clearable
             return 6
         try:
             if locks:
                 locks.__enter__()
         except JobLocked as exc:
             guard.__exit__(None, None, None)
-            self.refused, self.refused_lock = str(exc), exc.lock
+            self.refused, self.refused_lock, self.refused_clearable = str(exc), exc.lock, exc.clearable
             return 6
         code = 1
         error = ""
@@ -553,7 +556,9 @@ class Supervisor:
     def _explain(self, task: Task, code: int, line: str) -> str:
         """The last error for a run that ended with `code` (not 0): what the code means, and the last line the job printed."""
         if code == 6 and self.refused:
-            text = f"{self.refused}; if it stays held with no process running, clear it with: python -m athena.ops.supervisor --clear-unresolved {self.refused_lock}"
+            text = self.refused
+            if self.refused_clearable:  # an unresolved record with no known process: nothing is running that could be waited for, only an operator can free it
+                text += f"; no process is known to hold it: clear it with python -m athena.ops.supervisor --clear-unresolved {self.refused_lock}"
         elif code == TIMED_OUT and self.hit_deadline:
             text = f"still running when this scheduled run's {ONCE_DEADLINE_HOURS:g} h ended it; the next run starts it again"
         elif code == TIMED_OUT:
@@ -572,6 +577,7 @@ class Supervisor:
         begun = self._clock()
         marker = begun.isoformat(timespec="seconds")
         started = False
+        computed_due: list[str | None] = []  # what `finish` worked out for the next run, kept here in case its write fails
 
         def loop_begins(state: dict[str, Any]) -> None:
             state.update({"pid": os.getpid(), "heartbeat": marker, "running": task.name})
@@ -602,6 +608,15 @@ class Supervisor:
 
         def finish(state: dict[str, Any]) -> None:
             row = state.setdefault("tasks", {}).get(task.name) or {}
+            holder = row.get("running")
+            if refused and not started and isinstance(holder, dict) and _running_alive(holder, self._alive):
+                # Another process is running this very job (a run now, or another supervisor): its row speaks for it. Nothing of what it wrote is touched; the loop only waits the usual
+                # ten minutes before it looks again.
+                if in_loop:
+                    row["next_due"] = after_run(task, {}, 6, end, config)["next_due"]
+                    state["tasks"][task.name] = row
+                    state.update({"running": "", "heartbeat": end.isoformat(timespec="seconds")})
+                return
             if refused and not in_loop:
                 # Refused at its locks: whoever holds them is running the job, and its row speaks for it. Only the reason is recorded; its times, exit and next run are not touched.
                 row["last_error"] = self._explain(task, code, line)
@@ -615,6 +630,7 @@ class Supervisor:
                 row = {**row, "last_exit": STOPPED, "next_due": end.isoformat(timespec="seconds"), "last_output": line}
             else:
                 row = after_run(task, row, code, end, config)
+                computed_due[:] = [row.get("next_due")]
                 row["last_output"] = line
                 if code == 0:
                     row["last_error"] = ""
@@ -635,8 +651,26 @@ class Supervisor:
             if in_loop:
                 state.update({"running": "", "heartbeat": end.isoformat(timespec="seconds")})
 
-        self._record(finish)
+        if self._record(finish):
+            self._held_back.pop(task.name, None)
+        elif code != STOPPED:
+            # The result could not be written, so the file still says this job is due. Remember when it is next due here, so the loop does not start it again at once (an exit 3 would be
+            # run again and again, with no two hour wait); the next write that works carries the real row.
+            due = computed_due[0] if computed_due else after_run(task, {}, code, end, config)["next_due"]
+            if due:
+                self._held_back[task.name] = due
         return code
+
+    def _held(self, task: Task, now: datetime) -> bool:
+        """Whether this job's last result could not be written and it is not yet due by the time worked out then."""
+        due = self._held_back.get(task.name)
+        if not due:
+            return False
+        try:
+            return now < datetime.fromisoformat(due)
+        except ValueError:
+            self._held_back.pop(task.name, None)
+            return False
 
     # --- the loop ---
     def step(self) -> str | None:
@@ -649,7 +683,7 @@ class Supervisor:
         config, now = load_config(self._config_path), self._clock()
         jobs.sync_quarantine(open_locks(state), self._lock_dir)  # an in-memory block follows the durable state, e.g. an operator's clear made by another process
         for task in self.tasks:
-            if not is_due(task, state, config, now):
+            if not is_due(task, state, config, now) or self._held(task, now):
                 continue
             self._execute(task, config, in_loop=True)
             return task.name

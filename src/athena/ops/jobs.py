@@ -43,9 +43,10 @@ def unlink_retry(path: Path, wait: float = 3.0, still: Callable[[], bool] | None
 
 
 class JobLocked(Exception):
-    def __init__(self, lock: str, holder_pid: int, holder_job: str):
+    def __init__(self, lock: str, holder_pid: int, holder_job: str, clearable: bool = False):
         super().__init__(f"{lock} is held by pid {holder_pid} ({holder_job})")
         self.lock, self.holder_pid, self.holder_job = lock, holder_pid, holder_job
+        self.clearable = clearable  # True only for an unresolved record whose child process is not known: no process is there to wait for, so an operator may clear it
 
 
 UNRESOLVED = "unresolved"  # a lock record's `state` for a writer whose process could not be confirmed to have exited
@@ -247,7 +248,7 @@ class Job:
         if remembered is not None:
             blocker = _unresolved_blocker(remembered)
             if blocker is not None:
-                raise JobLocked(lock, blocker, str(remembered.get("job", "unresolved")))
+                raise JobLocked(lock, blocker, str(remembered.get("job", "unresolved")), clearable=blocker == 0)
             _QUARANTINE.pop(str(path), None)  # its child is confirmed gone
         filled = time.monotonic() + FILL_WAIT_SECONDS
         for _ in range(8):
@@ -275,7 +276,7 @@ class Job:
                     # Never reclaimed because the supervisor that wrote it is this process or has ended: only a known child pid that is confirmed gone frees it.
                     blocker = _unresolved_blocker(holder)
                     if blocker is not None:
-                        raise JobLocked(lock, blocker or int(holder.get("supervisor_pid", 0) or 0), str(holder.get("job", "unresolved"))) from None
+                        raise JobLocked(lock, blocker or int(holder.get("supervisor_pid", 0) or 0), str(holder.get("job", "unresolved")), clearable=blocker == 0) from None
                     self._clear(path, lock, seen)
                     continue
                 pid = int(holder.get("pid", 0) or 0)

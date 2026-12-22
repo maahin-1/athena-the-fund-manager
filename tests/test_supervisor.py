@@ -1059,15 +1059,23 @@ def test_a_step_survives_a_state_lock_that_stays_held(tmp_path, monkeypatch, cap
     assert "could not record state" in capsys.readouterr().err
     monkeypatch.setattr(sup, "update_state", lambda *a, **k: (_ for _ in ()).throw(LockTimeout("held by pid 1")))
     s2, ran2 = make(tmp_path / "other", [Task("a", ("x",), 6)], {"a": 0})
-    assert s2.step() is None or s2.step() == "a"  # never raises, whatever the lock does
+    assert s2.step() in (None, "a")  # never raises, whatever the lock does
 
 
-def test_a_refusal_names_the_command_that_clears_the_lock(tmp_path, monkeypatch, no_snapshot):
+def test_a_refusal_names_the_command_that_clears_a_lock_nobody_holds_and_never_for_a_live_one(tmp_path, monkeypatch, no_snapshot):
     monkeypatch.setattr("athena.ops.jobs.pid_alive", lambda pid: pid == 4242)
     (tmp_path / "locks").mkdir()
+    # an unresolved record whose child process is not known: nothing is running that could be waited for
+    unknown = {"pid": 4242, "job": "prices (child pid unknown, exit unconfirmed)", "since": "x", "state": "unresolved", "child_pid": 0, "supervisor_pid": 4242, "note": "n"}
+    (tmp_path / "locks" / "job_prices.lock").write_text(json.dumps(unknown))
+    assert sup.run_one("prices", **env(tmp_path, spawn=lambda t: Quiet(0))) == 6
+    error = row_of(tmp_path, "prices")["last_error"]
+    assert "--clear-unresolved job:prices" in error and len(error) <= 300
+    # a live process holds it: the person is not told to clear it
     (tmp_path / "locks" / "job_prices.lock").write_text(json.dumps({"pid": 4242, "job": "prices", "since": "x"}))
     assert sup.run_one("prices", **env(tmp_path, spawn=lambda t: Quiet(0))) == 6
-    assert "--clear-unresolved job:prices" in row_of(tmp_path, "prices")["last_error"] and len(row_of(tmp_path, "prices")["last_error"]) <= 300
+    error = row_of(tmp_path, "prices")["last_error"]
+    assert "job:prices" in error and "4242" in error and "clear" not in error
 
 
 def test_a_refused_run_now_leaves_the_running_jobs_times_and_next_run_alone(tmp_path, monkeypatch):
@@ -1077,8 +1085,7 @@ def test_a_refused_run_now_leaves_the_running_jobs_times_and_next_run_alone(tmp_
     before = {"last_start": "s", "last_exit": 0, "last_ok": "o", "next_due": "2030-01-01T00:00:00+00:00", "running": {"pid": 4242, "since": "t", "by": "supervisor"}}
     (tmp_path / "s.json").write_text(json.dumps({"tasks": {"ipo": before}}))
     assert sup.run_one("ipo", **env(tmp_path, spawn=lambda t: Quiet(0))) == 6
-    row = row_of(tmp_path, "ipo")
-    assert {k: v for k, v in row.items() if k != "last_error"} == before and "job:ipo" in row["last_error"]
+    assert row_of(tmp_path, "ipo") == before  # a live run is going: its row speaks for it, and nothing of it is touched
 
 
 def test_a_running_field_left_by_a_dead_process_is_cleared_and_not_listed(tmp_path):

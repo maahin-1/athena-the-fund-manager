@@ -112,7 +112,8 @@ def cron_lines(root: Path, python: str, times: tuple[str, ...] = TIMES) -> list[
     lines = []
     for text in times:
         hour, minute = text.split(":")
-        lines.append(f"{int(minute)} {int(hour)} * * * cd {_quote(str(root)).replace("%", "\\%")} && {_quote(python).replace("%", "\\%")} {ARGUMENTS} >/dev/null 2>&1 {MARKER} {_digest(root)}")
+        cd, program_quoted = _quote(str(root)).replace("%", "\\%"), _quote(python).replace("%", "\\%")  # built outside the f-string: Python 3.11 allows no backslash or repeated quote in one
+        lines.append(f"{int(minute)} {int(hour)} * * * cd {cd} && {program_quoted} {ARGUMENTS} >/dev/null 2>&1 {MARKER} {_digest(root)}")
     return lines
 
 
