@@ -56,7 +56,8 @@ _Not yet filled._
 
 ### Defects found and fixed
 
-_Not yet filled._
+- Finding 1 (open, fixed in a later step): an invalid-token answer is raised without naming the daily login step. Test: `test_an_expired_token_or_session_says_so_and_names_the_daily_step`.
+- Finding 2 (open, fixed in a later step): a short credential echoed in a broker's error body is not removed from the error text. Test: `test_no_credential_appears_in_any_error_text`.
 
 ## Zerodha (key `zerodha`)
 
@@ -100,7 +101,7 @@ _Not yet filled._
 
 ### Defects found and fixed
 
-_Not yet filled._
+- Finding 2 (open, fixed in a later step): a short credential echoed in a broker's error body is not removed from the error text. Test: `test_no_credential_appears_in_any_error_text`.
 
 ## Groww (key `groww`)
 
@@ -144,7 +145,8 @@ _Not yet filled._
 
 ### Defects found and fixed
 
-_Not yet filled._
+- Finding 1 (open, fixed in a later step): an HTTP 401 is raised without naming the daily token step. Test: `test_an_expired_token_or_session_says_so_and_names_the_daily_step`.
+- Finding 2 (open, fixed in a later step): a short credential echoed in a broker's error body is not removed from the error text. Test: `test_no_credential_appears_in_any_error_text`.
 
 ## ICICI Direct (key `icici`)
 
@@ -188,7 +190,7 @@ _Not yet filled._
 
 ### Defects found and fixed
 
-_Not yet filled._
+- Finding 2 (open, fixed in a later step): a short credential echoed in a broker's error body is not removed from the error text. Test: `test_no_credential_appears_in_any_error_text`.
 
 ## Upstox (key `upstox`)
 
@@ -232,7 +234,8 @@ _Not yet filled._
 
 ### Defects found and fixed
 
-_Not yet filled._
+- Finding 1 (open, fixed in a later step): an HTTP 401 is raised without naming the daily login step. Test: `test_an_expired_token_or_session_says_so_and_names_the_daily_step`.
+- Finding 2 (open, fixed in a later step): a short credential echoed in a broker's error body is not removed from the error text. Test: `test_no_credential_appears_in_any_error_text`.
 
 ## The agent guard
 
