@@ -127,6 +127,9 @@ Routes (all need the launch token; the page sends it):
 | `PUT /api/models/settings` | enabled providers and agents, order, agent, judge, `acknowledged` |
 | `POST /api/models/check` `{"agent","acknowledged"}`, `GET /api/models/check` | check a coding agent (one at a time; 400 without `acknowledged` unless the agent is switched on), and read the result |
 | `GET /api/setup` | `model_ready`, `broker`, `mode` (the first-run screen reads it) |
+| `GET /api/jobs/table` | the Jobs panel's view: each job's switch, gap, last run, next run and last error, the supervisor, the schedule (`pending` until it has been read) and the last checks; 502 with `error` and `hint`; 503 with `reason` |
+| `PUT /api/jobs/:name` `{"enabled"?, "every_hours"?}` | switch a job or change its gap (0.25 to 744) through the one writer of the jobs file: 200 with `job`; 400 (unknown job, a bad body, a jobs file that cannot be used); 500 (the file could not be written); 503 with `reason` and `may_have_run` |
+| `POST /api/jobs/:name/run` | start the job now in the background: 202 `{"started", "pid"}`; 409 with `error`, `lock`, `holder_pid`, `holder_job` while a lock is held; 503 with `reason` and `may_have_run` (the job may have started: look before asking again) |
 
 ## Set up an agent
 

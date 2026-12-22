@@ -46,6 +46,7 @@ def _ts_string(path: Path, name: str) -> str:
 # Added by the owner's decision (21 December 2026), not part of the review: one sentence at the end of the coding agents paragraph, and a section on keys and settings.
 ADDED_SENTENCE = " Using a subscription this way may breach the vendor's terms and can get your account limited."
 ADDED_SECTION_HEAD = "**Adding a key and what each setting does.**"
+JOBS_SECTION_HEAD = "**Background data jobs.**"
 
 
 def test_help_page_is_the_reviewed_wording() -> None:
@@ -58,7 +59,10 @@ def test_help_page_is_the_reviewed_wording() -> None:
     assert kept[: len(expected)] == expected
     assert blocks[: section_at] == expected  # the added section comes after the reviewed text
     assert blocks[section_at].startswith(ADDED_SECTION_HEAD)
-    assert all(b.startswith("- **") for b in blocks[section_at + 1 :]) and len(blocks) - section_at >= 5
+    # after the settings section come its list items, then (added with the Jobs panel) one paragraph about the data jobs and its own list items
+    jobs_at = next(i for i, b in enumerate(blocks) if b.startswith(JOBS_SECTION_HEAD))
+    assert jobs_at > section_at and all(b.startswith("- **") for b in blocks[section_at + 1 : jobs_at]) and jobs_at - section_at >= 5
+    assert all(b.startswith("- **") for b in blocks[jobs_at + 1 :]) and len(blocks) - jobs_at >= 4
     assert "\r" not in page
 
 
@@ -102,3 +106,10 @@ def test_chat_footer_and_verdict_notice_are_the_agreed_lines() -> None:
     from athena.disclaimer import VERDICT_NOTICE
 
     assert _ts_string(WEB_SRC / "disclaimer.ts", "VERDICT_NOTICE") == VERDICT_NOTICE
+
+
+def test_the_help_page_tells_what_the_jobs_panel_does_and_that_the_schedule_is_off_until_asked() -> None:
+    page = (ROOT / "docs" / "help.md").read_text(encoding="utf-8")
+    jobs = page[page.index(JOBS_SECTION_HEAD) :]
+    for word in ("switch", "Run now", "0.25 to 744", "may have started", "Off unless you ask", "athena jobs schedule off", "network"):
+        assert word in jobs, word
