@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import json
 import time
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
@@ -17,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from athena.clock import utc_now
+from athena.ops import filelock
 from athena.warehouse.actions import ingest_actions
 from athena.warehouse.events import refresh_events
 from athena.warehouse.members import refresh_members
@@ -27,11 +27,10 @@ from athena.fundamentals.packet_source import packet_filings
 from athena.valuation.industry import packet_lookup
 from athena.valuation.ledger import latest_snapshots
 from athena.warehouse.packets import build_packets
-from athena.warehouse.statements import refresh_statements
+from athena.warehouse.statements import GAP_SECONDS, STATEMENT_FETCH_SECONDS, TIME_BUDGET, refresh_statements
 from athena.warehouse.warehouse import DEFAULT_PATH, Warehouse
 
 BACKFILL_DAYS = 730
-TIME_BUDGET = "time budget"
 STATEMENTS_MAX_MINUTES = 45  # the Yahoo queue is the one step with no natural end: it never uses more than this, whatever is left of the budget
 # A step after the price step is not started when less than this is left of the budget (minutes); it resumes on the next run.
 STEP_FLOOR_MINUTES = {"actions": 2, "renames": 1, "members": 1, "events": 1, "indices": 3, "universe": 1, "statements": 10, "packets": 10}
@@ -101,9 +100,18 @@ def run_build(
     next run, so a budget is never a failure. The statement queue also has its own cap, `STATEMENTS_MAX_MINUTES`."""
     steps: list[dict[str, Any]] = []
 
+    record_failed: list[bool] = []
+
     def partial(running: str | None) -> None:
-        if on_step is not None:
+        """Hand the run so far to `on_step`. The record is a convenience for the monitor: a failure to write it (a full disk, a file another program holds) is said once and never stops the build."""
+        if on_step is None:
+            return
+        try:
             on_step({"ok": all(s["ok"] for s in steps), "steps": list(steps), "last_loaded_day": str(warehouse.last_loaded_day()), "finished": False, "in_progress": running})
+        except Exception as exc:  # noqa: BLE001
+            if not record_failed:
+                record_failed.append(True)
+                on_progress(f"progress record not written ({type(exc).__name__}: {str(exc)[:100]}); the build goes on")
 
     def spent() -> bool:
         return deadline is not None and clock() >= deadline
@@ -144,7 +152,9 @@ def run_build(
     if statements_budget and statements_fetch is not None:
         def statements() -> dict[str, Any]:
             cap = clock() + STATEMENTS_MAX_MINUTES * 60
-            return refresh_statements(warehouse, statements_fetch, now, statements_budget, on_progress=on_progress, clock=clock, should_stop=lambda: spent() or clock() >= cap)
+            keep = STEP_FLOOR_MINUTES["packets"] * 60 + STATEMENT_FETCH_SECONDS + GAP_SECONDS  # the packets read the prices just loaded: the queue leaves them their time, a last fetch included
+            return refresh_statements(warehouse, statements_fetch, now, statements_budget, on_progress=on_progress, clock=clock,
+                                      should_stop=lambda: (deadline is not None and clock() >= deadline - keep) or clock() >= cap)
 
         step("statements", statements, lambda r: not r["stopped"] or r.get("reason") == TIME_BUDGET)
 
@@ -152,10 +162,10 @@ def run_build(
         holder = packet_filings()  # one read of the fundamentals store for the whole step, or none when there is no store
         with holder if holder is not None else contextlib.nullcontext(None) as filings:
             result = build_packets(warehouse, now, on_progress=on_progress, industry=packet_lookup(), filings=filings, valuations=latest_snapshots(), clock=clock, should_stop=spent)
-            if holder is not None and holder.note:
-                on_progress(f"packets: {holder.note}")
-                result["note"] = holder.note
-            return result
+        if holder is not None and holder.note:
+            on_progress(f"packets: {holder.note}")
+            result["note"] = holder.note
+        return result
 
     step("packets", packets, lambda r: not r["failed"])
     return {"ok": all(s["ok"] for s in steps), "steps": steps, "last_loaded_day": str(warehouse.last_loaded_day()), "finished": True}
@@ -165,8 +175,7 @@ def write_build_status(status: dict[str, Any], started: datetime, finished: date
     """Save the run as JSON for the monitor and as a short report for people."""
     done = status.get("finished", True) and finished is not None  # a partial record (`finished: False`) has no end time, so the monitor does not read it as a finished build
     record = {**status, "started_at": started.isoformat(), "finished_at": finished.isoformat() if done else None}
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(record, indent=1, default=str), encoding="utf-8")
+    filelock.write_json_atomic(path, record, default=str)  # a monitor reading while this runs sees the last record or the new one, never half of one
     lines = [
         f"# Nightly build, {started:%Y-%m-%d %H:%M} UTC",
         "",
@@ -181,13 +190,20 @@ def write_build_status(status: dict[str, Any], started: datetime, finished: date
     return report
 
 
+def positive_minutes(text: str) -> float:
+    value = float(text)
+    if not value > 0:
+        raise argparse.ArgumentTypeError("the budget must be more than 0 minutes (leave the option out for no budget)")
+    return value
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m athena.warehouse.build", description=__doc__.split("\n")[0])
     parser.add_argument("--since", help="first day to load, YYYY-MM-DD (default: two years back); an earlier day than the history held extends it backwards, actions included")
     parser.add_argument("--db", default=str(DEFAULT_PATH))
     parser.add_argument("--status", action="store_true", help="only report what the database holds")
     parser.add_argument("--statements", type=int, default=300, help="how many stocks' statements to fetch this run (0: none)")
-    parser.add_argument("--budget-minutes", type=float, default=None, help="stop starting later steps after this many minutes (the price step is never cut); what is left is picked up by the next run")
+    parser.add_argument("--budget-minutes", type=positive_minutes, default=None, help="stop starting later steps after this many minutes (the price step is never cut); what is left is picked up by the next run")
     args = parser.parse_args(argv)
     started = utc_now()
     deadline = time.monotonic() + args.budget_minutes * 60 if args.budget_minutes else None

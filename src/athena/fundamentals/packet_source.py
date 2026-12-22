@@ -114,6 +114,7 @@ class PacketFilings:
     def __init__(self, path: str | Path, sleep: Callable[[float], None] | None = None):
         self.path, self._sleep = path, sleep
         self.note = ""
+        self._unread = 0
         self._cm: Any = None
         self._store: FundamentalsStore | None = None
 
@@ -133,9 +134,11 @@ class PacketFilings:
         try:
             return payload_from_store(self._store, symbol)
         except Exception:  # one company's odd rows must not stop the market's packets
+            self._unread += 1
             return None
 
     def __enter__(self) -> Callable[[str], tuple[dict[str, Any], datetime] | None]:
+        self.note, self._unread = "", 0
         try:
             self._cm = self._open()
             self._store = self._cm.__enter__()
@@ -145,6 +148,8 @@ class PacketFilings:
         return self._find
 
     def __exit__(self, *exc: Any) -> None:
+        if self._unread and not self.note:
+            self.note = f"the filings of {self._unread} stocks could not be read; they used the statements the warehouse holds"
         if self._cm is not None:
             self._cm.__exit__(*exc)
         self._cm = self._store = None

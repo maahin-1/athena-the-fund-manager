@@ -244,3 +244,57 @@ def test_the_statement_queue_has_its_own_cap_whatever_is_left_of_the_budget(monk
     outcome = run_build(w, NOW, FIRST, archive, Store({date(2026, 10, 9): {"TCS": ROW}}), many, fetch, 200, clock=ticks, deadline=ticks.now + 100 * 3600.0)
     step = next(s for s in outcome["steps"] if s["name"] == "statements")
     assert step["detail"]["stopped"] is True and step["detail"]["reason"] == "time budget" and step["detail"]["ok"] == build_module.STATEMENTS_MAX_MINUTES and step["ok"] is True
+
+
+def test_a_progress_record_that_cannot_be_written_never_fails_the_build():
+    calls, lines = [], []
+
+    def on_step(partial):
+        calls.append(partial)
+        raise OSError(28, "No space left on device")
+
+    outcome = run_build(Warehouse(":memory:"), NOW, FIRST, archive, two_days(), lists, lambda s: GOOD, 5, on_progress=lines.append, on_step=on_step)
+    assert outcome["finished"] is True and [s["name"] for s in outcome["steps"]] == ["prices", "actions", "indices", "universe", "statements", "packets"]
+    assert len(calls) == 12 and len([line for line in lines if "progress record not written" in line]) == 1  # said once, not at every step
+
+
+def test_the_build_status_is_written_atomically(tmp_path, monkeypatch):
+    from athena.ops import filelock
+
+    seen = []
+    real = filelock.write_json_atomic
+    monkeypatch.setattr(filelock, "write_json_atomic", lambda path, data, *a, **k: seen.append(path) or real(path, data, *a, **k))
+    path = tmp_path / "status.json"
+    write_build_status({"ok": True, "steps": [{"name": "x", "ok": True, "detail": {"day": date(2026, 10, 9)}}], "last_loaded_day": "2026-10-09"}, NOW, NOW, path, tmp_path / "r")
+    assert seen == [path] and json.loads(path.read_text(encoding="utf-8"))["steps"][0]["detail"]["day"] == "2026-10-09"
+    monkeypatch.setattr("os.replace", lambda *a: (_ for _ in ()).throw(PermissionError(13, "in use")))
+    try:
+        write_build_status({"ok": False, "steps": [], "last_loaded_day": "x"}, NOW, NOW, path, tmp_path / "r")
+    except PermissionError:
+        pass
+    assert json.loads(path.read_text(encoding="utf-8"))["steps"][0]["name"] == "x" and not list(tmp_path.glob("*.tmp"))  # the old record survives a failed write
+
+
+def test_the_budget_option_reaches_the_build_as_a_deadline_and_must_be_positive(monkeypatch, tmp_path):
+    import time
+
+    import athena.warehouse.build as build_module
+
+    captured = {}
+
+    def fake(*a, **k):
+        captured.update(k)
+        return {"ok": True, "steps": [], "last_loaded_day": "x", "finished": True}
+
+    monkeypatch.setattr(build_module, "run_build", fake)
+    monkeypatch.setattr(build_module, "write_build_status", lambda *a, **k: tmp_path / "r.md")
+    before = time.monotonic()
+    assert build_module.main(["--db", str(tmp_path / "w.duckdb"), "--budget-minutes", "150"]) == 0
+    assert before + 9000 <= captured["deadline"] <= time.monotonic() + 9000
+    for bad in ("0", "-5", "x"):
+        try:
+            build_module.main(["--db", str(tmp_path / "w.duckdb"), "--budget-minutes", bad])
+        except SystemExit as exc:
+            assert exc.code == 2
+        else:
+            raise AssertionError(bad)

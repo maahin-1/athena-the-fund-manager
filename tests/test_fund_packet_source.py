@@ -122,3 +122,28 @@ def test_a_busy_fundamentals_store_costs_one_wait_not_one_per_symbol(tmp_path, m
 
 def test_no_store_means_no_filings(tmp_path):
     assert packet_source.packet_filings(tmp_path / "missing.duckdb") is None
+
+
+def test_the_connection_is_closed_after_the_step_and_a_note_counts_unreadable_companies(tmp_path, monkeypatch):
+    path = tmp_path / "f.duckdb"
+    with FundamentalsStore(path) as store:
+        company(store, "ABC")
+    holder = packet_source.packet_filings(path)
+    calls = []
+
+    def flaky(store, symbol, *a, **k):
+        calls.append(symbol)
+        raise RuntimeError("the connection broke")
+
+    monkeypatch.setattr(packet_source, "payload_from_store", flaky)
+    try:
+        with holder as find:
+            assert find("ABC") is None and find("DEF") is None
+            raise KeyError("an error in the step")
+    except KeyError:
+        pass
+    assert "2 stocks" in holder.note and "warehouse holds" in holder.note  # not silent
+    with FundamentalsStore(path) as store:  # the read-only connection is gone: the file can be opened for writing
+        assert store.company("ABC") is not None
+    with holder:  # reused: the old note does not carry over
+        assert holder.note == ""

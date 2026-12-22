@@ -79,6 +79,9 @@ def assess_build(status: dict[str, Any] | None, now: datetime) -> tuple[str, str
     failed = [s["name"] for s in status.get("steps", []) if not s["ok"]]
     if failed:
         return WARN, f"build finished {age_hours:.1f} h ago with problems in: {', '.join(failed)} (see .athena/reports/build_latest.md)"
+    left = [s["name"] for s in status.get("steps", []) if s.get("detail") == "skipped: time budget" or (isinstance(s.get("detail"), dict) and s["detail"].get("reason") == "time budget")]
+    if left:  # not a failure (the exit code stays 0), but the data those steps refresh is not fresh: the next run picks it up
+        return WARN, f"build finished {age_hours:.1f} h ago; skipped or stopped for time: {', '.join(left)} (prices to {status.get('last_loaded_day')})"
     return OK, f"build ok, finished {age_hours:.1f} h ago, prices to {status.get('last_loaded_day')}"
 
 

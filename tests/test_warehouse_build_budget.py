@@ -1,6 +1,10 @@
 """Where do the three hours of the `prices` job go? A simulation, offline: `run_build` runs with the real step spacing constants (the 1 s gap of the statements queue, `open_read`'s five
 tries 0.4 s apart) and a clock that only the fakes' costs and `sleep` move, over a universe of 2,500 stocks and 300 statement fetches. The costs of the exchange steps and of one Yahoo
-request are assumptions written down below; what the test shows is which step can use up the budget by itself and what a busy fundamentals store costs per symbol."""
+request are assumptions written down below; what the test shows is which step can use up the budget by itself.
+
+The leading inferred cause of a `prices` run passing three hours is the Yahoo queue (`yahoo_throttled`). The `busy_store` scenario is NOT one the supervisor produces: it holds `nse` for the whole
+`prices` run and every fundamentals writer takes `nse`, so the fundamentals store cannot be held by a writer then. It stands for a writer started by hand outside the runner, or a killed child
+that is not confirmed gone; the fix for it (one open for the whole packet step) is a cheap improvement, not the explanation of the 124."""
 import contextlib
 import json
 from datetime import date, datetime, timedelta, timezone
@@ -88,8 +92,10 @@ def simulate(monkeypatch, tmp_path, yahoo_seconds=YAHOO_SECONDS, store_busy=Fals
         monkeypatch.setattr(packet_source, "payload_from_store", lambda store, symbol: None)
     monkeypatch.setattr(build, "packet_filings", lambda: packet_source.packet_filings(path))
 
-    def packets(warehouse_, now, on_progress=None, filings=None, **kwargs):
+    def packets(warehouse_, now, on_progress=None, filings=None, should_stop=lambda: False, **kwargs):
         for i in range(STOCKS):
+            if should_stop():
+                return {"failed": [], "stopped": True, "reason": "time budget"}
             clock.sleep(PACKET_SECONDS)
             filings(f"S{i}")
         return {"failed": []}
@@ -141,3 +147,26 @@ def test_a_slow_price_step_is_never_cut_and_the_later_steps_are_skipped(monkeypa
     for name in ("statements", "packets"):
         assert by_name[name]["detail"] == "skipped: time budget" and by_name[name]["ok"] is True
     assert outcome["ok"] is True and total < 155
+
+
+def test_a_long_price_step_with_slow_yahoo_leaves_the_packets_their_time_and_the_monitor_warns(monkeypatch, tmp_path):
+    from athena.warehouse.monitor import WARN, assess_build
+
+    minutes, total, outcome = simulate(monkeypatch, tmp_path, budget_minutes=150, prices_minutes=100, yahoo_seconds=YAHOO_THROTTLED_SECONDS)
+    by_name = {s["name"]: s for s in outcome["steps"]}
+    assert by_name["statements"]["detail"]["stopped"] is True and minutes["statements"] < build.STATEMENTS_MAX_MINUTES  # it stopped at the deadline less the packets' floor
+    assert by_name["packets"]["detail"] != "skipped: time budget" and minutes["packets"] > 0 and not by_name["packets"]["detail"].get("stopped")
+    assert total <= 150 and outcome["ok"] is True
+    record = {**outcome, "started_at": NOW.isoformat(), "finished_at": NOW.isoformat()}
+    level, line = assess_build(record, NOW + timedelta(hours=1))
+    assert level == WARN and "statements" in line and "time" in line  # exit code 0, but not "build ok"
+
+
+def test_the_monitor_names_every_step_skipped_for_time():
+    from athena.warehouse.monitor import OK, WARN, assess_build
+
+    steps = [{"name": "prices", "ok": True, "detail": {}}, {"name": "indices", "ok": True, "detail": "skipped: time budget"}, {"name": "packets", "ok": True, "detail": "skipped: time budget"}]
+    record = {"ok": True, "steps": steps, "last_loaded_day": "2026-12-18", "started_at": NOW.isoformat(), "finished_at": NOW.isoformat(), "finished": True}
+    level, line = assess_build(record, NOW + timedelta(hours=1))
+    assert level == WARN and "indices, packets" in line
+    assert assess_build({**record, "steps": steps[:1]}, NOW + timedelta(hours=1))[0] == OK

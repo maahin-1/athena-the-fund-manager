@@ -13,7 +13,7 @@ from athena.metrics.fundamentals import build_fundamentals_packet
 from athena.trading_calendar import ist_date
 from athena.warehouse.history import adjusted_history
 from athena.warehouse.screen import screen_row
-from athena.warehouse.statements import PROGRESS_EVERY, STALE_OK_DAYS
+from athena.warehouse.statements import PROGRESS_EVERY, STALE_OK_DAYS, TIME_BUDGET
 from athena.warehouse.warehouse import ETF, STOCK, Warehouse
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -102,8 +102,8 @@ def build_packets(
     began = clock()
     for seen, entry in enumerate(entries):
         if should_stop():
-            summary["stopped"], summary["reason"] = True, "time budget"
-            on_progress(f"packets: stopped at the time budget after {seen} of {len(entries)}; the next run builds the rest")
+            summary["stopped"], summary["reason"] = True, TIME_BUDGET
+            on_progress(f"packets: stopped at the time budget after {seen} of {len(entries)}; the next run starts again from the top")
             break
         if seen and seen % PROGRESS_EVERY == 0:
             on_progress(f"packets: {seen} of {len(entries)} looked at, {(clock() - began) / 60:.1f} min so far")

@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import os
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -114,7 +114,7 @@ def locked(path: Path, timeout: float = 5.0, poll: float = 0.05) -> Iterator[Non
                     pass
 
 
-def write_json_atomic(path: Path, data: Any, retries: int = 5, pause: float = 0.1) -> None:
+def write_json_atomic(path: Path, data: Any, retries: int = 5, pause: float = 0.1, default: Callable[[Any], Any] | None = None) -> None:
     """Write `data` as JSON to `path` so no reader ever sees a partial file. A sharing violation (`PermissionError`) is retried `retries` times in all, `pause` seconds apart, and the
     last one is raised. The temporary file `<name>.<pid>.tmp` is removed on any failure. The parent folder is created."""
     path = Path(path)
@@ -122,7 +122,7 @@ def write_json_atomic(path: Path, data: Any, retries: int = 5, pause: float = 0.
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     try:
         with tmp.open("w", encoding="utf-8", newline="\n") as fh:
-            fh.write(json.dumps(data, indent=1, allow_nan=False))
+            fh.write(json.dumps(data, indent=1, allow_nan=False, default=default))
             fh.flush()
             os.fsync(fh.fileno())
         for attempt in range(max(1, retries)):
