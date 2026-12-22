@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 import pytest
 
 from athena.brokers.live import icici
-from athena.brokers.live.base import BrokerApiError
+from athena.brokers.live.base import BrokerApiError, NotSent
 from athena.brokers.live.icici import IciciBroker
 from athena.brokers.model import OrderError, OrderRequest
 
@@ -187,9 +187,10 @@ def test_place_without_order_id_is_an_error(tmp_path):
 
 def test_unknown_stock_is_a_clear_error_and_sends_nothing(tmp_path):
     broker, fake = make(tmp_path, {("POST", "order"): ok({"order_id": "1"})})
-    with pytest.raises(OrderError, match="NOSUCH.*security master"):
+    with pytest.raises(NotSent, match="NOSUCH.*security master"):
         broker.place(req(symbol="NOSUCH"), "x1")
     assert not any(c["method"] == "POST" for c in fake.calls)
+    assert broker.unresolved() == {}  # nothing was sent, so nothing is left for a person to resolve
 
 
 def test_cancel_uses_delete_with_the_orders_exchange(tmp_path):

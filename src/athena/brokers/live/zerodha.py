@@ -136,12 +136,14 @@ class ZerodhaBroker(LiveBroker):
         return Order(order_id=order_id, client_order_id="", request=request, status=status, filled_quantity=filled, average_price=average, message=message if isinstance(message, str) else "", placed_at=_placed_at(row.get("order_timestamp")))
 
     # --- writes ------------------------------------------------------------------------------------------------------------------------------
-    def _place(self, request: OrderRequest, client_order_id: str) -> str:
-        form = {
+    def _prepare(self, request: OrderRequest, client_order_id: str) -> dict[str, str]:
+        return {
             "tradingsymbol": request.symbol, "exchange": request.exchange, "transaction_type": request.side, "quantity": str(request.quantity),
             "product": "CNC", "order_type": "LIMIT", "price": f"{request.limit_price:.2f}", "validity": "DAY", "tag": tag_for(client_order_id),
         }
-        data = self._kite("POST", f"/orders/{VARIETY}", data=form)
+
+    def _place(self, request: OrderRequest, client_order_id: str, prepared: dict[str, str]) -> str:
+        data = self._kite("POST", f"/orders/{VARIETY}", data=prepared)
         order_id = data.get("order_id") if isinstance(data, dict) else None
         if not isinstance(order_id, str) or not order_id.strip():
             raise BrokerApiError("zerodha's answer to the order has no order_id; check its order list before placing again")

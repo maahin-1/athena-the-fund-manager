@@ -248,16 +248,18 @@ class AngelOneBroker(LiveBroker):
 
         return client_order_id if 0 < len(client_order_id) <= TAG_LIMIT else hashlib.sha256(client_order_id.encode()).hexdigest()[:TAG_LIMIT]
 
-    def _place(self, request: OrderRequest, client_order_id: str) -> str:
+    def _prepare(self, request: OrderRequest, client_order_id: str) -> dict[str, Any]:
         if request.side not in ("BUY", "SELL") or request.product != "CNC":
             raise BrokerApiError("only delivery BUY or SELL limit orders can be sent")
         symbol, token = self._token_for(request)
-        body = {
+        return {
             "variety": "NORMAL", "tradingsymbol": symbol, "symboltoken": token, "transactiontype": request.side, "exchange": request.exchange,
             "ordertype": "LIMIT", "producttype": "DELIVERY", "duration": "DAY", "price": f"{request.limit_price:.2f}", "squareoff": "0", "stoploss": "0",
             "quantity": str(request.quantity), "ordertag": self._tag(client_order_id),
         }
-        data = self._api("POST", PATH_PLACE, body)
+
+    def _place(self, request: OrderRequest, client_order_id: str, prepared: dict[str, Any]) -> str:
+        data = self._api("POST", PATH_PLACE, prepared)
         order_id = str(data.get("orderid") or "").strip() if isinstance(data, Mapping) else ""
         if not order_id:
             raise BrokerApiError("angelone accepted the request but its answer has no orderid; check its order book before placing again")

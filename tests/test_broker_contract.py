@@ -12,9 +12,9 @@ import pytest
 
 from athena.brokers import safety
 from athena.brokers.audit import AuditLog
-from athena.brokers.desk import Desk
+from athena.brokers.desk import BrokerError, Desk, Refused
 from athena.brokers.live import ADAPTERS
-from athena.brokers.live.base import BrokerApiError, OutcomeUnknown
+from athena.brokers.live.base import BrokerApiError, NotSent, OutcomeUnknown
 from athena.brokers.model import Holding, Price
 from athena.trading_calendar import TradingCalendar
 from broker_fakes import ORDER_ID, Script, fake_broker, profile_of, transport_of
@@ -118,10 +118,12 @@ def _unknown_cases(p):
         "a timeout": BrokerApiError("the request did not complete: ReadTimeout"),
         "a dropped connection": TimeoutError("timed out"),
         "a reply without an order id": p.place_reply_without_id(),
+        "an HTTP 502 gateway page": p.server_error_reply("bad gateway"),
+        "a 200 that is not JSON": (200, "<html>maintenance</html>"),
     }
 
 
-@pytest.mark.parametrize("case", ["a timeout", "a dropped connection", "a reply without an order id"])
+@pytest.mark.parametrize("case", ["a timeout", "a dropped connection", "a reply without an order id", "an HTTP 502 gateway page", "a 200 that is not JSON"])
 @pytest.mark.parametrize("key", KEYS)
 def test_a_timeout_or_a_reply_without_an_order_id_is_outcome_unknown_and_blocks_a_second_send(key, case, tmp_path):
     p, broker, t = rig(key, tmp_path)
@@ -138,6 +140,73 @@ def test_a_timeout_or_a_reply_without_an_order_id_is_outcome_unknown_and_blocks_
 
 
 @pytest.mark.parametrize("key", KEYS)
+def test_an_unknown_send_survives_a_restart_over_the_same_ledger(key, tmp_path):
+    p, broker, t = rig(key, tmp_path)
+    t.script.orders, t.script.place = p.orders_reply([]), BrokerApiError("the request did not complete: ReadTimeout")
+    with pytest.raises(BrokerApiError):
+        broker.place(ask(None), "ath-0123456789-abcdef")
+    p, again, t2 = rig(key, tmp_path)  # a new process: a new adapter, the same files
+    t2.script.orders, t2.script.place = p.orders_reply([]), p.place_reply()
+    assert list(again.unresolved()) == ["ath-0123456789-abcdef"]
+    with pytest.raises(OutcomeUnknown):
+        again.place(ask(None), "ath-0123456789-abcdef")
+    with pytest.raises(OutcomeUnknown):
+        again.place(ask(None), "ath-0123456789-ghijkl")
+    assert t2.count("place") == 0
+
+
+def test_an_icici_envelope_that_says_status_500_inside_an_http_200_stays_unknown(tmp_path):
+    p, broker, t = rig("icici", tmp_path)
+    t.script.orders, t.script.place = p.orders_reply([]), (200, {"Success": None, "Status": 500, "Error": "internal error"})
+    with pytest.raises(BrokerApiError):
+        broker.place(ask(None), "ath-0123456789-abcdef")
+    assert list(broker.unresolved()) == ["ath-0123456789-abcdef"]
+
+
+SETTLED = [key for key in KEYS if profile_of(key).REFUSAL_SETTLED]
+UNSETTLED = [key for key in KEYS if not profile_of(key).REFUSAL_SETTLED]
+MAPPING = [key for key in KEYS if profile_of(key).MAPS_SYMBOLS]
+
+
+@pytest.mark.parametrize("key", UNSETTLED)
+def test_a_refusal_whose_shape_the_documentation_does_not_settle_stays_unknown(key, tmp_path):
+    """Fails closed on purpose: it is on the owner's list (is an HTTP 200 with status false a definite refusal?). A clear answer is not guessed to be one."""
+    p, broker, t = rig(key, tmp_path)
+    t.script.orders, t.script.place = p.orders_reply([]), [p.refusal_reply("insufficient funds"), p.place_reply()]
+    with pytest.raises(BrokerApiError):
+        broker.place(ask(None), "ath-0123456789-abcdef")
+    assert list(broker.unresolved()) == ["ath-0123456789-abcdef"]
+    with pytest.raises(OutcomeUnknown):
+        broker.place(ask(None), "ath-0123456789-ghijkl")
+    assert t.count("place") == 1
+
+
+@pytest.mark.parametrize("key", SETTLED)
+def test_a_retry_of_a_refused_client_order_id_sends_nothing_and_says_it_was_refused(key, tmp_path):
+    p, broker, t = rig(key, tmp_path)
+    t.script.orders, t.script.place = p.orders_reply([]), [p.refusal_reply("insufficient funds"), p.place_reply()]
+    with pytest.raises(BrokerApiError):
+        broker.place(ask(None), "ath-0123456789-abcdef")
+    with pytest.raises(NotSent, match="already refused") as again:
+        broker.place(ask(None), "ath-0123456789-abcdef")
+    assert not isinstance(again.value, OutcomeUnknown) and "no answer was recorded" not in str(again.value)
+    assert t.count("place") == 1 and broker.unresolved() == {}
+
+
+@pytest.mark.parametrize("key", MAPPING)
+def test_a_symbol_the_adapter_cannot_map_sends_nothing_and_leaves_nothing_unknown(key, tmp_path):
+    from athena.brokers.model import OrderRequest
+
+    p, broker, t = rig(key, tmp_path)
+    t.script.orders, t.script.place = p.orders_reply([]), p.place_reply()
+    with pytest.raises(NotSent):
+        broker.place(OrderRequest("NOSUCH", "BUY", 5, 101.0, "NSE", reason="a contract test"), "ath-0123456789-abcdef")
+    assert t.count("place") == 0 and broker.unresolved() == {}
+    broker.place(ask(None), "ath-0123456789-ghijkl")  # an ordinary order is not blocked by it
+    assert t.count("place") == 1
+
+
+@pytest.mark.parametrize("key", SETTLED)
 def test_a_4xx_refusal_on_place_is_a_refusal_and_nothing_is_left_unknown(key, tmp_path):
     p, broker, t = rig(key, tmp_path)
     t.script.orders, t.script.place = p.orders_reply([]), [p.refusal_reply("insufficient funds"), p.place_reply()]
@@ -223,12 +292,12 @@ def test_cancel_of_an_order_the_broker_does_not_know_sends_nothing(key, tmp_path
     assert t.count("cancel") == 0
 
 
-def _live_desk(broker, tmp_path):
+def _live_desk(broker, tmp_path, human=lambda phrase, summary: True, allow=("SBIN",)):
     clock = Clock()
     quote = lambda symbol, exchange: Price(100.0, 99.9, 100.1, "stream", 0.5)  # noqa: E731
-    limits = safety.Limits(mode="live_delivery", broker=broker.name, allowlist=("SBIN",), daily_loss_enforcement="advisory")
+    limits = safety.Limits(mode="live_delivery", broker=broker.name, allowlist=allow, daily_loss_enforcement="advisory")
     return Desk(broker, limits, quote, AuditLog(tmp_path / "audit.jsonl", clock, key=KEY), safety.Tokens(tmp_path / "tokens.json", clock), clock, tmp_path / "KILL", CHARGES,
-                human=lambda phrase, summary: True, limits_pinned=lambda: True, calendar=TradingCalendar(frozenset()))
+                human=human, limits_pinned=lambda: True, calendar=TradingCalendar(frozenset()))
 
 
 @pytest.mark.parametrize("key", KEYS)
@@ -243,14 +312,44 @@ def test_the_desk_path_preview_confirm_and_cancel_runs_offline_through_each_adap
         return p.orders_reply([])
 
     t.script.funds, t.script.holdings, t.script.orders, t.script.place, t.script.cancel = p.funds_reply(100_000.0), p.holdings_reply(), book, p.place_reply(), p.cancel_reply()
-    desk = _live_desk(broker, tmp_path)
+    asked = []
+    desk = _live_desk(broker, tmp_path, human=lambda phrase, summary: asked.append((phrase, t.count("place"))) or True)
     view = desk.preview(req())
     assert view.ok, view.lines()
     order = desk.confirm(view.token)
     assert (order.order_id, order.status) == (ORDER_ID, "open")
+    assert asked == [("BUY 5 SBIN 101.00", 0)]  # a person was asked once, to type this order, before anything was sent
     assert t.count("place") == 1
     assert desk.cancel(ORDER_ID).status == "cancelled"
     assert t.count("cancel") == 1
     events = [row["event"] for row in desk.audit.rows()]
     assert [e for e in events if e in ("preview", "placing", "placed", "cancelled")] == ["preview", "placing", "placed", "cancelled"]
     assert desk.audit.verify(KEY) == (True, None)
+
+
+@pytest.mark.parametrize("key", KEYS)
+def test_the_desk_stops_after_an_unknown_send_and_a_second_confirm_sends_nothing(key, tmp_path):
+    p, broker, t = rig(key, tmp_path / "broker")
+    t.script.funds, t.script.holdings, t.script.orders = p.funds_reply(100_000.0), p.holdings_reply(), p.orders_reply([])
+    t.script.place = BrokerApiError("the request did not complete: ReadTimeout")
+    desk = _live_desk(broker, tmp_path)
+    with pytest.raises(BrokerError):
+        desk.confirm(desk.preview(req()).token)
+    assert (tmp_path / "SENDING").exists() and t.count("place") == 1  # the marker says the outcome is unknown
+    t.script.place = p.place_reply()
+    again = desk.preview(req())
+    assert not again.ok and any("no unresolved send" in rule for rule, passed, _ in again.findings.items if not passed)
+    with pytest.raises(Refused):
+        desk.confirm(again.token)
+    assert t.count("place") == 1
+
+
+@pytest.mark.parametrize("key", MAPPING)
+def test_the_desk_does_not_block_trading_after_a_symbol_the_adapter_cannot_map(key, tmp_path):
+    p, broker, t = rig(key, tmp_path / "broker")
+    t.script.funds, t.script.holdings, t.script.orders, t.script.place = p.funds_reply(100_000.0), p.holdings_reply(), p.orders_reply([]), p.place_reply()
+    desk = _live_desk(broker, tmp_path, allow=("SBIN", "NOSUCH"))
+    with pytest.raises(BrokerError):
+        desk.confirm(desk.preview(req(symbol="NOSUCH")).token)
+    assert not (tmp_path / "SENDING").exists() and broker.unresolved() == {} and t.count("place") == 0
+    assert desk.confirm(desk.preview(req()).token).order_id == ORDER_ID

@@ -23,7 +23,7 @@ import requests
 
 from athena.brokers.audit import redact
 from athena.brokers.lock import exclusive
-from athena.brokers.model import Funds, Holding, Order, OrderRequest
+from athena.brokers.model import Funds, Holding, Order, OrderError, OrderRequest
 from athena.contracts import AthenaError
 from athena.llm.envfile import DEFAULT_ENV_FILE, read_setting
 
@@ -38,6 +38,13 @@ class BrokerApiError(Exception):
     def __init__(self, message: str, status: int = 0):
         super().__init__(redact(message))
         self.status = status
+
+
+class NotSent(BrokerApiError):
+    """Nothing was sent to the broker's order endpoint (a symbol the adapter cannot map, a refused side or exchange, an instrument file that would not load), or the same client order id was already refused.
+    It is a definite answer, never an unknown outcome: no ledger entry is left behind and nobody needs to look at the broker's order list."""
+
+    nothing_sent = True
 
 
 class OutcomeUnknown(BrokerApiError):
@@ -110,8 +117,13 @@ class LiveBroker(ABC):
     def _orders(self) -> list[Order]:
         """Today's orders, mapped. An order the broker has not filled is `open`; one it rejected is `rejected` with its reason in `message`; `filled_quantity` and `average_price` are the broker's own."""
 
+    def _prepare(self, request: OrderRequest, client_order_id: str) -> Any:
+        """Everything that can fail before an order is sent: the lookups (symbol, instrument, stock code), the refusals of a side, product or exchange the broker does not offer, and the body. Nothing is sent
+        to the order endpoint here, so whatever this raises is a definite "not sent" (`NotSent`; a `BrokerApiError` or `OrderError` raised here is turned into one). Returns what `_place` sends."""
+        return None
+
     @abstractmethod
-    def _place(self, request: OrderRequest, client_order_id: str) -> str:
+    def _place(self, request: OrderRequest, client_order_id: str, prepared: Any) -> str:
         """Send one delivery limit order, carrying `client_order_id` as the broker's tag where it has one. Returns the broker's order id. Raises `BrokerApiError` if the broker refuses it."""
 
     @abstractmethod
@@ -151,13 +163,21 @@ class LiveBroker(ABC):
                     if other.get("state") == "sent" and not other.get("order_id") and other.get("fingerprint") == fingerprint:
                         raise OutcomeUnknown(f"an identical order ({other_id}) was sent to {self.name} and no answer was recorded; look at {self.name}'s own order list, then run python -m athena.brokers resolve {other_id}")
             if entry is not None:
-                if not entry.get("order_id"):
-                    raise OutcomeUnknown(f"an earlier attempt to place {client_order_id} was sent and no answer was recorded; check {self.name}'s own order list before placing again")
-                return self._order_by_id(entry["order_id"], request, client_order_id)
+                if entry.get("order_id"):
+                    return self._order_by_id(entry["order_id"], request, client_order_id)
+                if entry.get("state") in ("refused", "resolved"):  # an answer WAS recorded, and nothing is sent again under this id
+                    raise NotSent(f"{client_order_id} was already {entry['state']} for {self.name}, so nothing was sent again; preview the order again to get a new client order id")
+                raise OutcomeUnknown(f"an earlier attempt to place {client_order_id} was sent and no answer was recorded; check {self.name}'s own order list before placing again")
+            try:
+                prepared = self._prepare(request, client_order_id)  # before the intent is written: a failure here sent nothing and leaves nothing to resolve
+            except NotSent:
+                raise
+            except (BrokerApiError, OrderError) as exc:
+                raise NotSent(str(exc)) from None
             ledger[client_order_id] = {"state": "sent", "order_id": "", "request": request.to_dict(), "fingerprint": fingerprint}
             self._write_ledger(ledger)  # intent first: if the next line never returns, a retry finds this and stops
             try:
-                order_id = self._place(request, client_order_id)
+                order_id = self._place(request, client_order_id, prepared)
             except BrokerApiError as exc:
                 if 400 <= exc.status < 500:  # the broker answered and refused: nothing was placed, so a later identical order is not blocked by this one
                     ledger[client_order_id]["state"] = "refused"

@@ -5,7 +5,7 @@ import pytest
 
 from athena.brokers.live import angelone
 from athena.brokers.live.angelone import AngelOneBroker, cached_scrip_master, parse_time
-from athena.brokers.live.base import BrokerApiError
+from athena.brokers.live.base import BrokerApiError, NotSent
 from athena.brokers.model import OrderRequest
 
 SETTINGS = {"ANGEL_API_KEY": "KEY123", "ANGEL_PUBLIC_IP": "203.0.113.5", "ANGEL_MAC_ADDRESS": "aa:bb:cc:dd:ee:ff"}
@@ -121,15 +121,17 @@ def test_unknown_symbol_or_wrong_series_sends_nothing(tmp_path):
     fake = Fake(placeOrder=ok({"orderid": "7"}))
     b = make(tmp_path, fake)
     for symbol in ("NOSUCH", "ONLYBE"):
-        with pytest.raises(BrokerApiError, match="not in Angel One"):
-            b._place(req(symbol=symbol), "c1")
+        with pytest.raises(NotSent, match="not in Angel One"):
+            b.place(req(symbol=symbol), f"c-{symbol}")
     assert fake.calls == []
+    assert b.unresolved() == {}  # nothing was sent, so nothing is left for a person to resolve
 
 
 def test_place_without_orderid_raises(tmp_path):
     for data in ({"script": "SBIN-EQ"}, None, {"orderid": ""}):
+        b = make(tmp_path, Fake(placeOrder=ok(data)))
         with pytest.raises(BrokerApiError):
-            make(tmp_path, Fake(placeOrder=ok(data)))._place(req(), "c1")
+            b._place(req(), "c1", b._prepare(req(), "c1"))
 
 
 def test_status_false_body_is_an_error_with_the_message(tmp_path):

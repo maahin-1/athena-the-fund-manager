@@ -119,6 +119,8 @@ class Profile:
     NEUTRAL: dict[str, Any] = {}
     TIME = ""  # the broker's text for 10:05 on 26 October 2026, with no time zone
     RAW = {"open": "", "filled": "", "cancelled": "", "rejected": ""}
+    REFUSAL_SETTLED = True  # the broker's documentation says a refusal of an order is an HTTP 4xx answer (False: it does not say, so the adapter fails closed)
+    MAPS_SYMBOLS = False  # the adapter looks the symbol up locally (instrument file, scrip master) before it sends
     FOREIGN: dict[str, Any] = {}  # fields that make a row somebody's own order (intraday, market ...)
     DROP: tuple[str, ...] = ()  # fields a foreign row may lack
 
@@ -175,6 +177,8 @@ class Profile:
 # (SmartApi/smartConnect.py): answers are HTTP 200 {"status": bool, "message", "errorcode", "data"}; order book times carry no zone.
 class AngelOne(Profile):
     key = "angelone"
+    REFUSAL_SETTLED = False
+    MAPS_SYMBOLS = True
     JWT = "jwt-angel-3f9a1c.payload.sig77"
     settings = {"ANGEL_API_KEY": "AKey8821xy", "ANGEL_CLIENT_CODE": "CC77021", "ANGEL_PIN": "7391", "ANGEL_TOTP_SECRET": "JBSWY3DPEHPK3PXP", "ANGEL_PUBLIC_IP": "203.0.113.5", "ANGEL_MAC_ADDRESS": "aa:bb:cc:dd:ee:ff"}
     secrets = ("AKey8821xy", "7391", "JBSWY3DPEHPK3PXP", JWT, "CC77021")
@@ -223,7 +227,9 @@ class AngelOne(Profile):
         return self._ok({"orderid": order_id})
 
     def refusal_reply(self, message="refused"):
-        return 400, {"status": False, "message": message, "errorcode": "AB1010", "data": None}
+        # HTTP 200 with status false, as the adapter's header says SmartAPI answers (https://smartapi.angelone.in/docs could not be read on 2026-12-22; the SDK
+        # https://github.com/angel-one/smartapi-python logs a status-false answer and names no HTTP code; a forum thread shows "success": false for AG8001). NOT settled by documentation.
+        return 200, {"status": False, "message": message, "errorcode": "AB1010", "data": None}
 
     def expired_reply(self, message=None):
         return 200, {"status": False, "message": message or "Invalid Token", "errorcode": "AG8001", "data": None}  # AG8001: invalid token (the code the Athena agent also treats as a refused login)
@@ -390,6 +396,7 @@ class Groww(Profile):
 # answers below are NOT read from a page: only the {Success, Status, Error} envelope is.
 class Icici(Profile):
     key = "icici"
+    MAPS_SYMBOLS = True
     settings = {"ICICI_APP_KEY": "icicikey_55aa", "ICICI_SECRET_KEY": "icicisecret_93bd", "ICICI_SESSION_TOKEN": "c2Vzc2lvbi14eXo="}
     secrets = ("icicikey_55aa", "icicisecret_93bd", "c2Vzc2lvbi14eXo=")
     PLACE_KEYS = frozenset({"stock_code", "exchange_code", "product", "action", "order_type", "quantity", "price", "validity", "user_remark"})
@@ -475,6 +482,7 @@ class Icici(Profile):
 # /error-codes/ (UDAPI100050 invalid token, HTTP 401). The tag limit is 40 characters (UDAPI1119); its character set is an assumption.
 class Upstox(Profile):
     key = "upstox"
+    MAPS_SYMBOLS = True
     settings = {"UPSTOX_ACCESS_TOKEN": "upstox-tok-8c20ab"}
     secrets = ("upstox-tok-8c20ab",)
     PLACE_KEYS = frozenset({"quantity", "product", "validity", "price", "tag", "instrument_token", "order_type", "transaction_type", "disclosed_quantity", "trigger_price", "is_amo", "slice"})

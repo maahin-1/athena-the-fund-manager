@@ -277,8 +277,8 @@ class UpstoxBroker(LiveBroker):
             return client_order_id
         return hashlib.sha256(client_order_id.encode()).hexdigest()[:TAG_MAX]
 
-    def _place(self, request: OrderRequest, client_order_id: str) -> str:
-        body = {
+    def _prepare(self, request: OrderRequest, client_order_id: str) -> dict[str, Any]:
+        return {
             "quantity": request.quantity,
             "product": "D",
             "validity": "DAY",
@@ -292,7 +292,9 @@ class UpstoxBroker(LiveBroker):
             "is_amo": False,
             "slice": False,
         }
-        reply = self._checked(self._call("POST", PLACE_URL, headers=self._headers(body=True), json=body))
+
+    def _place(self, request: OrderRequest, client_order_id: str, prepared: dict[str, Any]) -> str:
+        reply = self._checked(self._call("POST", PLACE_URL, headers=self._headers(body=True), json=prepared))
         ids = (reply.get("data") or {}).get("order_ids") if isinstance(reply.get("data"), dict) else None
         if not isinstance(ids, list) or len(ids) != 1 or not str(ids[0]).strip():
             raise BrokerApiError("upstox accepted the request but did not give exactly one order id; check its order list")

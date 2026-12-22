@@ -134,12 +134,14 @@ class GrowwBroker(LiveBroker):
         )
 
     # --- writes ------------------------------------------------------------------------------------------------------------------------------
-    def _place(self, request: OrderRequest, client_order_id: str) -> str:
-        body = {
+    def _prepare(self, request: OrderRequest, client_order_id: str) -> dict[str, Any]:
+        return {
             "trading_symbol": request.symbol, "quantity": request.quantity, "price": request.limit_price, "validity": "DAY", "exchange": request.exchange,
             "segment": "CASH", "product": "CNC", "order_type": "LIMIT", "transaction_type": request.side, "order_reference_id": reference_id(client_order_id),
         }
-        payload = self._payload("POST", "/v1/order/create", json=body)
+
+    def _place(self, request: OrderRequest, client_order_id: str, prepared: dict[str, Any]) -> str:
+        payload = self._payload("POST", "/v1/order/create", json=prepared)
         order_id = str(payload.get("groww_order_id") or "").strip()
         if not order_id:
             raise BrokerApiError("groww accepted the request but gave no groww_order_id")

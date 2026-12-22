@@ -348,8 +348,8 @@ class IciciBroker(LiveBroker):
                      message=f"icici status: {raw.title()}", placed_at=_placed_at(row.get("order_datetime")))
 
     # --- writes ------------------------------------------------------------------------------------------------------------------------------
-    def _place(self, request: OrderRequest, client_order_id: str) -> str:
-        body = {
+    def _prepare(self, request: OrderRequest, client_order_id: str) -> dict[str, str]:
+        return {
             "stock_code": self._master.stock_code(request.symbol, request.exchange),
             "exchange_code": request.exchange,
             "product": "cash",
@@ -360,7 +360,9 @@ class IciciBroker(LiveBroker):
             "validity": "day",
             "user_remark": remark_for(client_order_id),
         }
-        success = self._breeze("POST", "order", body)
+
+    def _place(self, request: OrderRequest, client_order_id: str, prepared: dict[str, str]) -> str:
+        success = self._breeze("POST", "order", prepared)
         order_id = success.get("order_id") if isinstance(success, dict) else None
         if not isinstance(order_id, (str, int)) or not str(order_id).strip():
             raise BrokerApiError("icici's answer to the order has no order_id")
