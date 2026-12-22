@@ -7,8 +7,9 @@ narrower than the console:
 - In paper mode ``trade_preview`` gives the one-time token, so ``trade_confirm`` can follow. It needs the
   dashboard on port 8700, the only source of a live price, and says so, with the command that starts it,
   when the dashboard is not running.
-- In live mode the token is never returned and ``trade_confirm`` refuses without building a
-  desk or logging in to a broker: a real order is typed back at a console by a person.
+- In live mode the token is never returned and ``trade_confirm`` and ``trade_cancel`` refuse without building a
+  desk or logging in to a broker: a real order is typed back at a console by a person, and a person cancels it there
+  (``trade_kill`` alone still reaches real orders).
 - ``brokers_portfolio`` reads the configured broker with ``funds()`` and ``holdings()`` only, builds no desk and can place nothing.
 - Nothing here resumes trading, pins the limits file, resolves an unknown send or settles.
   Those stay at the console.
@@ -38,6 +39,8 @@ PAPER_MODE = "paper"
 # What a person really does: the desk shows the token only to the person who ran the preview, so the preview is run again at the console.
 CONFIRM_AT_CONSOLE = "a person runs python -m athena.brokers preview SYMBOL SIDE QTY PRICE --reason ... at a console and confirms there"
 REAL_ORDERS_AT_CONSOLE = "real orders are confirmed by a person at a console"
+CANCEL_AT_CONSOLE_HINT = "a person runs python -m athena.brokers cancel ORDER_ID at a console, or trade_kill switches trading off and cancels every open order"
+REAL_ORDERS_AT_CONSOLE_CANCEL = "real orders are cancelled by a person at a console"
 TOKEN_MAX = 200
 ORDER_ID_MAX = 100
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -418,7 +421,14 @@ def _orders(args: dict) -> dict:
 
 def _cancel(args: dict) -> dict:
     order_id = _text(args, "order_id", ORDER_ID_MAX)
-    desk, _broker = _desk()
+    if _limits().mode == LIVE_MODE:  # decided before a desk exists, so no broker is built or logged in to
+        return fail(REAL_ORDERS_AT_CONSOLE_CANCEL, CANCEL_AT_CONSOLE_HINT)
+    desk, broker = _desk()
+    # as in `_confirm`: closed unless both the desk and the broker say paper outright
+    paper_desk = getattr(getattr(desk, "limits", None), "mode", None) == PAPER_MODE
+    paper_broker = getattr(broker, "live", None) is False
+    if not (paper_desk and paper_broker):
+        return fail(REAL_ORDERS_AT_CONSOLE_CANCEL, CANCEL_AT_CONSOLE_HINT)
     return ok(desk.cancel(order_id).to_dict())
 
 
@@ -527,7 +537,7 @@ register(
 register(
     Tool(
         name="trade_cancel",
-        summary="Cancel one open order",
+        summary="Cancel one open paper order (in live mode a person cancels at a console; trade_kill is always available)",
         params=(Param("order_id", str, "the order id, from `athena trade orders`"),),
         run=_guarded(_cancel),
         read_only=False,

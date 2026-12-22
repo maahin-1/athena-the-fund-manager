@@ -45,7 +45,7 @@ Every answer is one JSON object: `{ok, data, as_of}` when it worked (with a `dis
 | `strategies_save` | Save a strategy under a name in the dashboard's saved strategies (checked by the backtest engine first), so that backtest can run it by name and the panel can open it | changes state |
 | `tools` | List every tool: its name, what it does, whether it only reads and whether it calls a model | read-only |
 | `trade_book` | Funds and holdings at the broker in use | read-only |
-| `trade_cancel` | Cancel one open order | changes state |
+| `trade_cancel` | Cancel one open paper order (in live mode a person cancels at a console; trade_kill is always available) | changes state |
 | `trade_confirm` | Send the previewed order with its token (paper only; a real order is confirmed by a person at a console) | changes state |
 | `trade_kill` | Kill switch: switch trading off and cancel open orders; always safe | changes state |
 | `trade_orders` | The orders the broker in use knows | read-only |
@@ -157,7 +157,7 @@ An agent with no MCP support can run `athena <command>` in a shell instead.
 ## Safety rules
 
 - Paper mode is the default. `trade_preview` and `trade_confirm` work on the paper desk.
-- No agent sends a real order. Real orders need live mode set by a person, a pinned limits file and the order typed back at a console by that person. In live mode `trade_preview` returns no token and `trade_confirm` refuses.
+- No agent sends a real order. Real orders need live mode set by a person, a pinned limits file and the order typed back at a console by that person. In live mode `trade_preview` returns no token, and `trade_confirm` and `trade_cancel` refuse: a person confirms or cancels at a console (`python -m athena.brokers cancel ORDER_ID`).
 - `trade_kill` is always safe: it switches trading off and cancels open orders. If the order desk cannot be built (a broken limits file, a broker that will not log in) it still writes the kill switch and says that the open orders were not cancelled, so cancel them at the broker. In live mode the cancels reach real orders.
 - MCP calls run one at a time, so `trade_kill` waits behind a running `backtest` or `analyse`. For an urgent stop use `python -m athena.brokers kill` at a console.
 - The `athena` command and the MCP server move to the repository root when they start, because every store is a path relative to it; a relative `--strategy` path is read as typed.
