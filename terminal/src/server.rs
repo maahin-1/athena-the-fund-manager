@@ -1272,6 +1272,59 @@ async fn api_setup(State(state): State<AppState>) -> Response {
     }
 }
 
+/// The answer to a refused or unavailable jobs operation. `bad` is the status for the helper's own refusal: 502 for a read, 400 for a change the caller asked for. A request that was sent and
+/// whose answer was lost says `may_have_run`: the switch may be changed, or the job started.
+fn jobs_fault(fault: crate::models::Fault, bad: StatusCode) -> Response {
+    use crate::models::Fault;
+    match fault {
+        Fault::Refused { error, hint } => (bad, Json(serde_json::json!({"error": error, "hint": hint}))).into_response(),
+        Fault::Store { error, hint } => models_store_fault(error, hint),
+        Fault::Unavailable(reason) => (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error": "the jobs could not be reached now", "reason": reason, "may_have_run": reason == "may_have_run"}))).into_response(),
+    }
+}
+
+/// The jobs panel's one view: every job's switch, gap, last run and last error, the supervisor, the schedule and the last checks.
+async fn jobs_table(State(state): State<AppState>) -> Response {
+    match state.models.ask(HelperOp::JobsView, Vec::new()).await {
+        Ok(data) => Json(data).into_response(),
+        Err(fault) => jobs_fault(fault, StatusCode::BAD_GATEWAY),
+    }
+}
+
+/// `table` is not a job: this keeps a change addressed to it a plain refusal (the static route above is the one that serves the view).
+async fn jobs_table_put() -> Response {
+    chat_error(StatusCode::BAD_REQUEST, "unknown job")
+}
+
+async fn jobs_put(State(state): State<AppState>, Path(name): Path<String>, body: Bytes) -> Response {
+    if !crate::jobs::job_ok(&name) {
+        return chat_error(StatusCode::BAD_REQUEST, "unknown job");
+    }
+    let args = match crate::jobs::jobs_set_args(&name, &body) {
+        Ok(args) => args,
+        Err(error) => return chat_error(StatusCode::BAD_REQUEST, error),
+    };
+    match state.models.ask(HelperOp::JobsSet, args).await {
+        Ok(data) => Json(data).into_response(),
+        Err(fault) => jobs_fault(fault, StatusCode::BAD_REQUEST),
+    }
+}
+
+async fn jobs_run_post(State(state): State<AppState>, Path(name): Path<String>) -> Response {
+    if !crate::jobs::job_ok(&name) {
+        return chat_error(StatusCode::BAD_REQUEST, "unknown job");
+    }
+    match state.models.ask(HelperOp::JobsRun, vec![format!("name={name}")]).await {
+        Ok(data) if data["started"] == true => (StatusCode::ACCEPTED, Json(serde_json::json!({"started": true, "pid": data["pid"]}))).into_response(),
+        Ok(data) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": data["refused"], "lock": data["lock"], "holder_pid": data["holder_pid"], "holder_job": data["holder_job"]})),
+        )
+            .into_response(),
+        Err(fault) => jobs_fault(fault, StatusCode::BAD_REQUEST),
+    }
+}
+
 async fn ws_upgrade(State(state): State<AppState>, upgrade: WebSocketUpgrade) -> Response {
     upgrade.on_upgrade(move |socket| client_loop(socket, state))
 }
@@ -1392,6 +1445,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/models/settings", axum::routing::put(models_settings_put).layer(axum::extract::DefaultBodyLimit::max(SETTINGS_BODY_MAX)))
         .route("/api/models/check", get(models_check_get).post(models_check_post).layer(axum::extract::DefaultBodyLimit::max(SETTINGS_BODY_MAX)))
         .route("/api/setup", get(api_setup))
+        .route("/api/jobs/table", get(jobs_table).put(jobs_table_put))
+        .route("/api/jobs/:name", axum::routing::put(jobs_put).layer(axum::extract::DefaultBodyLimit::max(SETTINGS_BODY_MAX)))
+        .route("/api/jobs/:name/run", axum::routing::post(jobs_run_post).layer(axum::extract::DefaultBodyLimit::max(1024)))
         .route("/api/chat", axum::routing::post(chat_post).layer(axum::extract::DefaultBodyLimit::max(CHAT_BODY_MAX)))
         .route("/api/chat/job", get(chat_job_status))
         .route("/api/chat/confirm", axum::routing::post(chat_confirm).layer(axum::extract::DefaultBodyLimit::max(SETTINGS_BODY_MAX)))
@@ -2580,6 +2636,112 @@ for line in sys.stdin:
         stop.cancel();
     }
 
+    // ---- the jobs routes: the view, a switch or a gap, run now. Names and bodies are checked here against fixed lists; the helper does the work ----
+    fn good_jobs(op: HelperOp) -> HelperResult {
+        envelope(match op {
+            HelperOp::JobsView => r#"{"ok":true,"data":{"supervisor":[{"name":"prices"}]}}"#,
+            HelperOp::JobsSet => r#"{"ok":true,"data":{"job":{"name":"prices","enabled":false}}}"#,
+            _ => r#"{"ok":true,"data":{"started":true,"job":"prices","pid":77}}"#,
+        })
+    }
+
+    #[tokio::test]
+    async fn jobs_routes_need_the_launch_token() {
+        let (port, _state, stop, asked) = start_models(good_jobs).await;
+        let plain = reqwest::Client::new();
+        let base = format!("http://127.0.0.1:{port}");
+        assert_eq!(plain.get(format!("{base}/api/jobs/table")).send().await.unwrap().status(), 403);
+        assert_eq!(plain.put(format!("{base}/api/jobs/prices")).json(&serde_json::json!({"enabled": false})).send().await.unwrap().status(), 403);
+        assert_eq!(plain.post(format!("{base}/api/jobs/prices/run")).send().await.unwrap().status(), 403);
+        assert_eq!(asked.lock().unwrap().len(), 0);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_bad_job_name_or_body_never_reaches_the_helper() {
+        let (port, _state, stop, asked) = start_models(good_jobs).await;
+        for name in ["nope", "PRICES", "prices%2Frun", "..%2Fx", "prices%20", "x".repeat(300).as_str()] {
+            let r = page_request(port, Method::PUT, &format!("/api/jobs/{name}")).json(&serde_json::json!({"enabled": false})).send().await.unwrap();
+            assert_eq!(r.status(), 400, "PUT {name}");
+            assert_eq!(page_request(port, Method::POST, &format!("/api/jobs/{name}/run")).send().await.unwrap().status(), 400, "POST {name}");
+        }
+        for body in ["{}", r#"{"enabled":"no"}"#, r#"{"every_hours":0.1}"#, r#"{"every_hours":1e9}"#, r#"{"enabled":true,"x":1}"#, "not json", "[]"] {
+            let r = page_request(port, Method::PUT, "/api/jobs/prices").header("content-type", "application/json").body(body.to_string()).send().await.unwrap();
+            assert_eq!(r.status(), 400, "{body}");
+            assert!(r.json::<serde_json::Value>().await.unwrap()["error"].is_string());
+        }
+        assert_eq!(page_request(port, Method::PUT, "/api/jobs/prices").json(&serde_json::json!({"pad": "x".repeat(9000)})).send().await.unwrap().status(), 413);
+        assert_eq!(asked.lock().unwrap().len(), 0);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn put_job_sends_name_value_words_and_answers_with_the_row() {
+        let (port, _state, stop, asked) = start_models(good_jobs).await;
+        let r = page_request(port, Method::PUT, "/api/jobs/prices").json(&serde_json::json!({"enabled": false, "every_hours": 24})).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.json::<serde_json::Value>().await.unwrap(), serde_json::json!({"job": {"name": "prices", "enabled": false}}));
+        assert_eq!(*asked.lock().unwrap(), vec![(HelperOp::JobsSet, vec!["name=prices".to_string(), "enabled=false".into(), "every_hours=24".into()])]);
+        stop.cancel();
+        // the helper's own refusal is a 400, a fault of the store a 500, a lost answer a 503 that says the switch may have changed
+        let (port, _state, stop, _asked) = start_models(|_| envelope(r#"{"ok":false,"error":"/x/jobs.json is not a jobs file","hint":"fix it"}"#)).await;
+        let r = page_request(port, Method::PUT, "/api/jobs/prices").json(&serde_json::json!({"enabled": false})).send().await.unwrap();
+        assert_eq!((r.status().as_u16(), r.json::<serde_json::Value>().await.unwrap()), (400, serde_json::json!({"error": "/x/jobs.json is not a jobs file", "hint": "fix it"})));
+        stop.cancel();
+        let (port, _state, stop, _asked) = start_models(|_| envelope(r#"{"ok":false,"error":"the jobs file could not be changed","hint":"check .athena","fault":"store"}"#)).await;
+        assert_eq!(page_request(port, Method::PUT, "/api/jobs/prices").json(&serde_json::json!({"enabled": false})).send().await.unwrap().status(), 500);
+        stop.cancel();
+        let (port, _state, stop, _asked) = start_models(|_| HelperResult::Failed("no_answer")).await;
+        let r = page_request(port, Method::PUT, "/api/jobs/prices").json(&serde_json::json!({"enabled": false})).send().await.unwrap();
+        assert_eq!(r.status(), 503);
+        let body = r.json::<serde_json::Value>().await.unwrap();
+        assert_eq!((body["reason"].clone(), body["may_have_run"].clone()), (serde_json::json!("may_have_run"), serde_json::json!(true)));
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn run_now_is_202_started_409_with_the_holder_and_503_may_have_run() {
+        let (port, _state, stop, asked) = start_models(good_jobs).await;
+        let r = page_request(port, Method::POST, "/api/jobs/prices/run").send().await.unwrap();
+        assert_eq!(r.status(), 202);
+        assert_eq!(r.json::<serde_json::Value>().await.unwrap(), serde_json::json!({"started": true, "pid": 77}));
+        assert_eq!(*asked.lock().unwrap(), vec![(HelperOp::JobsRun, vec!["name=prices".to_string()])]);
+        stop.cancel();
+        let refused = r#"{"ok":true,"data":{"started":false,"refused":"nse is held by pid 5 (derivs)","lock":"nse","holder_pid":5,"holder_job":"derivs"}}"#;
+        let (port, _state, stop, _asked) = start_models(|_| envelope(r#"{"ok":true,"data":{"started":false,"refused":"nse is held by pid 5 (derivs)","lock":"nse","holder_pid":5,"holder_job":"derivs"}}"#)).await;
+        let r = page_request(port, Method::POST, "/api/jobs/prices/run").send().await.unwrap();
+        assert_eq!(r.status(), 409, "{refused}");
+        assert_eq!(r.json::<serde_json::Value>().await.unwrap(), serde_json::json!({"error": "nse is held by pid 5 (derivs)", "lock": "nse", "holder_pid": 5, "holder_job": "derivs"}));
+        stop.cancel();
+        let (port, _state, stop, _asked) = start_models(|_| HelperResult::Failed("no_answer")).await;
+        let r = page_request(port, Method::POST, "/api/jobs/prices/run").send().await.unwrap();
+        assert_eq!(r.status(), 503);
+        let body = r.json::<serde_json::Value>().await.unwrap();
+        assert_eq!((body["reason"].clone(), body["may_have_run"].clone()), (serde_json::json!("may_have_run"), serde_json::json!(true)), "the job may have started");
+        stop.cancel();
+        let (port, _state, stop, _asked) = start_models(|_| HelperResult::Failed("start_failed")).await;
+        let r = page_request(port, Method::POST, "/api/jobs/prices/run").send().await.unwrap();
+        assert_eq!(r.status(), 503);
+        assert_eq!(r.json::<serde_json::Value>().await.unwrap()["may_have_run"], false, "a helper that never started cannot have started the job");
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn the_jobs_table_is_not_taken_for_a_job_named_table() {
+        let (port, _state, stop, asked) = start_models(good_jobs).await;
+        let r = page_request(port, Method::GET, "/api/jobs/table").send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.json::<serde_json::Value>().await.unwrap(), serde_json::json!({"supervisor": [{"name": "prices"}]}));
+        let put = page_request(port, Method::PUT, "/api/jobs/table").json(&serde_json::json!({"enabled": false})).send().await.unwrap();
+        assert_eq!(put.status(), 400);
+        assert_eq!(put.json::<serde_json::Value>().await.unwrap(), serde_json::json!({"error": "unknown job"}));
+        assert_eq!(*asked.lock().unwrap(), vec![(HelperOp::JobsView, vec![])], "only the view reached the helper");
+        stop.cancel();
+        let (port, _state, stop, _asked) = start_models(|_| envelope(r#"{"ok":false,"error":"no such tool","hint":"x"}"#)).await;
+        assert_eq!(page_request(port, Method::GET, "/api/jobs/table").send().await.unwrap().status(), 502);
+        stop.cancel();
+    }
+
     // ---- which routes need the launch token ----
     /// Every `/api/` route of the router, with a concrete path for it and whether reading it is public. A new route must be added here on purpose.
     const ROUTES: &[(&str, &str, bool)] = &[
@@ -2624,6 +2786,9 @@ for line in sys.stdin:
         ("/api/models/settings", "/api/models/settings", false),
         ("/api/models/check", "/api/models/check", false),
         ("/api/setup", "/api/setup", false),
+        ("/api/jobs/table", "/api/jobs/table", false),
+        ("/api/jobs/:name", "/api/jobs/prices", false),
+        ("/api/jobs/:name/run", "/api/jobs/prices/run", false),
         ("/api/chat", "/api/chat", false),
         ("/api/chat/job", "/api/chat/job", false),
         ("/api/chat/confirm", "/api/chat/confirm", false),
