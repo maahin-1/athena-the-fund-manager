@@ -52,6 +52,7 @@ ORDERS_URL = f"{API}/v2/order/retrieve-all"
 PLACE_URL = f"{HFT_API}/v3/order/place"
 CANCEL_URL = f"{HFT_API}/v3/order/cancel"
 INSTRUMENTS_URL = "https://assets.upstox.com/market-quote/instruments/exchange/{exchange}.json.gz"
+TOKEN_HELP = "the Upstox access token expired or is invalid (it lasts until 03:30 the next morning); log in again (authorize_url, then exchange_auth_code) and put the new token in UPSTOX_ACCESS_TOKEN"
 TAG_MAX = 40  # documented: a longer tag is refused with UDAPI1119
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -153,6 +154,14 @@ class UpstoxBroker(LiveBroker):
         self._cache_dir = Path(ledger_dir)
 
     # --- plumbing ----------------------------------------------------------------------------------------------------------------------------
+    def _call(self, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return super()._call(*args, **kwargs)
+        except BrokerApiError as exc:
+            if exc.status == 401:  # UDAPI100050, an invalid token, comes with HTTP 401
+                raise BrokerApiError(f"upstox answered HTTP 401: {TOKEN_HELP}", 401) from None
+            raise
+
     def _headers(self, body: bool = False) -> dict[str, str]:
         headers = {"Accept": "application/json", "Authorization": f"Bearer {self.settings['UPSTOX_ACCESS_TOKEN'].strip()}"}
         if body:

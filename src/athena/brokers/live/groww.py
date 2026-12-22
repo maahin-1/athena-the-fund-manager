@@ -27,6 +27,7 @@ from athena.brokers.model import Funds, Holding, Order, OrderRequest
 BASE_URL = "https://api.groww.in"
 IST = timezone(timedelta(hours=5, minutes=30))
 PAGE_SIZE = 100
+TOKEN_HELP = "the Groww access token expired or is invalid (it expires every day at 6:00 AM); put a new one in GROWW_ACCESS_TOKEN (see docs/brokers/groww.md)"
 
 # Groww status -> Athena status. A status not listed here is an error, never a guess.
 STATUS_MAP = {
@@ -60,7 +61,12 @@ class GrowwBroker(LiveBroker):
         return headers
 
     def _payload(self, method: str, path: str, params: dict[str, Any] | None = None, json: Any = None) -> dict[str, Any]:  # noqa: A002
-        body = self._call(method, BASE_URL + path, headers=self._headers(json is not None), params=params, json=json)
+        try:
+            body = self._call(method, BASE_URL + path, headers=self._headers(json is not None), params=params, json=json)
+        except BrokerApiError as exc:
+            if exc.status in (401, 403):
+                raise BrokerApiError(f"groww answered HTTP {exc.status}: {TOKEN_HELP}", exc.status) from None
+            raise
         if not isinstance(body, dict) or body.get("status") != "SUCCESS" or not isinstance(body.get("payload"), dict):
             raise BrokerApiError(f"groww answered without a SUCCESS payload: {str(body)[:300]}")
         return body["payload"]

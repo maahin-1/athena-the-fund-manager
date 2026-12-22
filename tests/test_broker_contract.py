@@ -25,9 +25,7 @@ KEY = b"k" * 32
 IST_OFFSET = timedelta(hours=5, minutes=30)
 
 # (test name, adapter key) -> finding number. Each is a defect found by this suite; Task 6 fixes it and removes the entry.
-FINDINGS: dict[tuple[str, str], int] = {
-    **{("test_an_expired_token_or_session_says_so_and_names_the_daily_step", key): 1 for key in ("angelone", "groww", "upstox")},
-}
+FINDINGS: dict[tuple[str, str], int] = {}
 
 
 @pytest.fixture(autouse=True)

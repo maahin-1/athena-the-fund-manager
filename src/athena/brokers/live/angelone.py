@@ -46,6 +46,8 @@ PATH_CANCEL = "/rest/secure/angelbroking/order/v1/cancelOrder"
 MASTER_URL = "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
 MASTER_CACHE = Path(".athena") / "broker" / "angelone-scrip-master.json"
 IST = timezone(timedelta(hours=5, minutes=30))
+TOKEN_HELP = "the session token expired or is invalid (it lapses every day): the login is made again by python -m athena.brokers check --broker angelone, with the settings ANGEL_PIN and ANGEL_TOTP_SECRET current"
+_TOKEN_REFUSED = re.compile(r"AG800\d", re.IGNORECASE)  # the invalid-token codes (as the agent's own login check reads them)
 TAG_LIMIT = 20  # Angel rejects an ordertag longer than this
 SUFFIXES = SERIES_SUFFIXES
 _MONTHS = {m: i for i, m in enumerate(("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"), 1)}
@@ -164,7 +166,10 @@ class AngelOneBroker(LiveBroker):
         if not isinstance(reply, Mapping):
             raise BrokerApiError(f"angelone answered something that is not a JSON object: {json_text(reply)}")
         if reply.get("status") is not True:
-            raise BrokerApiError(f"angelone refused: {reply.get('message') or 'no reason given'} (errorcode {reply.get('errorcode') or 'none'})")
+            text = f"angelone refused: {reply.get('message') or 'no reason given'} (errorcode {reply.get('errorcode') or 'none'})"
+            if _TOKEN_REFUSED.search(str(reply.get("errorcode") or "")):
+                text += f"; {TOKEN_HELP}"
+            raise BrokerApiError(text)
         return reply.get("data")
 
     # --- funds, holdings, orders ------------------------------------------------------------------------------------------------------------
