@@ -30,7 +30,7 @@ class Fake(LiveBroker):
             raise BrokerApiError("HTTP 429", 429)
         return list(self.book)
 
-    def _place(self, request, client_order_id):
+    def _place(self, request, client_order_id, prepared=None):
         if self.fail_send:
             raise self.fail_send
         self.sent.append(client_order_id)
