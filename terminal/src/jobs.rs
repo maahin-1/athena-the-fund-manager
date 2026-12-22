@@ -1,5 +1,5 @@
 //! The background data jobs. The terminal starts one Python supervisor (`athena.ops.supervisor`) when it starts; that supervisor runs the data jobs when they are due, one at a time, and ends when
-//! this process does (it is given our pid). Nothing is registered with the operating system. `/api/jobs` shows what the supervisor and the jobs have written to their status files.
+//! this process does (it is given our pid). Nothing is registered with the operating system unless a person asks for it (`athena jobs schedule on`, which runs the same supervisor once from the system's scheduler). `/api/jobs` shows what the supervisor and the jobs have written to their status files.
 
 use std::path::Path;
 use std::process::{Command, Stdio};

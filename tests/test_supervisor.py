@@ -828,8 +828,8 @@ class FakeJob:
 class FakeSupervisor:
     ran = []
 
-    def __init__(self, parent_pid=0, by="supervisor"):
-        self.parent_pid, self.by = parent_pid, by
+    def __init__(self, parent_pid=0, by="supervisor", deadline=None):
+        self.parent_pid, self.by, self.deadline = parent_pid, by, deadline
 
     def run(self, once=False):
         FakeSupervisor.ran.append((self.parent_pid, self.by, once))
@@ -1097,3 +1097,39 @@ def test_every_budget_is_below_its_tasks_time_limit():
             budget = float(task.argv[task.argv.index("--budget-minutes") + 1])
             assert budget <= task.max_hours * 60 - 30, task.name
     assert budgeted >= 1 and next(t for t in sup.TASKS if t.name == "prices").argv == ("athena.warehouse.build", "--budget-minutes", "150")
+
+
+def test_a_scheduled_run_ends_a_job_still_running_at_its_deadline_and_stops(tmp_path):
+    child = Stubborn(lock_file(tmp_path), dies_on="terminate")
+    ticks = iter([0.0, 10.0, 82_000.0])  # started, one look, then past the deadline but not past the job's own 24 hours
+    task = Task("w", ("x",), 6, ("writer:warehouse.duckdb",), 24)  # a job that may run a whole day
+    later = Task("later", ("y",), 6)
+    ran = []
+
+    def spawn(t):
+        ran.append(t.name)
+        return child
+
+    s = Supervisor([task, later], parent_pid=1, state_path=tmp_path / "s.json", config_path=tmp_path / "jobs.json", spawn=spawn, clock=lambda: NOW, sleep=lambda _s: None,
+                   alive=lambda pid: True, status_dir=tmp_path / "status", lock_dir=tmp_path / "locks", log_dir=tmp_path / "logs", monotonic=lambda: next(ticks, 99_999.0), deadline=81_000.0)
+    s._snapshot = lambda: None
+    s.run(once=True)
+    assert ran == ["w"]  # the second job is never started: the run is over
+    assert child.calls == ["terminate", f"wait({sup.TERMINATE_WAIT})"] and all(child.held_during)  # ended the usual way, its writer lock held until it was gone
+    row = state_row(tmp_path)
+    assert row["last_exit"] == 124 and row["last_reason"] == "deadline" and "running" not in row and "scheduled run" in row["last_error"]
+    assert not lock_file(tmp_path).exists()
+
+
+def test_a_scheduled_main_run_gets_a_deadline_and_a_dashboard_one_does_not(fake_main, monkeypatch):
+    seen = []
+
+    class Recording(FakeSupervisor):
+        def __init__(self, parent_pid=0, by="supervisor", deadline=None):
+            super().__init__(parent_pid, by, deadline)
+            seen.append((by, deadline))
+
+    monkeypatch.setattr(sup, "Supervisor", Recording)
+    monkeypatch.setattr(sup.time, "monotonic", lambda: 1000.0)
+    assert sup.main(["--once"]) == 0 and sup.main(["--parent-pid", "5"]) == 0
+    assert seen == [("schedule", 1000.0 + 22.5 * 3600), ("supervisor", None)]

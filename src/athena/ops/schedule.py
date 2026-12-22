@@ -4,7 +4,7 @@ The task runs `python -m athena.ops.supervisor --once` in the repository root (w
 stops; if the dashboard's own supervisor is running, the scheduled one gives up at once (see `athena.ops.supervisor`), and if a scheduled run is going when the dashboard opens, the dashboard's
 supervisor waits for it. No job runs twice at once either way: every run takes its `job:<name>` lock.
 
-TIMES are local times. 20:30 comes after the exchange's end-of-day files are out (19:00 IST, `athena.warehouse.ingest.READY_HOUR`), so the evening run loads the day that has just closed. 08:00
+TIMES are local times, and the reasoning assumes the computer is on India time (IST) or west of it. 20:30 comes after the exchange's end-of-day files are out (19:00 IST, `athena.warehouse.ingest.READY_HOUR`), so the evening run loads the day that has just closed. 08:00
 catches what the overnight feeds brought and retries what the evening run left (a refused or stalled job is tried again the next time).
 
 The task's name carries a short hash of the checkout's folder, so two checkouts get two tasks and `off` removes only this checkout's. Windows uses Task Scheduler (`schtasks`, an XML definition
@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -52,6 +53,19 @@ def program(python: str) -> str:
     return python
 
 
+UNSAFE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")  # control characters (a line break, a carriage return, NUL, ...): in a crontab they end the line or the entry, in the XML they are not allowed
+
+
+class UnsafePath(ValueError):
+    """The folder or the Python path holds a control character, so no scheduler entry can carry it safely."""
+
+
+def check_paths(root: Path, python: str) -> None:
+    for what, text in (("the folder", str(root)), ("the Python path", python)):
+        if UNSAFE.search(text):
+            raise UnsafePath(f"{what} contains a line break or another control character; the scheduler cannot run it safely")
+
+
 def _tag(name: str) -> str:
     return f"{{{NAMESPACE}}}{name}"
 
@@ -59,6 +73,8 @@ def _tag(name: str) -> str:
 def windows_task_xml(root: Path, python: str, times: tuple[str, ...] = TIMES) -> str:
     """The Task Scheduler 1.2 definition: one daily trigger per time, run as the signed-in user (`InteractiveToken`, no password stored), started late if the computer was off
     (`StartWhenAvailable`), never twice at once (`IgnoreNew`), at most 23 hours."""
+    check_paths(root, python)
+    root = Path(root).resolve()
     ET.register_namespace("", NAMESPACE)
     task = ET.Element(_tag("Task"), {"version": "1.2"})
     triggers = ET.SubElement(task, _tag("Triggers"))
@@ -89,20 +105,32 @@ def _quote(text: str) -> str:
 
 
 def cron_lines(root: Path, python: str, times: tuple[str, ...] = TIMES) -> list[str]:
-    """One cron line per time, each ending in this checkout's marker comment."""
+    """One cron line per time, each ending in this checkout's marker comment. A path with a line break or another control character is refused (`UnsafePath`): cron reads the file line
+    by line, so it would start a new entry. A `%` is escaped as `\\%`, since cron turns an unescaped one into a line break."""
+    check_paths(root, python)
+    root = Path(root).resolve()
     lines = []
     for text in times:
         hour, minute = text.split(":")
-        lines.append(f"{int(minute)} {int(hour)} * * * cd {_quote(str(root))} && {_quote(python)} {ARGUMENTS} >/dev/null 2>&1 {MARKER} {_digest(root)}")
+        lines.append(f"{int(minute)} {int(hour)} * * * cd {_quote(str(root)).replace("%", "\\%")} && {_quote(python).replace("%", "\\%")} {ARGUMENTS} >/dev/null 2>&1 {MARKER} {_digest(root)}")
     return lines
 
 
 def _run(argv: list[str], input: str | None = None) -> subprocess.CompletedProcess:  # noqa: A002
     """The only call of `schtasks` and `crontab`: no shell, a 30 second limit. Tests replace it; the test suite's guard makes it fail if one forgets to."""
-    return subprocess.run(argv, input=input, capture_output=True, text=True, timeout=TIMEOUT_SECONDS, shell=False, check=False)
+    extra: dict[str, Any] = {"encoding": "oem", "creationflags": 0x08000000} if _windows() else {}  # the console's own code page; no console window flashing up
+    return subprocess.run(argv, input=input, capture_output=True, text=True, errors="replace", timeout=TIMEOUT_SECONDS, shell=False, check=False, **extra)
 
 
-def _result(root: Path, registered: bool, times: tuple[str, ...], command: str, problem: str = "") -> dict[str, Any]:
+def _call(argv: list[str], input: str | None = None) -> subprocess.CompletedProcess:  # noqa: A002
+    """`_run`, but a program that is missing or does not answer in time is a result (exit 127 with the reason), not an exception."""
+    try:
+        return _run(argv, input=input)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return subprocess.CompletedProcess(argv, 127, "", f"could not be run: {type(exc).__name__}")
+
+
+def _result(root: Path, registered: bool | None, times: tuple[str, ...], command: str, problem: str = "") -> dict[str, Any]:
     return {"registered": registered, "name": task_name(root), "times": list(times) if registered else [], "command": command if registered else "",
             "platform": "windows" if _windows() else "cron", "problem": problem}
 
@@ -127,12 +155,12 @@ def _times_of_xml(text: str) -> tuple[list[str], str]:
 
 
 def _windows_call(args: list[str]) -> subprocess.CompletedProcess:
-    return _run(["schtasks", *args])
+    return _call(["schtasks", *args])
 
 
 def _cron_table() -> tuple[list[str], str]:
     """`(lines of the user's crontab, a problem text)`. No table yet is an empty one, not an error."""
-    done = _run(["crontab", "-l"])
+    done = _call(["crontab", "-l"])
     if done.returncode == 0:
         return (done.stdout or "").splitlines(), ""
     if _missing(done):
@@ -147,6 +175,11 @@ def _mine(line: str, root: Path) -> bool:
 def enable(root: Path, python: str = sys.executable) -> dict[str, Any]:
     """Register this checkout's task. Returns `{"registered", "name", "times", "command", "platform", "problem"}`."""
     command = f"{program(python)} {ARGUMENTS}"
+    try:
+        check_paths(root, python)  # before anything is run
+    except UnsafePath as exc:
+        return _result(root, False, TIMES, command, str(exc))
+    root = Path(root).resolve()
     if _windows():
         handle, name = tempfile.mkstemp(suffix=".xml", prefix="athena-jobs-")
         os.close(handle)
@@ -160,29 +193,31 @@ def enable(root: Path, python: str = sys.executable) -> dict[str, Any]:
     if problem:
         return _result(root, False, TIMES, command, problem)
     table = "\n".join([*(line for line in kept if not _mine(line, root)), *cron_lines(root, python)]) + "\n"
-    done = _run(["crontab", "-"], input=table)
+    done = _call(["crontab", "-"], input=table)
     return _result(root, done.returncode == 0, TIMES, command, "" if done.returncode == 0 else _failure("crontab", done))
 
 
 def disable(root: Path) -> dict[str, Any]:
     """Remove this checkout's task and only it. A task that is not there is already off."""
+    root = Path(root).resolve()
     if _windows():
         done = _windows_call(["/Delete", "/TN", task_name(root), "/F"])
         problem = "" if done.returncode == 0 or _missing(done) else _failure("schtasks", done)
-        return _result(root, bool(problem), TIMES, "", problem)
+        return _result(root, None if problem else False, TIMES, "", problem)  # None: not known
     kept, problem = _cron_table()
     if problem:
-        return _result(root, False, TIMES, "", problem)
+        return _result(root, None, TIMES, "", problem)
     remaining = [line for line in kept if not _mine(line, root)]
     if len(remaining) != len(kept):
-        done = _run(["crontab", "-"], input="\n".join(remaining) + ("\n" if remaining else ""))
+        done = _call(["crontab", "-"], input="\n".join(remaining) + ("\n" if remaining else ""))
         if done.returncode != 0:
-            return _result(root, True, TIMES, "", _failure("crontab", done))
+            return _result(root, None, TIMES, "", _failure("crontab", done))
     return _result(root, False, TIMES, "")
 
 
 def status(root: Path) -> dict[str, Any]:
     """Whether this checkout's task is registered, and when and what it runs."""
+    root = Path(root).resolve()
     if _windows():
         done = _windows_call(["/Query", "/TN", task_name(root), "/XML"])
         if done.returncode == 0:
@@ -193,6 +228,9 @@ def status(root: Path) -> dict[str, Any]:
     mine = [line for line in kept if _mine(line, root)]
     if not mine:
         return _result(root, False, TIMES, "", problem)
-    times = tuple(f"{int(line.split()[1]):02d}:{int(line.split()[0]):02d}" for line in mine)
+    try:
+        times = tuple(f"{int(line.split()[1]):02d}:{int(line.split()[0]):02d}" for line in mine)
+    except (ValueError, IndexError):  # a hand-edited line of this checkout: say so, do not fail
+        return _result(root, True, (), "", "a cron line of this checkout could not be read (edited by hand?)")
     command = mine[0].split("&&", 1)[-1].split(">/dev/null")[0].strip()
     return _result(root, True, times, command)

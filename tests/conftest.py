@@ -1,4 +1,5 @@
 import os
+import subprocess
 
 import pytest
 
@@ -141,7 +142,15 @@ def _tests_never_touch_the_owners_jobs_files():
     def no_schtasks(argv, input=None):  # noqa: A002
         raise AssertionError(f"a test reached the operating system's scheduler ({argv[0]}); fake athena.ops.schedule._run")
 
+    real_run = subprocess.run
+
+    def guarded_subprocess_run(argv, *args, **kwargs):  # the scheduler's programs are not reached by another road either
+        first = argv[0] if isinstance(argv, (list, tuple)) and argv else argv
+        assert os.path.basename(str(first)).lower() not in ("schtasks", "schtasks.exe", "crontab"), "a test ran the operating system's scheduler directly"
+        return real_run(argv, *args, **kwargs)
+
     patcher = pytest.MonkeyPatch()
+    patcher.setattr(subprocess, "run", guarded_subprocess_run)
     patcher.setattr(schedule, "_run", no_schtasks)
     patcher.setattr(filelock, "locked", guarded_locked)
     patcher.setattr(filelock, "write_json_atomic", guarded_atomic)

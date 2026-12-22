@@ -53,6 +53,7 @@ FAIL_BACKOFF_MAX_HOURS = 6.0
 TERMINATE_WAIT = 20.0  # seconds a child is given to leave after terminate() before it is killed
 KILL_WAIT = 10.0  # seconds it is given to be gone after kill() before its exit is called unconfirmed
 TIMED_OUT, STOPPED = 124, 130  # exit codes this supervisor gives a job it ended itself (the job's own codes 3-6 are the exchange, model, store and lock)
+ONCE_DEADLINE_HOURS = 22.5  # a scheduled `--once` run ends itself this long after it began: the system scheduler's own hard stop (23 h) would end it without the care `end_child` takes
 WAIT_FOR_PARENT_SECONDS = 30.0  # a supervisor started by the software looks at the lock of the one before it this often, for as long as the software lives
 ERROR_CHARS = 300  # what is kept of a job's last error and last output line
 MAX_GAP_HOURS = 24 * 31  # the longest gap a job file can ask for; also what keeps `timedelta` from overflowing on a hand-written huge number
@@ -379,10 +380,11 @@ class Supervisor:
         self, tasks: Sequence[Task] = TASKS, parent_pid: int = 0, state_path: Path = STATE_PATH, config_path: Path = CONFIG_PATH,
         spawn: Callable[[Task], subprocess.Popen] | None = None, clock: Callable[[], datetime] = _now, sleep: Callable[[float], None] = time.sleep,
         alive: Callable[[int], bool] = pid_alive, status_dir: Path = STATUS_DIR, lock_dir: Path = LOCK_DIR, log_dir: Path = LOG_DIR, by: str = "supervisor",
-        monotonic: Callable[[], float] = time.monotonic,
+        monotonic: Callable[[], float] = time.monotonic, deadline: float | None = None,
     ):
         self.tasks, self.parent_pid, self._state_path, self._config_path = tuple(tasks), parent_pid, Path(state_path), Path(config_path)
         self._status_dir, self._lock_dir, self._log_dir, self._by = Path(status_dir), Path(lock_dir), Path(log_dir), by
+        self._deadline, self.hit_deadline = deadline, False  # `deadline` is a value of `monotonic`: a scheduled run's own end
         self._log_offset = 0  # where in the job's log the current run began
         self.refused_lock = ""  # the lock that was found held
         self.refused = ""  # why `_run` returned 6 without starting the job: the lock it found held, and by whom
@@ -420,7 +422,7 @@ class Supervisor:
         the locks are handed over as `unresolved` records (`Job.hand_over`): in the child's pid when it is known, or quarantined until an operator clears them when it is not. A lock
         that cannot be written is still refused in this process, and the outcome is recorded in `self.unconfirmed`, the state file (so `recover` can reinstate it after a restart)
         and the job's status error. The exit code is still 124 or 130."""
-        self.unconfirmed, self.refused, self.refused_lock, self.run_error = None, "", "", ""
+        self.unconfirmed, self.refused, self.refused_lock, self.run_error, self.hit_deadline = None, "", "", "", False
         # The job's own lock is kept apart from the task's locks. The task's locks have a status file, which is the supervisor's own record of the job; the job lock writes none, so a job
         # that keeps its own status file is not overwritten. An unconfirmed child keeps the task's locks in its name, which already refuses a second run of the job; the job lock is handed
         # over as well only when the task has no lock, since it is then the only thing that does.
@@ -460,8 +462,12 @@ class Supervisor:
                     code = None
                     self._stop = True
                 stopping = self._stop or self.parent_gone()
-                if stopping or self._monotonic() - started > task.max_hours * 3600:
+                moment = self._monotonic()
+                past_deadline = self._deadline is not None and moment >= self._deadline
+                over_time = moment - started > task.max_hours * 3600
+                if stopping or past_deadline or over_time:
                     code = STOPPED if stopping else TIMED_OUT
+                    self.hit_deadline = past_deadline and not stopping and not over_time
                     # The writer lock stays held until the child's exit is confirmed (the `finally` below runs after this returns).
                     if not end_child(proc):
                         pid = int(getattr(proc, "pid", 0) or 0)
@@ -548,6 +554,8 @@ class Supervisor:
         """The last error for a run that ended with `code` (not 0): what the code means, and the last line the job printed."""
         if code == 6 and self.refused:
             text = f"{self.refused}; if it stays held with no process running, clear it with: python -m athena.ops.supervisor --clear-unresolved {self.refused_lock}"
+        elif code == TIMED_OUT and self.hit_deadline:
+            text = f"still running when this scheduled run's {ONCE_DEADLINE_HOURS:g} h ended it; the next run starts it again"
         elif code == TIMED_OUT:
             text = f"ran past its {task.max_hours:g} h limit"
         else:
@@ -614,7 +622,7 @@ class Supervisor:
                 else:
                     row["last_error"] = self._explain(task, code, line)
                 if code == TIMED_OUT:  # ended by this supervisor for running past max_hours: the job's fault, not an exchange (3), model (4), store (5) or lock (6) answer
-                    row["last_reason"] = "timeout"
+                    row["last_reason"] = "deadline" if self.hit_deadline else "timeout"
             state["tasks"][task.name] = row
             # Children still unresolved from earlier attempts stay on the row whatever this attempt did: a refused retry (6) launched nothing, so it proves nothing about them.
             # Only a confirmed exit (or an operator's durable resolution, `resolve_unresolved`) removes one. This attempt's own unresolved child, if any, goes in front.
@@ -663,6 +671,8 @@ class Supervisor:
     def run(self, once: bool = False) -> None:
         self.recover()  # before anything is scheduled
         while not self._stop and not self.parent_gone():
+            if self._deadline is not None and self._monotonic() >= self._deadline:
+                return  # a scheduled run does not start anything after its own end
             ran = self.step()
             if once and ran is None:
                 return
@@ -730,7 +740,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     while True:
         try:
             with Job("supervisor", locks=("supervisor",)):
-                Supervisor(parent_pid=args.parent_pid, by="schedule" if args.once else "supervisor").run(once=args.once)
+                Supervisor(parent_pid=args.parent_pid, by="schedule" if args.once else "supervisor",
+                           deadline=time.monotonic() + ONCE_DEADLINE_HOURS * 3600 if args.once else None).run(once=args.once)
             return 0
         except JobLocked as exc:
             attempt += 1

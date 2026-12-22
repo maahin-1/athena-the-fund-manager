@@ -581,7 +581,7 @@ def test_dashboard_start_writes_pid_file(dash, tmp_path):
     assert proc.kwargs["cwd"] == tmp_path
     assert "shell" not in proc.kwargs
     if sys.platform == "win32":
-        assert proc.kwargs["creationflags"] == 0x08 | 0x200 | 0x08000000
+        assert proc.kwargs["creationflags"] == 0x08 | 0x200 | 0x08000000 | 0x01000000  # breakaway from the caller's job object is tried first
     else:
         assert proc.kwargs["start_new_session"] is True
     logs = sorted(path.name for path in (tmp_path / "logs").iterdir())

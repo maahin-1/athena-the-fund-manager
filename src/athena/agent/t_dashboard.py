@@ -174,7 +174,7 @@ def dashboard_start(root: Path, fake: bool, port: int, jobs: bool = False) -> di
     except OSError:
         try:
             _terminate(pid)  # a running dashboard that nothing can stop later is worse than none
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             pass
         raise
     return ok(doc)

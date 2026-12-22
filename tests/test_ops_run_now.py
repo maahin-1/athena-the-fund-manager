@@ -31,7 +31,7 @@ def test_run_now_starts_the_supervisors_own_command_detached_in_the_root(tmp_pat
     spawn = Spawn()
     got = run_now.start("prices", tmp_path, spawn=spawn, python="PY")
     assert got == {"started": True, "job": "prices", "pid": 9001}
-    assert spawn.calls == [(["PY", "-m", "athena.ops.supervisor", "--run", "prices"], tmp_path, {})]
+    assert spawn.calls == [(["PY", "-m", "athena.ops.supervisor", "--run", "prices"], tmp_path, {"stderr": tmp_path / "logs" / "jobs" / "run-now-prices.err"})]  # a child that fails before its job starts leaves a trace
 
 
 def test_run_now_refuses_with_the_holders_name_when_a_lock_is_held(tmp_path, monkeypatch):
@@ -96,7 +96,7 @@ def test_the_refusal_texts():
 def test_the_detached_child_outlives_its_parent_and_holds_no_pipe_of_it(tmp_path):
     child = tmp_path / "child.py"
     done = tmp_path / "done.txt"
-    child.write_text(f"import time\ntime.sleep(2)\nopen({str(done)!r}, 'w').write('finished')\n", encoding="utf-8")
+    child.write_text(f"import time\ntime.sleep(4)\nopen({str(done)!r}, 'w').write('finished')\n", encoding="utf-8")
     parent = tmp_path / "parent.py"
     parent.write_text(
         "import sys\n"
@@ -114,8 +114,8 @@ def test_the_detached_child_outlives_its_parent_and_holds_no_pipe_of_it(tmp_path
     err = proc.stderr.read()
     assert time.monotonic() - ended < 1.0, "the child holds the parent's pipe"
     assert int(out.strip()) > 0 and err == b""
-    assert not done.exists()  # the child is still running (it sleeps two seconds) ...
-    deadline = time.monotonic() + 15
+    assert not done.exists()  # the child is still running (it sleeps four seconds) ...
+    deadline = time.monotonic() + 30
     while not done.exists() and time.monotonic() < deadline:
         time.sleep(0.1)
     assert done.read_text(encoding="utf-8") == "finished"  # ... and finishes after its parent has gone
@@ -147,6 +147,66 @@ def test_the_detached_spawn_uses_no_shell_and_close_fds(tmp_path, monkeypatch):
     assert seen["argv"] == ["x", "y"] and "shell" not in kwargs and kwargs["close_fds"] is True and kwargs["cwd"] == tmp_path
     assert kwargs["stdin"] == kwargs["stdout"] == kwargs["stderr"] == subprocess.DEVNULL
     if sys.platform == "win32":
-        assert kwargs["creationflags"] == 0x08 | 0x200 | 0x08000000
+        assert kwargs["creationflags"] == 0x08 | 0x200 | 0x08000000 | 0x01000000  # with breakaway from the caller's job object first
     else:
         assert kwargs["start_new_session"] is True
+
+
+def test_a_running_row_left_by_a_dead_process_is_cleared_and_does_not_refuse(tmp_path, monkeypatch):
+    monkeypatch.setattr("athena.ops.jobs.pid_alive", lambda pid: False)
+    state = tmp_path / ".athena" / "supervisor.json"
+    state.parent.mkdir(parents=True)
+    state.write_text(json.dumps({"tasks": {"ipo": {"running": {"pid": 777, "since": "t", "by": "run now"}, "last_exit": 0}}}), encoding="utf-8")
+    assert run_now.start("ipo", tmp_path, spawn=Spawn())["started"] is True
+    assert json.loads(state.read_text(encoding="utf-8"))["tasks"]["ipo"] == {"last_exit": 0}  # the stale note is gone, the rest kept
+
+
+def test_a_job_started_beyond_the_callers_job_object_falls_back_when_breakaway_is_refused(tmp_path, monkeypatch):
+    attempts = []
+
+    class Fake:
+        pid = 55
+
+        def __init__(self, argv, **kwargs):
+            attempts.append(kwargs["creationflags"])
+            if len(attempts) == 1:
+                error = OSError(13, "Access is denied")
+                error.winerror = 5
+                raise error
+
+    monkeypatch.setattr(subprocess, "Popen", Fake)
+    monkeypatch.setattr(detach, "_WINDOWS", True)
+    assert detach.spawn_detached(["x"], tmp_path) == 55
+    assert attempts == [0x08 | 0x200 | 0x08000000 | 0x01000000, 0x08 | 0x200 | 0x08000000]  # breakaway first, then the three flags only
+
+
+def test_breakaway_is_tried_first_and_any_other_error_is_not_swallowed(tmp_path, monkeypatch):
+    seen = []
+
+    class Fine:
+        pid = 8
+
+        def __init__(self, argv, **kwargs):
+            seen.append(kwargs["creationflags"])
+
+    monkeypatch.setattr(subprocess, "Popen", Fine)
+    monkeypatch.setattr(detach, "_WINDOWS", True)
+    assert detach.spawn_detached(["x"], tmp_path) == 8 and seen == [0x08 | 0x200 | 0x08000000 | 0x01000000]
+
+    class Broken:
+        def __init__(self, argv, **kwargs):
+            raise FileNotFoundError("no such program")
+
+    monkeypatch.setattr(subprocess, "Popen", Broken)
+    with pytest.raises(FileNotFoundError):
+        detach.spawn_detached(["x"], tmp_path)
+    error = OSError(13, "other")
+    error.winerror = 87
+
+    class Other:
+        def __init__(self, argv, **kwargs):
+            raise error
+
+    monkeypatch.setattr(subprocess, "Popen", Other)
+    with pytest.raises(OSError):
+        detach.spawn_detached(["x"], tmp_path)

@@ -15,12 +15,14 @@ _WINDOWS = sys.platform == "win32"
 _DETACHED_PROCESS = 0x00000008
 _CREATE_NEW_PROCESS_GROUP = 0x00000200
 _CREATE_NO_WINDOW = 0x08000000
+_CREATE_BREAKAWAY_FROM_JOB = 0x01000000  # leave the job object of the caller, if it allows that, so closing the caller's job does not end the child
+_ACCESS_DENIED = 5
 
 
 def spawn_detached(argv: list[str], cwd: Path, stdout: Path | None = None, stderr: Path | None = None) -> int:
     """Start `argv` in `cwd` detached from this process and return its pid. No shell. Output goes to the `stdout` and `stderr` files (appended; their folders are made) or to the
     null device when none is given."""
-    kwargs: dict = {"creationflags": _DETACHED_PROCESS | _CREATE_NEW_PROCESS_GROUP | _CREATE_NO_WINDOW} if _WINDOWS else {"start_new_session": True}
+    base = _DETACHED_PROCESS | _CREATE_NEW_PROCESS_GROUP | _CREATE_NO_WINDOW
     opened = []
     try:
         streams = []
@@ -32,7 +34,18 @@ def spawn_detached(argv: list[str], cwd: Path, stdout: Path | None = None, stder
                 handle = open(path, "ab")
                 opened.append(handle)
                 streams.append(handle)
-        proc = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=streams[0], stderr=streams[1], close_fds=True, **kwargs)
+        def start(**kwargs: object) -> subprocess.Popen:
+            return subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=streams[0], stderr=streams[1], close_fds=True, **kwargs)
+
+        if not _WINDOWS:
+            proc = start(start_new_session=True)
+        else:
+            try:
+                proc = start(creationflags=base | _CREATE_BREAKAWAY_FROM_JOB)
+            except OSError as exc:  # the caller's job object does not allow breakaway: start without it, as the plan's three flags
+                if getattr(exc, "winerror", None) != _ACCESS_DENIED:
+                    raise
+                proc = start(creationflags=base)
     finally:
         for handle in opened:
             handle.close()

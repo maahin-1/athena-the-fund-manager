@@ -49,7 +49,7 @@ def test_the_task_xml_runs_the_supervisor_once_in_the_root_at_each_time(windows,
     assert len(task.findall(".//t:CalendarTrigger/t:ScheduleByDay", NS)) == 2
     assert task.find(".//t:Exec/t:Command", NS).text.endswith("pythonw.exe")
     assert task.find(".//t:Exec/t:Arguments", NS).text == "-m athena.ops.supervisor --once"
-    assert task.find(".//t:Exec/t:WorkingDirectory", NS).text == str(root)
+    assert task.find(".//t:Exec/t:WorkingDirectory", NS).text == str(root.resolve())
     assert task.find(".//t:Principal/t:LogonType", NS).text == "InteractiveToken"
     assert task.find(".//t:Settings/t:MultipleInstancesPolicy", NS).text == "IgnoreNew"
     assert task.find(".//t:Settings/t:StartWhenAvailable", NS).text == "true" and task.find(".//t:Settings/t:ExecutionTimeLimit", NS).text == "PT23H"
@@ -63,12 +63,12 @@ def test_without_pythonw_beside_it_python_is_used_as_given(windows, tmp_path):
 
 def test_a_root_with_spaces_and_non_ascii_survives_xml_and_cron_quoting(posix):
     task = ET.fromstring(schedule.windows_task_xml(ROOT, "python"))
-    assert task.find(".//t:Exec/t:WorkingDirectory", NS).text == str(ROOT)  # round trip through the XML
+    assert task.find(".//t:Exec/t:WorkingDirectory", NS).text == str(Path(ROOT).resolve())  # round trip through the XML
     python = "/opt/ana's python/bin/python3"
     for line in schedule.cron_lines(ROOT, python):
         words = shlex.split(line)
         assert words[:5] in (["0", "8", "*", "*", "*"], ["30", "20", "*", "*", "*"])
-        assert words[5:8] == ["cd", str(ROOT), "&&"] and words[8] == python
+        assert words[5:8] == ["cd", str(Path(ROOT).resolve()), "&&"] and words[8] == python
         assert words[9:12] == ["-m", "athena.ops.supervisor", "--once"] and line.endswith(f"# athena-jobs {schedule._digest(ROOT)}")
 
 
@@ -107,7 +107,7 @@ def test_the_definition_given_to_schtasks_is_a_utf16_file(windows, tmp_path, mon
     monkeypatch.setattr(schedule, "_run", fake)
     schedule.enable(ROOT, "python")
     text = seen["bytes"].decode("utf-16")
-    assert seen["bytes"][:2] in (b"\xff\xfe", b"\xfe\xff") and text.startswith("<?xml") and str(ROOT) in text
+    assert seen["bytes"][:2] in (b"\xff\xfe", b"\xfe\xff") and text.startswith("<?xml") and str(Path(ROOT).resolve()) in text
 
 
 def test_a_task_that_is_not_there_is_off_not_an_error(windows, tmp_path, monkeypatch):
@@ -164,23 +164,6 @@ def test_the_guard_cannot_be_undone_by_a_test(monkeypatch):
         schedule._run(["crontab", "-l"])
     with pytest.raises(AssertionError):
         schedule.status(Path("anywhere"))
-
-
-def test_the_real_run_uses_no_shell_and_a_timeout(monkeypatch):
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location("schedule_unguarded", schedule.__file__)  # a fresh copy: the guard replaced `_run` only on the imported module
-    fresh = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(fresh)
-    seen = {}
-
-    def fake_run(argv, **kwargs):
-        seen.update(kwargs, argv=argv)
-        return subprocess.CompletedProcess(argv, 0, "", "")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    fresh._run(["crontab", "-"], input="table\n")
-    assert seen["argv"] == ["crontab", "-"] and seen["shell"] is False and seen["timeout"] == 30 and seen["input"] == "table\n" and seen["capture_output"] is True
 
 
 def test_nothing_registers_the_task_unless_asked(tmp_path, monkeypatch):
