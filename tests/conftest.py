@@ -161,6 +161,31 @@ def _tests_never_touch_the_owners_jobs_files():
     patcher.undo()
 
 
+@pytest.fixture(autouse=True)
+def _a_broker_test_can_never_reach_a_real_broker(monkeypatch):
+    """Every road from a live adapter to the network or to a real login is closed in every test: the HTTP call the adapters make when no fake transport is given, the instrument and security-master
+    downloads, and the Angel One login (the SDK's connection class). A test that forgot a fake fails at once instead of logging in with the owner's settings. ``pytest.fail`` raises an exception that is not an ``Exception``, so no adapter's
+    ``except Exception`` can swallow it. A test that hands an adapter its own transport, loader or login function is not affected."""
+    from athena.brokers.live import angelone, base, icici, upstox
+
+    def closed(road):
+        def refuse(*args, **kwargs):
+            pytest.fail(f"a test reached a real broker road ({road}); give the adapter a fake transport, loader or login", pytrace=False)
+
+        return refuse
+
+    monkeypatch.setattr(base, "requests_transport", closed("the HTTP call"))
+    monkeypatch.setattr(angelone, "_fetch_master", closed("Angel One's instrument download"))
+    monkeypatch.setattr(upstox, "_download_instruments", closed("Upstox's instrument download"))
+    monkeypatch.setattr(icici, "_fetch_master_bytes", closed("ICICI's security master download"))
+    try:  # the login reaches Angel One only through the SDK's own class; the login tests pass their own `connect`, so they are not affected
+        import SmartApi
+
+        monkeypatch.setattr(SmartApi, "SmartConnect", closed("the Angel One login"))
+    except ImportError:
+        pass  # without the SDK there is no login to guard
+
+
 def pytest_collection_modifyitems(config, items):
     if config.getoption("--live"):
         return

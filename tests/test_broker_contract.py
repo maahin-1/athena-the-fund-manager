@@ -65,7 +65,7 @@ def test_funds_holdings_and_orders_map_to_the_shared_model(key, tmp_path):
 def test_an_unknown_order_status_raises_and_is_never_read_as_filled(key, tmp_path):
     p, broker, _ = rig(key, tmp_path)
     transport_of(broker).script.orders = p.orders_reply([p.order_row(raw="A STATUS NOBODY DOCUMENTED")])
-    with pytest.raises(BrokerApiError):
+    with pytest.raises(BrokerApiError, match="does not know|unknown status"):  # because of the status, not an unrelated missing field
         broker.orders()
 
 

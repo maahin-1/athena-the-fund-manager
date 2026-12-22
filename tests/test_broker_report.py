@@ -62,7 +62,7 @@ def test_every_endpoint_the_report_lists_appears_in_that_adapters_source():
         assert [name for name, _method, _path in calls] == ["funds", "holdings", "orders", "place", "cancel"], key
         source = _source(key)
         for name, method, path in calls:
-            assert path in source, (key, name, path)
+            assert re.search(r'["}]' + re.escape(path) + '"', source), (key, name, path)  # as a whole string (or the end of an f-string), not a fragment of another one
             assert f'"{method}"' in source, (key, name, method)
 
 

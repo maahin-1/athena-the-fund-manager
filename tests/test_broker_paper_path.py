@@ -22,7 +22,8 @@ class Stub:
         self.live = False
 
 
-def test_paper_mode_never_builds_a_live_adapter_whatever_broker_is_set(monkeypatch):
+@pytest.mark.parametrize("key", sorted(ADAPTERS))
+def test_paper_mode_never_builds_a_live_adapter_whatever_broker_is_set(key, monkeypatch):
     def never(*args, **kwargs):
         raise AssertionError("a live adapter was built in paper mode")
 
@@ -34,15 +35,15 @@ def test_paper_mode_never_builds_a_live_adapter_whatever_broker_is_set(monkeypat
             built["broker"], built["limits"] = broker, limits
 
     monkeypatch.setattr(live, "build", never)
-    monkeypatch.setattr(safety, "load_limits", lambda: safety.Limits(mode="paper", broker="zerodha"))
+    monkeypatch.setattr(safety, "load_limits", lambda: safety.Limits(mode="paper", broker=key))
     monkeypatch.setattr(safety, "load_holidays", lambda: None)
     monkeypatch.setattr(cli.human, "audit_key", lambda *a, **k: None)  # the real one may create a key file
     monkeypatch.setattr(cli, "PaperBroker", Stub)  # the real one reads the paper book under .athena
     monkeypatch.setattr(cli, "Desk", FakeDesk)
     desk, broker = cli._desk()
     assert isinstance(broker, Stub) and broker.live is False
-    assert built["broker"] is broker and built["limits"].mode == "paper" and built["limits"].broker == "zerodha"
-    assert getattr(desk, "limits", built["limits"]).mode == "paper"
+    assert built["broker"] is broker and built["limits"].mode == "paper" and built["limits"].broker == key
+    assert desk.args[1] is built["limits"]
 
 
 class OnlyReads:
@@ -113,3 +114,27 @@ def test_check_logs_in_and_reads_funds_and_places_nothing(key, monkeypatch, tmp_
     assert "available Rs 9,000.00" in shown
     assert not any(secret in shown for secret in profile.secrets)
     assert broker.unresolved() == {}
+
+
+def test_a_test_that_forgot_a_fake_cannot_reach_a_real_broker_road():
+    """The guard in conftest.py: an adapter built with no transport, and every download and login, fail the test instead of going out."""
+    from athena.brokers import angel_login
+    from athena.brokers.live import angelone, base, icici, upstox
+    from athena.brokers.live.zerodha import ZerodhaBroker
+
+    roads = (
+        lambda: ZerodhaBroker({"KITE_API_KEY": "a-made-up-key", "KITE_ACCESS_TOKEN": "a-made-up-token"}).funds(),  # no transport given: the real HTTP call
+        lambda: base.requests_transport("GET", "https://example.invalid/"),
+        lambda: angelone._fetch_master(),
+        lambda: upstox._download_instruments("NSE"),
+        lambda: icici._fetch_master_bytes(),
+    )
+    try:
+        import SmartApi  # noqa: F401
+
+        roads += (lambda: angel_login.login("a", "b", "c", "d", totp=lambda secret: "000000"),)  # no `connect` given: the SDK's own class
+    except ImportError:
+        pass
+    for road in roads:
+        with pytest.raises(pytest.fail.Exception, match="real broker road"):
+            road()
