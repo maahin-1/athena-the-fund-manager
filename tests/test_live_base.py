@@ -4,7 +4,7 @@ import pytest
 from athena.brokers import safety
 from athena.brokers.audit import AuditLog
 from athena.brokers.desk import BrokerError, Desk
-from athena.brokers.live.base import BrokerApiError, LiveBroker, OutcomeUnknown
+from athena.brokers.live.base import BrokerApiError, LiveBroker, NotSent, OutcomeUnknown
 from athena.brokers.model import Funds, Holding, Order, OrderRequest, Price
 from athena.brokers.paper import PaperBroker
 from athena.trading_calendar import TradingCalendar
@@ -18,6 +18,12 @@ class Fake(LiveBroker):
     def __init__(self, tmp_path):
         super().__init__(settings={}, ledger_dir=tmp_path)
         self.sent, self.book, self.fail_send, self.fail_read, self.cancel_fails = [], [], None, False, set()
+        self.fail_prepare = None
+
+    def _prepare(self, request, client_order_id):
+        if self.fail_prepare:
+            raise self.fail_prepare
+        return None
 
     def _funds(self):
         return Funds(100000.0)
@@ -30,7 +36,7 @@ class Fake(LiveBroker):
             raise BrokerApiError("HTTP 429", 429)
         return list(self.book)
 
-    def _place(self, request, client_order_id):
+    def _place(self, request, client_order_id, prepared=None):
         if self.fail_send:
             raise self.fail_send
         self.sent.append(client_order_id)
@@ -162,3 +168,30 @@ def test_the_rules_are_looked_at_again_after_the_person_has_typed(tmp_path):
     with pytest.raises(Refused, match="kill switch"):
         desk.confirm(view.token)
     assert b.sent == []
+
+
+def test_an_unknown_outcome_raised_while_preparing_stays_unknown(tmp_path):
+    b = Fake(tmp_path)
+    b.fail_prepare = OutcomeUnknown("an earlier send is unresolved")
+    with pytest.raises(OutcomeUnknown):
+        b.place(req(), "ath-1")
+
+
+@pytest.mark.parametrize("error", [OSError("disk full"), KeyError("row"), ValueError("bad row")])
+def test_whatever_goes_wrong_while_preparing_is_not_sent_and_leaves_nothing_unknown(tmp_path, error):
+    b = Fake(tmp_path)
+    b.fail_prepare = error
+    with pytest.raises(NotSent):
+        b.place(req(), "ath-1")
+    assert b.sent == [] and b.unresolved() == {}
+    b.fail_prepare = None
+    assert b.place(req(), "ath-2").order_id == "B1"  # trading is not blocked
+
+
+def test_a_not_sent_raised_after_the_send_is_an_ordinary_failure_and_stays_unknown(tmp_path):
+    b = Fake(tmp_path)
+    b.fail_send = NotSent("looks like nothing was sent")  # an adapter bug: the ledger entry is already written, so "nothing sent" can not be believed
+    with pytest.raises(BrokerApiError) as caught:
+        b.place(req(), "ath-1")
+    assert not isinstance(caught.value, NotSent) and not getattr(caught.value, "nothing_sent", False)
+    assert list(b.unresolved()) == ["ath-1"]

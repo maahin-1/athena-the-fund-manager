@@ -9,7 +9,7 @@ Two rules keep the wire clean and the order desk safe:
 - Standard output is the protocol channel, so each call runs with ``sys.stdout`` sent to
   ``sys.stderr``. That switch is process-wide, so calls run one at a time.
 - Nothing here adds a way to send a real order: the tools are the registry's, and
-  ``trade_confirm`` refuses in live mode.
+  ``trade_confirm`` and ``trade_cancel`` refuse in live mode (``trade_kill`` alone reaches real orders).
 
 Run it with ``athena mcp`` or ``python -m athena.agent.mcp``. This module is called ``mcp`` like
 the SDK it uses; the imports below are absolute, so they reach the SDK, not this file.

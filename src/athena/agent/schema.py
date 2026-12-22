@@ -11,9 +11,9 @@ from athena.agent import tools
 from athena.agent.envelope import fail
 
 CHANGES_STATE = " Changes local state."
-# Cancel and kill act on the broker's own orders when the mode is live, which is more than a local change.
+# Kill acts on the broker's own orders when the mode is live, which is more than a local change.
 CHANGES_STATE_AND_BROKER = " Changes local state; in live mode acts on real orders at the broker."
-ACTS_ON_BROKER_TOOLS = frozenset({"trade_cancel", "trade_kill"})
+ACTS_ON_BROKER_TOOLS = frozenset({"trade_kill"})
 SPENDS_MODEL_CALLS = " Spends model calls."
 
 _JSON_TYPES = {str: "string", int: "integer", float: "number", bool: "boolean"}

@@ -31,7 +31,7 @@ import hashlib
 import json
 import re
 from collections.abc import Callable, Mapping
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
@@ -52,6 +52,8 @@ ORDERS_URL = f"{API}/v2/order/retrieve-all"
 PLACE_URL = f"{HFT_API}/v3/order/place"
 CANCEL_URL = f"{HFT_API}/v3/order/cancel"
 INSTRUMENTS_URL = "https://assets.upstox.com/market-quote/instruments/exchange/{exchange}.json.gz"
+TOKEN_HELP = "the Upstox access token expired or is invalid (it lasts until 03:30 the next morning); log in again (authorize_url, then exchange_auth_code) and put the new token in UPSTOX_ACCESS_TOKEN"
+REFRESH_HOUR = 6  # the instrument files are "refreshed daily at around 6 AM" (https://upstox.com/developer/api-documentation/instruments/, read 2026-12-22)
 TAG_MAX = 40  # documented: a longer tag is refused with UDAPI1119
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -143,16 +145,25 @@ class UpstoxBroker(LiveBroker):
     OPTIONAL_SETTINGS = ("UPSTOX_API_KEY", "UPSTOX_API_SECRET", "UPSTOX_REDIRECT_URI")  # only the daily login needs these, not trading calls
 
     def __init__(self, settings: Mapping[str, str] | None = None, transport: Transport | None = None, ledger_dir: Path | str = LEDGER_DIR, env_file: Path | str = DEFAULT_ENV_FILE,
-                 instruments_loader: InstrumentsLoader | None = None, today: Callable[[], date] | None = None):
+                 instruments_loader: InstrumentsLoader | None = None, today: Callable[[], date] | None = None, now: Callable[[], datetime] | None = None):
         super().__init__(settings=settings, transport=transport, ledger_dir=ledger_dir, env_file=env_file)
         if not str(self.settings.get("UPSTOX_ACCESS_TOKEN", "")).strip():
             from athena.contracts import AthenaError
             raise AthenaError("missing in the settings file: UPSTOX_ACCESS_TOKEN")
         self._loader = instruments_loader or _download_instruments
-        self._today = today or _ist_today
+        # `now` is the clock; a test that gives only `today` gets noon of that day
+        self._now = now or ((lambda: datetime.combine(today(), time(12, 0), tzinfo=IST)) if today else (lambda: datetime.now(IST)))
         self._cache_dir = Path(ledger_dir)
 
     # --- plumbing ----------------------------------------------------------------------------------------------------------------------------
+    def _call(self, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return super()._call(*args, **kwargs)
+        except BrokerApiError as exc:
+            if exc.status == 401:  # UDAPI100050, an invalid token, comes with HTTP 401
+                raise BrokerApiError(f"upstox answered HTTP 401: {TOKEN_HELP}", 401) from None
+            raise
+
     def _headers(self, body: bool = False) -> dict[str, str]:
         headers = {"Accept": "application/json", "Authorization": f"Bearer {self.settings['UPSTOX_ACCESS_TOKEN'].strip()}"}
         if body:
@@ -166,14 +177,19 @@ class UpstoxBroker(LiveBroker):
 
     # --- instruments -------------------------------------------------------------------------------------------------------------------------
     def _instruments(self, exchange: str) -> list[dict[str, Any]]:
-        """Equity records of one exchange, from the day's disk cache or (once a day) the loader."""
+        """Equity records of one exchange, from the disk cache or (once after each 6 AM India time refresh of Upstox's files) the loader.
+
+        A file fetched before 6 AM may still be the previous day's, so it is not kept past 6 AM; a cache without a fetch time (an older version's) is fetched again."""
         path = self._cache_dir / f"upstox-instruments-{exchange}.json"
-        today = self._today().isoformat()
+        now = self._now().astimezone(IST)
+        refreshed = now.replace(hour=REFRESH_HOUR, minute=0, second=0, microsecond=0)
+        if now < refreshed:
+            refreshed -= timedelta(days=1)
         try:
             cached = json.loads(path.read_text(encoding="utf-8"))
-            if cached.get("date") == today and isinstance(cached.get("instruments"), list):
+            if datetime.fromisoformat(cached["fetched_at"]) >= refreshed and isinstance(cached.get("instruments"), list):
                 return cached["instruments"]
-        except (OSError, ValueError, AttributeError):
+        except (OSError, ValueError, AttributeError, KeyError, TypeError):
             pass
         raw = self._loader(exchange)
         if not isinstance(raw, list):
@@ -181,7 +197,7 @@ class UpstoxBroker(LiveBroker):
         kept = [{k: r.get(k) for k in _KEEP} for r in raw if isinstance(r, dict) and r.get("segment") == f"{exchange}_EQ" and r.get("instrument_type") == "EQ"]
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"date": today, "exchange": exchange, "instruments": kept}), encoding="utf-8")
+        tmp.write_text(json.dumps({"date": now.date().isoformat(), "fetched_at": now.isoformat(), "exchange": exchange, "instruments": kept}), encoding="utf-8")
         tmp.replace(path)
         return kept
 
@@ -241,11 +257,11 @@ class UpstoxBroker(LiveBroker):
 
     def _map_order(self, row: dict[str, Any]) -> Order | None:
         """One order-book row. Orders outside what Athena can place (non-delivery, non-limit, other exchanges) are not Athena's and are left out, not mislabelled."""
+        if str(row.get("product", "")).upper() != "D" or str(row.get("order_type", "")).upper() != "LIMIT" or str(row.get("exchange", "")).upper() not in EXCHANGES:
+            return None  # placed by hand in the app: skipped before its id, status or price is read
         order_id = str(row.get("order_id") or "").strip()
         if not order_id:
             raise BrokerApiError("an order in the broker's answer has no order id")
-        if str(row.get("product", "")).upper() != "D" or str(row.get("order_type", "")).upper() != "LIMIT" or str(row.get("exchange", "")).upper() not in EXCHANGES:
-            return None  # placed by hand in the app: skipped before any status or price is read
         status_text = str(row.get("status") or "").strip().lower()
         if status_text not in STATUS_MAP:
             raise BrokerApiError(f"order {order_id} has a status this adapter does not know: {status_text!r}")
@@ -277,8 +293,11 @@ class UpstoxBroker(LiveBroker):
             return client_order_id
         return hashlib.sha256(client_order_id.encode()).hexdigest()[:TAG_MAX]
 
-    def _place(self, request: OrderRequest, client_order_id: str) -> str:
-        body = {
+    def _tag_of(self, client_order_id: str) -> str:
+        return self.tag_for(client_order_id)
+
+    def _prepare(self, request: OrderRequest, client_order_id: str) -> dict[str, Any]:
+        return {
             "quantity": request.quantity,
             "product": "D",
             "validity": "DAY",
@@ -289,10 +308,12 @@ class UpstoxBroker(LiveBroker):
             "transaction_type": request.side,
             "disclosed_quantity": 0,
             "trigger_price": 0,
-            "is_amo": False,
+            "is_amo": False,  # the documentation says `is_amo` is ignored and an after-market order is inferred from the session (read 2026-12-22); an after-market status in an answer is mapped to open
             "slice": False,
         }
-        reply = self._checked(self._call("POST", PLACE_URL, headers=self._headers(body=True), json=body))
+
+    def _place(self, request: OrderRequest, client_order_id: str, prepared: dict[str, Any]) -> str:
+        reply = self._checked(self._call("POST", PLACE_URL, headers=self._headers(body=True), json=prepared))
         ids = (reply.get("data") or {}).get("order_ids") if isinstance(reply.get("data"), dict) else None
         if not isinstance(ids, list) or len(ids) != 1 or not str(ids[0]).strip():
             raise BrokerApiError("upstox accepted the request but did not give exactly one order id; check its order list")

@@ -66,7 +66,7 @@ def test_a_kill_requested_just_before_the_send_stops_the_send_and_says_what_it_c
 
 def test_a_kill_that_lands_during_the_send_waits_for_it_then_reports_the_order_as_filled_not_as_cancelled(tmp_path):
     desk, broker, _, _ = make(tmp_path)
-    in_place, release, kill_waiting = threading.Event(), threading.Event(), threading.Event()
+    in_place, release, kill_waiting, send_done = threading.Event(), threading.Event(), threading.Event(), threading.Event()
     real_place = broker.place
 
     def slow_place(request, client_id):
@@ -78,7 +78,9 @@ def test_a_kill_that_lands_during_the_send_waits_for_it_then_reports_the_order_a
 
     def sleeper(seconds):
         kill_waiting.set()  # kill() is now polling for the send to finish
-        threading.Event().wait(0.001)
+        # Block until the test has seen the send end. A real pause of a millisecond made kill()'s polling budget (send_wait / poll sleeps) a race against the speed of the machine: on a slow
+        # runner the budget ran out while the send was still in flight, and kill() then reported the send as unresolved and listed orders while it was still writing the paper book.
+        assert send_done.wait(10), "the test never saw the send finish"
 
     desk._sleep = sleeper
     view = desk.preview(req())
@@ -95,8 +97,11 @@ def test_a_kill_that_lands_during_the_send_waits_for_it_then_reports_the_order_a
     assert kill_waiting.wait(5)
     assert "killed" not in result  # kill has not finished: it is waiting for the send, not racing it
     release.set()
-    sender.join(5)
-    killer.join(5)
+    sender.join(10)
+    assert not sender.is_alive(), "the send did not finish"
+    send_done.set()  # only now may kill() look again
+    killer.join(10)
+    assert not killer.is_alive(), "kill() did not finish"
     assert result["order"].status == "filled" and len(broker.orders()) == 1
     killed = result["killed"]
     assert killed == [] and killed.filled_in_transit == [result["order"].order_id] and killed.unresolved == []  # filled while it was being killed: reported, not undone

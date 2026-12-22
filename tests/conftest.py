@@ -161,6 +161,62 @@ def _tests_never_touch_the_owners_jobs_files():
     patcher.undo()
 
 
+@pytest.fixture(autouse=True)
+def _a_broker_test_can_never_reach_a_real_broker(monkeypatch):
+    """Every road from a live adapter to the network or to a real login is closed in every test: the HTTP call the adapters make when no fake transport is given, the instrument and security-master
+    downloads, and the Angel One login (the SDK's connection class). A test that forgot a fake fails at once instead of logging in with the owner's settings. ``pytest.fail`` raises an exception that is not an ``Exception``, so no adapter's
+    ``except Exception`` can swallow it. A test that hands an adapter its own transport, loader or login function is not affected."""
+    from athena.brokers.live import angelone, base, icici, upstox
+
+    def closed(road):
+        def refuse(*args, **kwargs):
+            pytest.fail(f"a test reached a real broker road ({road}); give the adapter a fake transport, loader or login", pytrace=False)
+
+        return refuse
+
+    monkeypatch.setattr(base, "requests_transport", closed("the HTTP call"))
+    monkeypatch.setattr(icici, "requests_transport", closed("ICICI's session exchange"))  # these two modules bound the name themselves
+    monkeypatch.setattr(upstox, "requests_transport", closed("Upstox's token exchange"))
+    # Any other road to a broker's own hosts (the login helpers, the instrument downloads, a default argument bound earlier) goes through `requests`, whose every call ends in `Session.request`.
+    import requests.sessions
+
+    real_request = requests.sessions.Session.request
+
+    def fenced_request(session, method, url, *args, **kwargs):
+        if str(url).split("/")[2:3] and str(url).split("/")[2].split(":")[0].lower() in BROKER_HOSTS:
+            pytest.fail(f"a test reached a real broker host ({url.split('/')[2]}); give the code a fake transport", pytrace=False)
+        return real_request(session, method, url, *args, **kwargs)
+
+    monkeypatch.setattr(requests.sessions.Session, "request", fenced_request)
+    # An adapter built with no `ledger_dir` would write its send record into the owner's own folder; that fails the test instead.
+    from pathlib import Path
+
+    owners = {(Path(__file__).resolve().parents[1] / ".athena" / "broker").resolve(), (Path.cwd() / ".athena" / "broker").resolve()}
+    real_init = base.LiveBroker.__init__
+
+    def guarded_init(self, *args, **kwargs):
+        real_init(self, *args, **kwargs)
+        if self._ledger_path.parent.resolve() in owners:
+            pytest.fail("a test built a live adapter over the owner's own .athena/broker folder; give it a ledger_dir under tmp_path", pytrace=False)
+
+    monkeypatch.setattr(base.LiveBroker, "__init__", guarded_init)
+    monkeypatch.setattr(angelone, "_fetch_master", closed("Angel One's instrument download"))
+    monkeypatch.setattr(upstox, "_download_instruments", closed("Upstox's instrument download"))
+    monkeypatch.setattr(icici, "_fetch_master_bytes", closed("ICICI's security master download"))
+    try:  # the login reaches Angel One only through the SDK's own class; the login tests pass their own `connect`, so they are not affected
+        import SmartApi
+
+        monkeypatch.setattr(SmartApi, "SmartConnect", closed("the Angel One login"))
+    except ImportError:
+        pass  # without the SDK there is no login to guard
+
+
+BROKER_HOSTS = {
+    "api.kite.trade", "kite.zerodha.com", "kite.trade", "apiconnect.angelone.in", "smartapi.angelone.in", "margincalculator.angelbroking.com", "api.groww.in", "growwapi-assets.groww.in",
+    "api.icicidirect.com", "directlink.icicidirect.com", "api.upstox.com", "api-hft.upstox.com", "assets.upstox.com",
+}
+
+
 def pytest_collection_modifyitems(config, items):
     if config.getoption("--live"):
         return

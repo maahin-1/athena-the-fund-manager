@@ -1,5 +1,5 @@
 import json
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
@@ -15,6 +15,9 @@ INSTRUMENTS = [
     {"segment": "NSE_FO", "instrument_type": "FUT", "trading_symbol": "ONLYFO", "instrument_key": "NSE_FO|55555", "exchange": "NSE", "name": "F"},
     {"segment": "NSE_EQ", "instrument_type": "EQ", "trading_symbol": "BADKEY", "instrument_key": "NSE_EQ|55555", "exchange": "NSE", "name": "X"},
 ]
+
+
+IST = timezone(timedelta(hours=5, minutes=30))
 
 
 class Fake:
@@ -178,6 +181,28 @@ def test_the_instruments_are_cached_on_disk_for_the_day_and_refreshed_the_next(t
     tomorrow = UpstoxBroker(settings={"UPSTOX_ACCESS_TOKEN": TOKEN}, transport=Fake({}), ledger_dir=tmp_path, instruments_loader=loader, today=lambda: date(2026, 10, 30))
     tomorrow.instrument_key("INFY", "NSE")
     assert loader.calls == ["NSE", "NSE"]
+
+
+def test_a_file_fetched_before_the_6_am_refresh_is_fetched_again_after_it(tmp_path):
+    loader, clock = Loader(), {"now": datetime(2026, 10, 29, 5, 59, tzinfo=IST)}
+    broker = UpstoxBroker(settings={"UPSTOX_ACCESS_TOKEN": TOKEN}, transport=Fake({}), ledger_dir=tmp_path, instruments_loader=loader, now=lambda: clock["now"])
+    broker.instrument_key("INFY", "NSE")  # 05:59: may still be yesterday's file
+    clock["now"] = datetime(2026, 10, 29, 5, 59, 59, tzinfo=IST)
+    broker.instrument_key("INFY", "NSE")
+    assert loader.calls == ["NSE"]  # kept until 6 AM
+    clock["now"] = datetime(2026, 10, 29, 6, 0, tzinfo=IST)
+    broker.instrument_key("INFY", "NSE")
+    assert loader.calls == ["NSE", "NSE"]  # after the refresh: fetched again
+    clock["now"] = datetime(2026, 10, 30, 5, 0, tzinfo=IST)
+    broker.instrument_key("INFY", "NSE")
+    assert loader.calls == ["NSE", "NSE"]  # a file fetched after 6 AM is good until the next 6 AM
+
+
+def test_a_cache_from_an_older_version_without_a_fetch_time_is_fetched_again(tmp_path):
+    (tmp_path / "upstox-instruments-NSE.json").write_text(json.dumps({"date": "2026-10-29", "exchange": "NSE", "instruments": []}), encoding="utf-8")
+    loader = Loader()
+    make(tmp_path, {}, loader=loader)[0].instrument_key("INFY", "NSE")
+    assert loader.calls == ["NSE"]
 
 
 def test_cancel_sends_a_delete_with_the_order_id_in_the_query(tmp_path):

@@ -16,7 +16,9 @@ Choices the docs leave open:
   * Funds: cash = `allocated_equity`, reserved = `block_by_trade_equity` (the per-segment block field; its exact name is inferred from the documented `block_by_trade_*` family and is an error if absent).
   * Holdings: `dematholdings` has quantity but no price, so each held stock's `average_price` comes from `portfolioholdings` (one more call per stock; the shared 100 calls per minute limit applies).
     Quantity = the plain `quantity` field (the docs do not say how `demat_avail_quantity` / `blocked_quantity` relate to it). The from_date used for `portfolioholdings` (2000-01-01) is a guess. Holdings are reported on NSE (the only exchange the docs list for `portfolioholdings`).
-  * Order list: asked per exchange (NSE, BSE) for today's date in India. Statuses: Requested, Queued, Ordered, Partially Executed, Freezed -> open; Executed -> filled; Cancelled, Expired,
+  * Exchanges: the order endpoints of the documentation list `exchange_code` as NSE and NFO only, and its introduction says BSE-listed securities are not available on Breeze API (read 2026-12-22,
+    https://api.icicidirect.com/breezeapi/documents/index.html). An order on BSE is therefore refused before anything is sent, and the order list is asked for NSE only.
+  * Order list: asked for NSE, for today's date in India. Statuses: Requested, Queued, Ordered, Partially Executed, Freezed -> open; Executed -> filled; Cancelled, Expired,
     Partially Executed And Expired, Partially Executed And Cancelled -> cancelled; Rejected -> rejected. Anything else raises. A partly filled order keeps its fill in `filled_quantity` and shows
     `open` while it is still working, `cancelled` once the remainder was cancelled or expired (the fill stays on the order).
     Filled = quantity - `pending_quantity` - `cancelled_quantity`, both required (a missing one is an error, not 0); Executed is `filled` only when that equals the order quantity, else an error.
@@ -25,7 +27,7 @@ Choices the docs leave open:
   * `user_remark` (documented: no spaces or special characters) carries the client order id when it is alphanumeric, otherwise "A" + 19 hex characters of its sha256. It is also read back on the order list.
   * Stock code: Breeze `stock_code` is not the NSE symbol for many stocks. It is looked up in the security master (zip of text files; NSEScripMaster.txt, BSEScripMaster.txt) through an injectable loader,
     cached on disk under `.athena/broker/`. A symbol not in it is an error; a Breeze code not in it (on an order or holding) is an error.
-  * Only delivery limit orders, validity `day`, long only, on NSE or BSE.
+  * Only delivery limit orders, validity `day`, long only, on NSE.
 Limits (docs): 100 calls per minute, 5000 per day, and a shared 10 orders per second for place, cancel, modify and square-off. Orders must come from the static IP registered with ICICI Direct when the
 API key was made (changeable once a week). The docs do not mention a separate switch for order placement; it is not confirmed whether the key needs one."""
 from __future__ import annotations
@@ -50,6 +52,7 @@ SECURITY_MASTER_URL = "https://directlink.icicidirect.com/MotherAppMaster/Securi
 IST = timezone(timedelta(hours=5, minutes=30))
 MASTER_FILES = {"NSE": "NSEScripMaster.txt", "BSE": "BSEScripMaster.txt"}
 MASTER_MAX_AGE_DAYS = 7
+ORDER_EXCHANGES = ("NSE",)  # the documentation's order endpoints list NSE and NFO; BSE is not offered on Breeze (read 2026-12-22)
 SESSION_HELP = "the ICICI session token expired or is invalid (it lapses every day); log in again and run exchange_api_session to get a new ICICI_SESSION_TOKEN"
 
 # Breeze status -> Athena status; anything else is an error.
@@ -110,7 +113,11 @@ def _success(answer: Any) -> Any:
     if not isinstance(answer, dict) or "Status" not in answer:
         raise BrokerApiError("icici's answer is not in the documented {Success, Status, Error} shape")
     if answer.get("Status") != 200 or answer.get("Error"):
-        raise BrokerApiError(f"icici refused the request: {str(answer.get('Error') or answer.get('Status'))[:200]}", int(answer["Status"]) if isinstance(answer.get("Status"), int) else 0)
+        # The envelope's own Status is not an HTTP answer and the documentation does not say what it means for an order (read 2026-12-22), so it never makes this a definite refusal: the error carries
+        # status 0 and a placed order stays an unknown outcome. Only a real HTTP 4xx (`_call`) counts as one.
+        if answer.get("Status") in (401, 403):
+            raise BrokerApiError(f"icici answered Status {answer.get('Status')}: {SESSION_HELP}")
+        raise BrokerApiError(f"icici refused the request: {str(answer.get('Error') or answer.get('Status'))[:200]}")
     return answer.get("Success")
 
 
@@ -294,7 +301,7 @@ class IciciBroker(LiveBroker):
     def _orders(self) -> list[Order]:
         start, end = self._window()
         out: list[Order] = []
-        for exchange in ("NSE", "BSE"):
+        for exchange in ORDER_EXCHANGES:
             rows = self._breeze("GET", "order", {"exchange_code": exchange, "from_date": start, "to_date": end})
             if rows is None:
                 continue
@@ -315,7 +322,7 @@ class IciciBroker(LiveBroker):
         product, order_type = row.get("product_type"), row.get("order_type")
         if not isinstance(product, str) or not isinstance(order_type, str) or not product.strip() or not order_type.strip():
             raise BrokerApiError("the broker's answer has an order with no product_type or order_type, so it cannot be told apart from a person's own order")
-        if product.strip().lower() != "cash" or order_type.strip().lower() != "limit" or exchange not in ("NSE", "BSE"):
+        if product.strip().lower() != "cash" or order_type.strip().lower() != "limit" or exchange not in ORDER_EXCHANGES:
             return None
         raw = " ".join(str(row.get("status", "")).split()).upper()
         status = _STATUS.get(raw)
@@ -348,8 +355,13 @@ class IciciBroker(LiveBroker):
                      message=f"icici status: {raw.title()}", placed_at=_placed_at(row.get("order_datetime")))
 
     # --- writes ------------------------------------------------------------------------------------------------------------------------------
-    def _place(self, request: OrderRequest, client_order_id: str) -> str:
-        body = {
+    def _tag_of(self, client_order_id: str) -> str:
+        return remark_for(client_order_id)
+
+    def _prepare(self, request: OrderRequest, client_order_id: str) -> dict[str, str]:
+        if request.exchange not in ORDER_EXCHANGES:
+            raise BrokerApiError(f"icici's Breeze API takes orders on {' and '.join(ORDER_EXCHANGES)} only, not on {request.exchange}; nothing was sent")
+        return {
             "stock_code": self._master.stock_code(request.symbol, request.exchange),
             "exchange_code": request.exchange,
             "product": "cash",
@@ -360,7 +372,9 @@ class IciciBroker(LiveBroker):
             "validity": "day",
             "user_remark": remark_for(client_order_id),
         }
-        success = self._breeze("POST", "order", body)
+
+    def _place(self, request: OrderRequest, client_order_id: str, prepared: dict[str, str]) -> str:
+        success = self._breeze("POST", "order", prepared)
         order_id = success.get("order_id") if isinstance(success, dict) else None
         if not isinstance(order_id, (str, int)) or not str(order_id).strip():
             raise BrokerApiError("icici's answer to the order has no order_id")

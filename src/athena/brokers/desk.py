@@ -40,8 +40,10 @@ STATE_TEXT = {
 
 
 def _is_definite_refusal(exc: BaseException) -> bool:
-    """Whether a failed send is known NOT to have placed an order: the broker answered with an HTTP 4xx (an adapter's `BrokerApiError.status`). Anything else (a timeout, a dropped connection, an
+    """Whether a failed send is known NOT to have placed an order: the adapter raised before sending anything (`NotSent`), or the broker answered with an HTTP 4xx (an adapter's `BrokerApiError.status`). Anything else (a timeout, a dropped connection, an
     answer with no order id, an unknown error) may have reached the broker."""
+    if getattr(exc, "nothing_sent", False) is True:  # raised by an adapter before anything reached the broker's order endpoint
+        return True
     status = getattr(exc, "status", None)
     return isinstance(status, int) and not isinstance(status, bool) and 400 <= status < 500
 

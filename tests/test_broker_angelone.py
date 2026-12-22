@@ -5,7 +5,7 @@ import pytest
 
 from athena.brokers.live import angelone
 from athena.brokers.live.angelone import AngelOneBroker, cached_scrip_master, parse_time
-from athena.brokers.live.base import BrokerApiError
+from athena.brokers.live.base import BrokerApiError, NotSent
 from athena.brokers.model import OrderRequest
 
 SETTINGS = {"ANGEL_API_KEY": "KEY123", "ANGEL_PUBLIC_IP": "203.0.113.5", "ANGEL_MAC_ADDRESS": "aa:bb:cc:dd:ee:ff"}
@@ -121,15 +121,17 @@ def test_unknown_symbol_or_wrong_series_sends_nothing(tmp_path):
     fake = Fake(placeOrder=ok({"orderid": "7"}))
     b = make(tmp_path, fake)
     for symbol in ("NOSUCH", "ONLYBE"):
-        with pytest.raises(BrokerApiError, match="not in Angel One"):
-            b._place(req(symbol=symbol), "c1")
+        with pytest.raises(NotSent, match="not in Angel One"):
+            b.place(req(symbol=symbol), f"c-{symbol}")
     assert fake.calls == []
+    assert b.unresolved() == {}  # nothing was sent, so nothing is left for a person to resolve
 
 
 def test_place_without_orderid_raises(tmp_path):
     for data in ({"script": "SBIN-EQ"}, None, {"orderid": ""}):
+        b = make(tmp_path, Fake(placeOrder=ok(data)))
         with pytest.raises(BrokerApiError):
-            make(tmp_path, Fake(placeOrder=ok(data)))._place(req(), "c1")
+            b._place(req(), "c1", b._prepare(req(), "c1"))
 
 
 def test_status_false_body_is_an_error_with_the_message(tmp_path):
@@ -216,7 +218,7 @@ def test_complete_with_a_different_filled_quantity_raises(tmp_path):
         make(tmp_path, Fake(getOrderBook=ok([row(orderstatus="complete", filledshares="3", averageprice=100.5)]))).orders()
 
 
-def test_a_token_the_sdk_already_prefixed_with_bearer_is_not_prefixed_twice():
+def test_a_token_the_sdk_already_prefixed_with_bearer_is_not_prefixed_twice(tmp_path):
     from athena.brokers.live.angelone import AngelOneBroker
 
     sent = []
@@ -225,6 +227,6 @@ def test_a_token_the_sdk_already_prefixed_with_bearer_is_not_prefixed_twice():
         sent.append(headers["Authorization"])
         return 200, {"status": True, "data": {"availablecash": "1000.50"}}
 
-    broker = AngelOneBroker(settings={"ANGEL_API_KEY": "k", "ANGEL_CLIENT_CODE": "c", "ANGEL_PIN": "p", "ANGEL_TOTP_SECRET": "s"}, transport=transport, login_fn=lambda: "Bearer abc.def.ghi")
+    broker = AngelOneBroker(settings={"ANGEL_API_KEY": "k", "ANGEL_CLIENT_CODE": "c", "ANGEL_PIN": "p", "ANGEL_TOTP_SECRET": "s"}, transport=transport, ledger_dir=tmp_path, login_fn=lambda: "Bearer abc.def.ghi")
     assert broker.funds().cash == 1000.5
     assert sent == ["Bearer abc.def.ghi"]

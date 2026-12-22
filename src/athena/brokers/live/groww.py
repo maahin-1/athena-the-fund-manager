@@ -12,8 +12,10 @@ Facts used: every call sends `Authorization: Bearer <token>`, `Accept: applicati
 the settings file each morning (see docs/brokers/groww.md). Orders: POST /v1/order/create, POST /v1/order/cancel, GET /v1/order/list. `order_reference_id` (8 to 20 characters, alphanumeric,
 at most two hyphens) carries the client order id. Answers are `{"status": "SUCCESS"|"FAILURE", "payload": {...}}`.
 
-Not confirmed by the documentation (see the docs file): whether the NSE equity `trading_symbol` has a `-EQ` suffix, the time zone of `created_at`, the page numbering of the order list, and which
-exchange a holding is on."""
+The order list takes `segment`, `page` (numbered from 0) and `page_size` (at most 100) (https://groww.in/trade-api/docs/curl/orders, read 2026-12-22): the adapter reads pages until one is short, and
+fails closed when a page repeats or there are more than MAX_PAGES of them.
+
+Not confirmed by the documentation (see the docs file): whether the NSE equity `trading_symbol` has a `-EQ` suffix, the time zone of `created_at`, and which exchange a holding is on."""
 from __future__ import annotations
 
 import hashlib
@@ -26,7 +28,9 @@ from athena.brokers.model import Funds, Holding, Order, OrderRequest
 
 BASE_URL = "https://api.groww.in"
 IST = timezone(timedelta(hours=5, minutes=30))
-PAGE_SIZE = 100
+PAGE_SIZE = 100  # the largest the documentation allows
+MAX_PAGES = 20  # 2,000 orders in a day is far beyond a delivery account; more is refused rather than read without end
+TOKEN_HELP = "the Groww access token expired or is invalid (it expires every day at 6:00 AM); put a new one in GROWW_ACCESS_TOKEN (see docs/brokers/groww.md)"
 
 # Groww status -> Athena status. A status not listed here is an error, never a guess.
 STATUS_MAP = {
@@ -60,7 +64,12 @@ class GrowwBroker(LiveBroker):
         return headers
 
     def _payload(self, method: str, path: str, params: dict[str, Any] | None = None, json: Any = None) -> dict[str, Any]:  # noqa: A002
-        body = self._call(method, BASE_URL + path, headers=self._headers(json is not None), params=params, json=json)
+        try:
+            body = self._call(method, BASE_URL + path, headers=self._headers(json is not None), params=params, json=json)
+        except BrokerApiError as exc:
+            if exc.status in (401, 403):
+                raise BrokerApiError(f"groww answered HTTP {exc.status}: {TOKEN_HELP}", exc.status) from None
+            raise
         if not isinstance(body, dict) or body.get("status") != "SUCCESS" or not isinstance(body.get("payload"), dict):
             raise BrokerApiError(f"groww answered without a SUCCESS payload: {str(body)[:300]}")
         return body["payload"]
@@ -91,24 +100,33 @@ class GrowwBroker(LiveBroker):
         return out
 
     def _orders(self) -> list[Order]:
-        payload = self._payload("GET", "/v1/order/list", params={"segment": "CASH", "page_size": PAGE_SIZE})
-        rows = payload.get("order_list")
-        if not isinstance(rows, list):
-            raise BrokerApiError("the broker's answer has no order_list")
-        if len(rows) >= PAGE_SIZE:
-            # Page numbering is not documented (see docs/brokers/groww.md), so a full page may hide more orders: stop rather than ignore the rest.
-            raise BrokerApiError(f"groww returned {len(rows)} orders, a full page; the order list has no documented paging, so the rest cannot be read")
+        rows: list[Any] = []
+        seen: set[str] = set()
+        for page in range(MAX_PAGES):
+            payload = self._payload("GET", "/v1/order/list", params={"segment": "CASH", "page": page, "page_size": PAGE_SIZE})
+            batch = payload.get("order_list")
+            if not isinstance(batch, list):
+                raise BrokerApiError("the broker's answer has no order_list")
+            ids = {str(r.get("groww_order_id")) for r in batch if isinstance(r, dict) and r.get("groww_order_id")}
+            if ids & seen:  # the same orders again: the page number is not being honoured, so the rest cannot be read
+                raise BrokerApiError(f"groww returned orders from an earlier page again on page {page}; its paging is not being honoured, so the order list cannot be read in full")
+            seen |= ids
+            rows += batch
+            if len(batch) < PAGE_SIZE:
+                break
+        else:
+            raise BrokerApiError(f"groww's order list runs to more than {MAX_PAGES} pages of {PAGE_SIZE}; the rest cannot be read")
         return [o for o in (self._map_order(r) for r in rows) if o is not None]
 
     def _map_order(self, row: Any) -> Order | None:
         if not isinstance(row, dict):
             raise BrokerApiError("an order in the broker's answer is not an object")
+        # An order placed by hand in the app (market, intraday, other exchange) is not Athena's: skipped before its id, status or price is read, so it can never break the list.
+        if str(row.get("product") or "").upper() != "CNC" or str(row.get("order_type") or "").upper() != "LIMIT" or str(row.get("exchange") or "").upper() not in ("NSE", "BSE"):
+            return None
         order_id = str(row.get("groww_order_id") or "").strip()
         if not order_id:
             raise BrokerApiError("an order in the broker's answer has no groww_order_id")
-        # An order placed by hand in the app (market, intraday, other exchange) is not Athena's: skipped before any status or price is read, so it can never break the list.
-        if str(row.get("product") or "").upper() != "CNC" or str(row.get("order_type") or "").upper() != "LIMIT" or str(row.get("exchange") or "").upper() not in ("NSE", "BSE"):
-            return None
         raw_status = str(row.get("order_status") or "").strip().upper()
         status = STATUS_MAP.get(raw_status)
         if status is None:
@@ -134,12 +152,17 @@ class GrowwBroker(LiveBroker):
         )
 
     # --- writes ------------------------------------------------------------------------------------------------------------------------------
-    def _place(self, request: OrderRequest, client_order_id: str) -> str:
-        body = {
+    def _tag_of(self, client_order_id: str) -> str:
+        return reference_id(client_order_id)
+
+    def _prepare(self, request: OrderRequest, client_order_id: str) -> dict[str, Any]:
+        return {
             "trading_symbol": request.symbol, "quantity": request.quantity, "price": request.limit_price, "validity": "DAY", "exchange": request.exchange,
             "segment": "CASH", "product": "CNC", "order_type": "LIMIT", "transaction_type": request.side, "order_reference_id": reference_id(client_order_id),
         }
-        payload = self._payload("POST", "/v1/order/create", json=body)
+
+    def _place(self, request: OrderRequest, client_order_id: str, prepared: dict[str, Any]) -> str:
+        payload = self._payload("POST", "/v1/order/create", json=prepared)
         order_id = str(payload.get("groww_order_id") or "").strip()
         if not order_id:
             raise BrokerApiError("groww accepted the request but gave no groww_order_id")

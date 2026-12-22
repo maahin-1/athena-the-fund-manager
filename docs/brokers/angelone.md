@@ -2,11 +2,14 @@
 
 Code: `src/athena/brokers/live/angelone.py`. Delivery (DELIVERY/CNC) limit orders on NSE/BSE only, long only.
 
+## Rules since 1 April 2026
+API orders are accepted only from the primary static IP registered with Angel One (a secondary may be added, the IP can change once per calendar week, one IP maps to one client); market and IOC orders are prohibited for algorithmic trading; above 10 orders per second per exchange or segment an exchange registration id is needed (Angel One's announcement page, read 2026-12-22). Athena sends delivery LIMIT, DAY orders one at a time, each typed at a console, and no registration id. It does not know your registered IP and does not check it: the header sends `ANGEL_PUBLIC_IP` when set and otherwise this machine's own local address, and the order is sent either way (decision BR3, refusing an order when the setting is missing, was not built and is left to the owner). See [verification-2026-12.md](verification-2026-12.md) for what was read in the documentation on 2026-12-22, what the offline tests cover, and what only a real account can show. No real order has been sent through this adapter.
+
 ## Access steps
 1. Have an Angel One trading account with TOTP enabled (the text key beside the QR code is the TOTP secret).
 2. Create a SmartAPI app at https://smartapi.angelone.in to get the API key.
 3. Put the settings below in the settings file (values never in code, docs or logs).
-4. Register your static IP with Angel One if its API terms ask for one (see "Not verified").
+4. Register your static IP with Angel One (required for API orders since 1 April 2026) and put it in `ANGEL_PUBLIC_IP`.
 
 ## Settings (names only)
 Required: `ANGEL_API_KEY`, `ANGEL_CLIENT_CODE`, `ANGEL_PIN`, `ANGEL_TOTP_SECRET`.
@@ -23,16 +26,15 @@ Host `https://apiconnect.angelone.in`. Headers: `Authorization: Bearer <jwt>`, `
 - Symbol tokens come from `OpenAPIScripMaster.json`, filtered to NSE/BSE equity rows and cached in `.athena/broker/angelone-scrip-master.json`, refetched on the first use of each India-time day. Only the `-EQ` series resolves; anything else is an error.
 - Orders in the book that are not DELIVERY LIMIT on NSE/BSE (placed in the app) are skipped.
 
-## Verified, and where (read 2026-10-29)
-- Endpoint paths, header names and default header values, place/cancel/book call shapes, README order example (no `ordertag` in it): SDK source `smartapi-python` 1.5.3 (`SmartApi/smartConnect.py`) and https://github.com/angel-one/smartapi-python
-- `ordertag` exists on placeOrder and getOrderBook, limit 20 characters (from Nov 2024): forum, https://smartapi.angelone.in/smartapi/forum/post/17334
-- Order book `updatetime` looks like `16-May-2024 11:18:11`; `status` plus `orderstatus` both exist; `uniqueorderid` returned: forum posts found via search on https://smartapi.angelone.in/smartapi/forum
+## Read in the documentation (2026-12-22; code first read 2026-10-29)
+- The five paths, the header names, the place and cancel bodies and `data.orderid`, and the JWT "Bearer " prefix the adapter strips: SDK source https://raw.githubusercontent.com/angel-one/smartapi-python/main/SmartApi/smartConnect.py and https://github.com/angel-one/smartapi-python (the SDK, not the docs site).
+- Static IP, market/IOC ban and the 10-per-second threshold: https://www.angelone.in/news/market-updates/what-s-changing-in-angel-one-s-smartapi-access-from-april-1-2026 (Angel One announcement page).
+- `ordertag` of 20 characters, refused with AB4008 above it: a forum post, https://smartapi.angelone.in/smartapi/forum/post/17334 (a forum, not documentation).
 
-## NOT verified
-- https://smartapi.angelone.in/docs and /docs/Orders could not be read (JavaScript page). Response field names for getRMS and getAllHolding, whether `availablecash` already excludes margin blocked by open buys, and whether holding `quantity` includes T1 shares are from memory of the API, not read.
-- The full list of `orderstatus` strings: Angel has not published one (forum says the docs will be updated). The mapped set (open, open pending, trigger pending, validation pending, put order req received, modify pending, modify validation pending, modified, cancel pending, not modified, not cancelled, complete, cancelled, rejected) is partly a guess; unmapped strings raise. After-market order strings (`after market order req received`, `modify after market order req received`, `amo req received`, `amo submitted`) are mapped to open but are NOT confirmed by the SDK or docs. `complete` is filled only when `filledshares` equals the order quantity, else an error. Partial fills are assumed to show as open with `filledshares` above zero.
-- Whether `ordertag` accepts every character in a client order id, and whether squareoff/stoploss "0" are still wanted for delivery orders.
-- The SEBI/SmartAPI static-IP and API-order rules: not found in anything read. Check the SmartAPI site before going live; the adapter does not enforce an IP.
-- Rate limits (forum reports roughly 1 request/second for the order book): not enforced here.
-- Cancel uses the `variety` the order book reports for that order.
+## Not stated, or could not be read
+- https://smartapi.angelone.in/docs, /docs/Orders and /docs/RateLimit are JavaScript pages that returned only a title (2026-12-22). So the status strings, the error codes, the rate limit, the token lifetime (forum posts say 00:00 each day) and the response field names (`availablecash`, `holdings`, `averageprice`, `filledshares`, `updatetime`, `ordertag`, `variety`) are not read from documentation.
+- The mapped status set (18 strings) is partly a guess; an unmapped one raises. After-market strings are mapped to open without a source. `complete` is filled only when `filledshares` equals the order quantity.
+- Whether a business refusal comes as HTTP 200 with `status` false (the adapter assumes so, and then keeps the order as an unknown outcome: it blocks an identical order until a person resolves it). No page read says.
+- Whether Angel One checks the `X-ClientPublicIP` header or the address the request really comes from; whether `squareoff` and `stoploss` "0" are wanted for delivery; the scrip-master address and columns.
+- Rate limits are not enforced here (Angel One's own pages give 10 and 9 per second).
 - No call to a trading endpoint has been made against the real service.

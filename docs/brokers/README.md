@@ -9,9 +9,22 @@ Athena places orders through one broker-neutral desk. You choose the broker; not
 | Angel One (SmartAPI) | `angelone` | [angelone.md](angelone.md) | adapter written from the SDK source (its docs site cannot be read by a script) |
 | ICICI Direct (Breeze) | `icici` | [icici.md](icici.md) | adapter written from the published API docs and SDK |
 | Upstox | `upstox` | [upstox.md](upstox.md) | adapter written from the published API docs |
+| All five | | [verification-2026-12.md](verification-2026-12.md) | dated report of December 2026: what each adapter does, what the documentation said, what the offline tests cover, what only a real account can show |
 
-These are the five largest brokers by NSE active clients (September 2026). **None of them has been tried with a real account yet.** Each guide lists what was confirmed from the documentation and what
-could not be. Start with paper trading, then send the smallest real order you can through one broker and read the result before trusting it with more.
+These are the five largest brokers by NSE active clients (September 2026). **None of them has been tried with a real account yet.** Each guide lists what was read in the documentation and what
+could not be, and the dated report [verification-2026-12.md](verification-2026-12.md) sets out, for all five, what the adapter does, what the published documentation said on 2026-12-22, what the offline tests cover and what only a real account can show. Start with paper trading, then send the smallest real order you can through one broker and read the result before trusting it with more.
+
+## Rules since 1 April 2026
+
+From the SEBI circulars of 4 February 2025 and 30 September 2025 (which moved the start to 1 April 2026) and the brokers' own pages, read in public documents on 2026-12-22 (details and URLs in [verification-2026-12.md](verification-2026-12.md)):
+
+- **Static IP.** API orders are accepted only from an IP address registered with the broker (Angel One, Zerodha, Upstox and ICICI Direct say so on their own pages; for Groww only a blog page says so). Up to two addresses (a primary and a secondary), changeable about once a week. Reads are not restricted at Zerodha and Upstox.
+- **Order-rate threshold.** The pages give 10 orders per second (a broker page for Angel One and Upstox; ICICI Direct's shared order limit; Zerodha's figure is from a blog post). Above it an algorithm must be registered with the exchange and carry an algo or registration id.
+- **Market and IOC orders.** Angel One says they are prohibited for algorithmic trading; Upstox blocks market orders for API users; the other pages read say nothing.
+- **Your own account.** One address maps to one client (Angel One), and Zerodha's terms (clause 13) forbid a third party using the registered address. Use Athena for your own account only.
+- **Zerodha's terms (clause 2e)** say the APIs are not meant for fully automated trades without manual intervention. Athena sends nothing without a person typing the order at a console; whether that satisfies the clause is for you to decide.
+
+What Athena does about it: it sends delivery **limit** orders with validity DAY only, one at a time, each typed back by a person at a console, which keeps it far below any threshold, and it sends no algo id. What it does **not** do: it does not know which address you registered and does not check it. Angel One's adapter sends `ANGEL_PUBLIC_IP` when you set it and otherwise this machine's own local address as the public-IP header, and sends the order either way; an order from an unregistered address is for the broker to refuse (decision BR3, an order refusal in the adapter, was not built and is left to the owner).
 
 ## Turning on real orders
 
@@ -50,7 +63,7 @@ What this does **not** protect against: a program running as you that reads your
 
 ## Limits worth knowing
 
-- Delivery (CNC) limit orders on NSE and BSE only, long only. No market orders, no intraday, no F&O.
+- Delivery (CNC) limit orders on NSE and BSE only (ICICI Direct: NSE only, because Breeze does not offer BSE), long only. No market orders, no intraday, no F&O.
 - The daily-loss limit works from the realised profit and loss the desk records, so it is measured for paper trading only. Real brokers do not give it per order: for a real broker it is UNAVAILABLE (see
   above), and the limits that bite are order value, orders per day, money deployed and the allow-list. Check your broker's own report. Nothing here reconciles a real account's loss; that needs a separately
   authorised live programme and has not been done.

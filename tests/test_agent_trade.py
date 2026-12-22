@@ -12,7 +12,7 @@ from datetime import date, datetime, timedelta
 
 import pytest
 
-from athena.agent import cli, t_research, t_status, t_trade, tools
+from athena.agent import cli, schema, t_research, t_status, t_trade, tools
 from athena.brokers.desk import BrokerError, KillReport, Refused
 from athena.brokers.live.base import BrokerApiError
 from athena.brokers.model import Funds, Holding, Order, OrderError, OrderRequest
@@ -25,6 +25,8 @@ tools.load_all()
 TOKEN = "tok-AbCd1234EfGh"
 LIVE = "live_delivery"
 CONFIRM_AT_CONSOLE = "a person runs python -m athena.brokers preview SYMBOL SIDE QTY PRICE --reason ... at a console and confirms there"
+CANCEL_AT_CONSOLE = "a person runs python -m athena.brokers cancel ORDER_ID at a console, or trade_kill switches trading off and cancels every open order"
+REAL_CANCEL_AT_CONSOLE = "real orders are cancelled by a person at a console"
 
 
 class FakeLimits:
@@ -431,10 +433,99 @@ def test_orders_gives_the_order_list(world):
     assert got["data"][0]["request"]["symbol"] == "SBIN"
 
 
-def test_cancel_cancels_one_order(world):
+def test_cancel_in_paper_mode_still_cancels_one_order(world):
     got = tools.call("trade_cancel", {"order_id": "paper-1"})
     assert got["ok"] is True and got["data"]["status"] == "cancelled"
     assert world.cancels == ["paper-1"]
+
+
+def test_cancel_refused_in_live_mode_without_touching_the_desk(world, monkeypatch):
+    world.limits = FakeLimits(LIVE, "zerodha")
+
+    def _never():
+        raise AssertionError("a desk was built for a live cancel")
+
+    monkeypatch.setattr(t_trade, "_desk", _never)
+    got = tools.call("trade_cancel", {"order_id": "ord-1"})
+    assert got["ok"] is False
+    assert got["error"] == REAL_CANCEL_AT_CONSOLE
+    assert got["hint"] == CANCEL_AT_CONSOLE
+    assert world.desk_calls == 0 and world.cancels == []
+
+
+@pytest.mark.parametrize("flip", ["desk_mode", "broker_live"])
+def test_cancel_refuses_when_the_desk_is_live_though_the_first_read_said_paper(world, flip):
+    """The limits file switched to live between the tool's read and the desk's own read."""
+    assert world.limits.mode == "paper"
+    if flip == "desk_mode":
+        world.desk_mode = LIVE
+    else:
+        world.broker_live = True
+    got = tools.call("trade_cancel", {"order_id": "ord-1"})
+    assert got["ok"] is False
+    assert got["error"] == REAL_CANCEL_AT_CONSOLE
+    assert got["hint"] == CANCEL_AT_CONSOLE
+    assert world.cancels == []  # cancel was never called
+
+
+@pytest.mark.parametrize(
+    ("desk_limits", "broker"),
+    [
+        (_NO_LIMITS, FakeBroker(False)),  # a desk that does not say what mode it is in
+        (None, FakeBroker(False)),
+        (FakeLimits("read_only"), FakeBroker(False)),  # anything but "paper"
+        (FakeLimits("paper"), object()),  # a broker that does not say whether it is live
+        (FakeLimits("paper"), types.SimpleNamespace(live=None)),
+        (FakeLimits("paper"), types.SimpleNamespace(live=0)),  # only the value False is paper
+        (FakeLimits("paper"), FakeBroker(True)),  # a live broker
+    ],
+)
+def test_cancel_is_refused_unless_the_desk_and_the_broker_both_say_paper(world, monkeypatch, desk_limits, broker):
+    desk = FakeDesk(world)
+    if desk_limits is _NO_LIMITS:
+        del desk.limits
+    else:
+        desk.limits = desk_limits
+    monkeypatch.setattr(t_trade, "_desk", lambda: (desk, broker))
+    got = tools.call("trade_cancel", {"order_id": "ord-1"})
+    assert got["ok"] is False
+    assert got["error"] == REAL_CANCEL_AT_CONSOLE
+    assert world.cancels == []  # cancel was never called
+
+
+def test_cancel_with_unreadable_limits_fails_without_touching_the_desk(world):
+    world.limits_error = LimitsError("the limits file is not valid JSON")
+    got = tools.call("trade_cancel", {"order_id": "ord-1"})
+    assert got["ok"] is False
+    assert world.desk_calls == 0 and world.cancels == []
+
+
+def test_kill_still_cancels_in_live_mode(world):
+    """A live desk: the kill switch is the one agent tool that reaches real orders, and it still works."""
+    world.limits = FakeLimits(LIVE, "zerodha")
+    world.desk_mode = LIVE
+    world.broker_live = True
+    got = tools.call("trade_kill", {})
+    assert got["ok"] is True
+    assert world.kills == 1
+    assert got["data"]["cancelled"] == ["ath-1", "ath-2"]
+
+
+def test_the_agents_guide_does_not_say_trade_cancel_acts_on_real_orders():
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parents[1] / "docs" / "agents.md").read_text(encoding="utf-8")
+    assert "`trade_cancel` and `trade_kill` act on real orders" not in text
+    assert "only `trade_kill` acts on real orders" in text
+
+
+def test_trade_cancel_summary_says_paper_only_and_names_the_kill_switch():
+    summary = tools.REGISTRY["trade_cancel"].summary
+    assert summary == "Cancel one open paper order (in live mode a person cancels at a console; trade_kill is always available)"
+    assert "trade_cancel" not in schema.ACTS_ON_BROKER_TOOLS and "trade_kill" in schema.ACTS_ON_BROKER_TOOLS
+    text = schema.describe(tools.REGISTRY["trade_cancel"])
+    assert text.startswith(summary) and "paper" in text and "trade_kill" in text
+    assert "acts on real orders" not in text
 
 
 def test_cancel_of_an_unknown_order_is_a_failure(world):
