@@ -5,6 +5,7 @@ an answer with ``ok`` false; a fault of the store (the folder cannot be written,
 from __future__ import annotations
 
 import contextlib
+import re
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -32,7 +33,7 @@ def jobs_view(argv: Sequence[str]) -> int:
         return _print(fail("jobs_view takes no arguments", ""))
     with contextlib.redirect_stdout(sys.stderr):
         tools.load_all()
-        result = t_jobs.jobs_list()
+        result = t_jobs.jobs_list(background=True)  # the helper is shared and long-lived: the scheduler is never waited for here
     return _print(result)
 
 
@@ -46,17 +47,17 @@ def jobs_set(argv: Sequence[str]) -> int:
         return _print(fail("enabled must be true or false", _BAD))
     hours = None
     if "every_hours" in found:
+        text = found["every_hours"][0]
         try:
-            hours = float(found["every_hours"][0])
+            if not re.fullmatch(r"[0-9]+(\.[0-9]+)?", text):  # the form the server writes: plain digits, no sign, exponent, spaces, underscores or words
+                raise ValueError(text)
+            hours = float(text)
         except ValueError:
             return _print(fail("every_hours must be a number of hours", f"from {switches.MIN_HOURS:g} to {switches.MAX_HOURS}"))
     name, root = found["name"][0], Path(paths.ROOT)
     path = root / supervisor.CONFIG_PATH
     try:
-        if enabled is not None:
-            switches.set_enabled(name, enabled, path)
-        if hours is not None:
-            switches.set_every(name, hours, path)
+        switches.set_job(name, enabled, hours, path)  # both values checked first, written together: a refusal changes nothing
     except switches.SwitchesUnusable as exc:
         return _print(fail(str(exc), "fix the file by hand or delete it; it is not overwritten"))
     except ValueError as exc:

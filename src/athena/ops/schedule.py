@@ -116,16 +116,16 @@ def cron_lines(root: Path, python: str, times: tuple[str, ...] = TIMES) -> list[
     return lines
 
 
-def _run(argv: list[str], input: str | None = None) -> subprocess.CompletedProcess:  # noqa: A002
+def _run(argv: list[str], input: str | None = None, timeout: float = TIMEOUT_SECONDS) -> subprocess.CompletedProcess:  # noqa: A002
     """The only call of `schtasks` and `crontab`: no shell, a 30 second limit. Tests replace it; the test suite's guard makes it fail if one forgets to."""
     extra: dict[str, Any] = {"encoding": "oem", "creationflags": 0x08000000} if _windows() else {}  # the console's own code page; no console window flashing up
-    return subprocess.run(argv, input=input, capture_output=True, text=True, errors="replace", timeout=TIMEOUT_SECONDS, shell=False, check=False, **extra)
+    return subprocess.run(argv, input=input, capture_output=True, text=True, errors="replace", timeout=timeout, shell=False, check=False, **extra)
 
 
-def _call(argv: list[str], input: str | None = None) -> subprocess.CompletedProcess:  # noqa: A002
-    """`_run`, but a program that is missing or does not answer in time is a result (exit 127 with the reason), not an exception."""
+def _call(argv: list[str], input: str | None = None, timeout: float | None = None) -> subprocess.CompletedProcess:  # noqa: A002
+    """`_run`, but a program that is missing or does not answer in time is a result (exit 127 with the reason), not an exception. `timeout` shortens the limit of one call."""
     try:
-        return _run(argv, input=input)
+        return _run(argv, input=input) if timeout is None else _run(argv, input=input, timeout=timeout)
     except (OSError, subprocess.SubprocessError) as exc:
         return subprocess.CompletedProcess(argv, 127, "", f"could not be run: {type(exc).__name__}")
 
@@ -154,13 +154,13 @@ def _times_of_xml(text: str) -> tuple[list[str], str]:
     return times, command
 
 
-def _windows_call(args: list[str]) -> subprocess.CompletedProcess:
-    return _call(["schtasks", *args])
+def _windows_call(args: list[str], timeout: float | None = None) -> subprocess.CompletedProcess:
+    return _call(["schtasks", *args], timeout=timeout)
 
 
-def _cron_table() -> tuple[list[str], str]:
+def _cron_table(timeout: float | None = None) -> tuple[list[str], str]:
     """`(lines of the user's crontab, a problem text)`. No table yet is an empty one, not an error."""
-    done = _call(["crontab", "-l"])
+    done = _call(["crontab", "-l"], timeout=timeout)
     if done.returncode == 0:
         return (done.stdout or "").splitlines(), ""
     if _missing(done):
@@ -215,16 +215,16 @@ def disable(root: Path) -> dict[str, Any]:
     return _result(root, False, TIMES, "")
 
 
-def status(root: Path) -> dict[str, Any]:
-    """Whether this checkout's task is registered, and when and what it runs."""
+def status(root: Path, timeout: float | None = None) -> dict[str, Any]:
+    """Whether this checkout's task is registered, and when and what it runs. `timeout` (seconds) shortens the limit of the one call it makes; a program that is too slow is a `problem`."""
     root = Path(root).resolve()
     if _windows():
-        done = _windows_call(["/Query", "/TN", task_name(root), "/XML"])
+        done = _windows_call(["/Query", "/TN", task_name(root), "/XML"], timeout)
         if done.returncode == 0:
             times, command = _times_of_xml(done.stdout or "")
             return _result(root, True, tuple(times), command)
         return _result(root, False, TIMES, "", "" if _missing(done) else _failure("schtasks", done))
-    kept, problem = _cron_table()
+    kept, problem = _cron_table(timeout)
     mine = [line for line in kept if _mine(line, root)]
     if not mine:
         return _result(root, False, TIMES, "", problem)

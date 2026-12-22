@@ -154,15 +154,15 @@ def test_a_crontab_that_cannot_be_read_is_not_overwritten(posix, tmp_path, monke
 
 
 def test_the_scheduler_is_never_reached_unless_a_test_fakes_it():
-    with pytest.raises(AssertionError):
+    with pytest.raises(pytest.fail.Exception):
         schedule._run(["schtasks", "/Query"])
 
 
 def test_the_guard_cannot_be_undone_by_a_test(monkeypatch):
     monkeypatch.undo()
-    with pytest.raises(AssertionError):
+    with pytest.raises(pytest.fail.Exception):
         schedule._run(["crontab", "-l"])
-    with pytest.raises(AssertionError):
+    with pytest.raises(pytest.fail.Exception):
         schedule.status(Path("anywhere"))
 
 

@@ -1273,13 +1273,17 @@ async fn api_setup(State(state): State<AppState>) -> Response {
 }
 
 /// The answer to a refused or unavailable jobs operation. `bad` is the status for the helper's own refusal: 502 for a read, 400 for a change the caller asked for. A request that was sent and
-/// whose answer was lost says `may_have_run`: the switch may be changed, or the job started.
-fn jobs_fault(fault: crate::models::Fault, bad: StatusCode) -> Response {
+/// whose answer was lost says `may_have_run`: the switch may be changed, or the job started. For a request that changes something (`changes`) that is so for every reason except the three that mean
+/// nothing was sent: the queue was full, every helper was held, or the helper never started. An expired, cancelled or unconfirmed request had been sent. A read never changes anything.
+fn jobs_fault(fault: crate::models::Fault, bad: StatusCode, changes: bool) -> Response {
     use crate::models::Fault;
     match fault {
         Fault::Refused { error, hint } => (bad, Json(serde_json::json!({"error": error, "hint": hint}))).into_response(),
         Fault::Store { error, hint } => models_store_fault(error, hint),
-        Fault::Unavailable(reason) => (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error": "the jobs could not be reached now", "reason": reason, "may_have_run": reason == "may_have_run"}))).into_response(),
+        Fault::Unavailable(reason) => {
+            let may_have_run = changes && !matches!(reason, "queue_full" | "held" | "helper_failed");
+            (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error": "the jobs could not be reached now", "reason": reason, "may_have_run": may_have_run}))).into_response()
+        }
     }
 }
 
@@ -1287,7 +1291,7 @@ fn jobs_fault(fault: crate::models::Fault, bad: StatusCode) -> Response {
 async fn jobs_table(State(state): State<AppState>) -> Response {
     match state.models.ask(HelperOp::JobsView, Vec::new()).await {
         Ok(data) => Json(data).into_response(),
-        Err(fault) => jobs_fault(fault, StatusCode::BAD_GATEWAY),
+        Err(fault) => jobs_fault(fault, StatusCode::BAD_GATEWAY, false),
     }
 }
 
@@ -1306,7 +1310,7 @@ async fn jobs_put(State(state): State<AppState>, Path(name): Path<String>, body:
     };
     match state.models.ask(HelperOp::JobsSet, args).await {
         Ok(data) => Json(data).into_response(),
-        Err(fault) => jobs_fault(fault, StatusCode::BAD_REQUEST),
+        Err(fault) => jobs_fault(fault, StatusCode::BAD_REQUEST, true),
     }
 }
 
@@ -1316,12 +1320,13 @@ async fn jobs_run_post(State(state): State<AppState>, Path(name): Path<String>) 
     }
     match state.models.ask(HelperOp::JobsRun, vec![format!("name={name}")]).await {
         Ok(data) if data["started"] == true => (StatusCode::ACCEPTED, Json(serde_json::json!({"started": true, "pid": data["pid"]}))).into_response(),
-        Ok(data) => (
+        Ok(data) if data["started"] == false && data["refused"].is_string() => (
             StatusCode::CONFLICT,
             Json(serde_json::json!({"error": data["refused"], "lock": data["lock"], "holder_pid": data["holder_pid"], "holder_job": data["holder_job"]})),
         )
             .into_response(),
-        Err(fault) => jobs_fault(fault, StatusCode::BAD_REQUEST),
+        Ok(_) => jobs_fault(crate::models::Fault::Unavailable("bad_reply"), StatusCode::BAD_REQUEST, true), // an answer that is neither started nor a refusal: the job may have started
+        Err(fault) => jobs_fault(fault, StatusCode::BAD_REQUEST, true),
     }
 }
 
@@ -2723,6 +2728,47 @@ for line in sys.stdin:
         let r = page_request(port, Method::POST, "/api/jobs/prices/run").send().await.unwrap();
         assert_eq!(r.status(), 503);
         assert_eq!(r.json::<serde_json::Value>().await.unwrap()["may_have_run"], false, "a helper that never started cannot have started the job");
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_request_that_was_sent_and_lost_says_it_may_have_run_whatever_the_reason() {
+        // expired (the deadline passed) and unconfirmed (its helper could not be ended): the change may have been made or the job started
+        let cases: [(fn(HelperOp) -> HelperResult, &str); 3] = [(|_op| HelperResult::Expired { job: 1 }, "deadline"), (|_op| HelperResult::Unconfirmed { job: 1 }, "cancel_unconfirmed"), (|_op| HelperResult::Cancelled { job: 1 }, "shutting_down")];
+        for (reply, reason) in cases {
+            let (port, _state, stop, _asked) = start_models(reply).await;
+            for (method, path) in [(Method::PUT, "/api/jobs/prices"), (Method::POST, "/api/jobs/prices/run")] {
+                let request = page_request(port, method.clone(), path);
+                let r = if method == Method::PUT { request.json(&serde_json::json!({"enabled": false})).send().await.unwrap() } else { request.send().await.unwrap() };
+                assert_eq!(r.status(), 503, "{method} {reason}");
+                let body = r.json::<serde_json::Value>().await.unwrap();
+                assert_eq!((body["reason"].clone(), body["may_have_run"].clone()), (serde_json::json!(reason), serde_json::json!(true)), "{method} {reason}");
+            }
+            stop.cancel();
+        }
+        // refused at admission: nothing was sent
+        let (port, _state, stop, _asked) = start_models(|_op| HelperResult::Refused(crate::bounded::Refusal::QueueFull { capacity: 1 })).await;
+        for (method, path) in [(Method::PUT, "/api/jobs/prices"), (Method::POST, "/api/jobs/prices/run")] {
+            let request = page_request(port, method.clone(), path);
+            let r = if method == Method::PUT { request.json(&serde_json::json!({"enabled": false})).send().await.unwrap() } else { request.send().await.unwrap() };
+            let body = r.json::<serde_json::Value>().await.unwrap();
+            assert_eq!((body["reason"].clone(), body["may_have_run"].clone()), (serde_json::json!("queue_full"), serde_json::json!(false)), "{method}");
+        }
+        // a read changes nothing
+        let (port, _state, stop2, _asked) = start_models(|_op| HelperResult::Expired { job: 1 }).await;
+        let r = page_request(port, Method::GET, "/api/jobs/table").send().await.unwrap();
+        assert_eq!(r.status(), 503);
+        assert_eq!(r.json::<serde_json::Value>().await.unwrap()["may_have_run"], false);
+        stop.cancel();
+        stop2.cancel();
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_is_neither_started_nor_a_refusal_is_not_a_conflict() {
+        let (port, _state, stop, _asked) = start_models(|_| envelope(r#"{"ok":true,"data":{"started":false}}"#)).await;
+        let r = page_request(port, Method::POST, "/api/jobs/prices/run").send().await.unwrap();
+        assert_eq!(r.status(), 503);
+        assert_eq!(r.json::<serde_json::Value>().await.unwrap()["reason"], "bad_reply");
         stop.cancel();
     }
 

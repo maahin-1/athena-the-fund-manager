@@ -986,6 +986,15 @@ def test_dashboard_start_uses_the_shared_detached_spawn(dash, tmp_path, monkeypa
     assert argv[0] == str(binary) and cwd == tmp_path and out.name.endswith(".out") and err.name.endswith(".err")
 
 
+@pytest.fixture(autouse=True)
+def _no_operating_system_scheduler(monkeypatch):
+    """`jobs_list` asks the operating system's scheduler; in these tests it is a fake that finds no task (the conftest guard fails a test that reaches the real one)."""
+    from athena.ops import schedule as schedule_module
+
+    monkeypatch.setattr(schedule_module, "status", lambda root, timeout=None: {"registered": False, "name": "n", "times": [], "command": "", "platform": "cron", "problem": ""})
+    t_jobs.reset_schedule_cache()
+
+
 # ---- the jobs tools: on, off, every, run and schedule --------------------------------------------
 
 @pytest.fixture
@@ -994,7 +1003,7 @@ def jobs_root(tmp_path, monkeypatch):
 
     monkeypatch.setattr(t_status, "_jobs", lambda now: [])
     monkeypatch.setattr(paths, "ROOT", tmp_path)
-    monkeypatch.setattr(schedule_module, "status", lambda root: {"registered": False, "name": "n", "times": [], "command": "", "platform": "cron", "problem": ""})
+    monkeypatch.setattr(schedule_module, "status", lambda root, timeout=None: {"registered": False, "name": "n", "times": [], "command": "", "platform": "cron", "problem": ""})
     t_jobs.reset_schedule_cache()
     return tmp_path
 
@@ -1040,12 +1049,13 @@ def test_jobs_run_returns_started_or_the_refusal(jobs_root, monkeypatch):
 
     answers = iter([{"started": True, "job": "prices", "pid": 77}, {"started": False, "refused": "nse is held by pid 5 (derivs)", "lock": "nse", "holder_pid": 5, "holder_job": "derivs"}])
     seen = []
+    real_start = run_now.start
     monkeypatch.setattr(run_now, "start", lambda name, root, **kw: seen.append((name, root)) or next(answers))
     started = tools.call("jobs_run", {"name": "prices"})
     assert started["ok"] is True and started["data"] == {"started": True, "job": "prices", "pid": 77} and seen == [("prices", jobs_root)]
     refused = tools.call("jobs_run", {"name": "prices"})
     assert refused["ok"] is True and refused["data"]["started"] is False and refused["data"]["refused"] == "nse is held by pid 5 (derivs)"
-    monkeypatch.undo()
+    monkeypatch.setattr(run_now, "start", real_start)  # not undo(): the fixture's folder stays
     assert tools.call("jobs_run", {"name": "nope"})["ok"] is False
 
 
@@ -1088,7 +1098,7 @@ def test_the_schedule_is_asked_once_a_minute_and_a_failure_is_a_problem(jobs_roo
 
     asked = []
 
-    def broken(root):
+    def broken(root, timeout=None):
         asked.append(1)
         raise RuntimeError("no scheduler here")
 

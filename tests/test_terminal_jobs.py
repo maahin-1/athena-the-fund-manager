@@ -20,7 +20,7 @@ def run(op, *argv, capsys):
 def root(tmp_path, monkeypatch):
     monkeypatch.setattr(paths, "ROOT", tmp_path)
     monkeypatch.setattr(t_status, "_jobs", lambda now: [])
-    monkeypatch.setattr(schedule, "status", lambda r: {"registered": False, "problem": ""})
+    monkeypatch.setattr(schedule, "status", lambda r, timeout=None: {"registered": False, "problem": ""})
     t_jobs.reset_schedule_cache()
     return tmp_path
 
@@ -60,6 +60,7 @@ def test_an_unusable_jobs_file_is_a_refusal_and_an_unwritable_folder_a_store_fau
 
 
 def test_jobs_run_answers_without_waiting(capsys, monkeypatch):
+    real_start = run_now.start
     monkeypatch.setattr(run_now, "start", lambda name, root_, **kw: {"started": True, "job": name, "pid": 4})
     began = time.monotonic()
     got = run(terminal_jobs.jobs_run, "name=prices", capsys=capsys)
@@ -67,7 +68,7 @@ def test_jobs_run_answers_without_waiting(capsys, monkeypatch):
     monkeypatch.setattr(run_now, "start", lambda name, root_, **kw: {"started": False, "refused": "nse is held by pid 5 (derivs)", "lock": "nse", "holder_pid": 5, "holder_job": "derivs"})
     refused = run(terminal_jobs.jobs_run, "name=prices", capsys=capsys)
     assert refused["ok"] is True and refused["data"]["started"] is False and refused["data"]["holder_job"] == "derivs"
-    monkeypatch.undo()
+    monkeypatch.setattr(run_now, "start", real_start)  # not undo(): the fixture's folder stays
     for argv in (["name=nope"], [], ["name=prices", "name=ipo"], ["job=prices"]):
         assert run(terminal_jobs.jobs_run, *argv, capsys=capsys)["ok"] is False
 

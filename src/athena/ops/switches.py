@@ -96,9 +96,8 @@ def _change(path: Path, change: Any) -> Switches:
     return _view(data)
 
 
-def set_enabled(name: str, enabled: bool, path: Path = CONFIG_PATH) -> Switches:
-    """Switch a job on or off. The supervisor reads the file at its next step."""
-    _check_name(name)
+def _enabled_change(name: str, enabled: Any) -> Any:
+    """The change that switches `name` on or off, after checking the value."""
     if not isinstance(enabled, bool):
         raise ValueError(f"enabled must be true or false, not {type(enabled).__name__}")
 
@@ -109,12 +108,17 @@ def set_enabled(name: str, enabled: bool, path: Path = CONFIG_PATH) -> Switches:
         strings = sorted({item for item in names if isinstance(item, str)})
         data["disabled"] = [*strings, *(item for item in names if not isinstance(item, str))]
 
-    return _change(path, change)
+    return change
 
 
-def set_every(name: str, hours: float, path: Path = CONFIG_PATH) -> Switches:
-    """Change how many hours a job waits after a good run. The job's default removes the override."""
+def set_enabled(name: str, enabled: bool, path: Path = CONFIG_PATH) -> Switches:
+    """Switch a job on or off. The supervisor reads the file at its next step."""
     _check_name(name)
+    return _change(path, _enabled_change(name, enabled))
+
+
+def _every_change(name: str, hours: Any) -> Any:
+    """The change that sets how many hours `name` waits after a good run, after checking the value."""
     if not _is_number(hours) or not math.isfinite(hours):
         raise ValueError(f"hours must be a number from {MIN_HOURS:g} to {MAX_HOURS}, not {hours!r}"[:200])
     if not MIN_HOURS <= hours <= MAX_HOURS:
@@ -129,5 +133,28 @@ def set_every(name: str, hours: float, path: Path = CONFIG_PATH) -> Switches:
         else:
             every[name] = value
         data["every_hours"] = every
+
+    return change
+
+
+def set_every(name: str, hours: float, path: Path = CONFIG_PATH) -> Switches:
+    """Change how many hours a job waits after a good run. The job's default removes the override."""
+    _check_name(name)
+    return _change(path, _every_change(name, hours))
+
+
+def set_job(name: str, enabled: bool | None = None, hours: float | None = None, path: Path = CONFIG_PATH) -> Switches:
+    """Change a job's switch and/or its gap in one step: both values are checked first, then both are written together under one lock and in one write, so a refusal changes nothing and
+    a fault cannot leave one half done."""
+    _check_name(name)
+    if enabled is None and hours is None:
+        raise ValueError("nothing to change: give enabled and/or hours")
+    changes = [_enabled_change(name, enabled)] if enabled is not None else []
+    if hours is not None:
+        changes.append(_every_change(name, hours))
+
+    def change(data: dict[str, Any]) -> None:
+        for one in changes:
+            one(data)
 
     return _change(path, change)

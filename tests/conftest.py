@@ -139,8 +139,9 @@ def _tests_never_touch_the_owners_jobs_files():
         assert not owners(path), "a test tried to use a lock in the owner's locks folder"
         return path
 
-    def no_schtasks(argv, input=None):  # noqa: A002
-        raise AssertionError(f"a test reached the operating system's scheduler ({argv[0]}); fake athena.ops.schedule._run")
+    def no_schtasks(argv, input=None, timeout=None):  # noqa: A002
+        # pytest.fail raises an exception that is not an `Exception`, so no tool's `except Exception` can swallow it and turn the test's mistake into a quiet "problem" in an answer
+        pytest.fail(f"a test reached the operating system's scheduler ({argv[0]}); fake athena.ops.schedule._run or schedule.status", pytrace=False)
 
     real_run = subprocess.run
 
