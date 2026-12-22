@@ -215,10 +215,10 @@ _Not yet filled._
 - Host: `https://api.icicidirect.com/breezeapi/api/v1/`; every call is signed (checksum header) and its JSON body is sent as raw data, also on GET and DELETE.
 - funds: GET `funds`
 - holdings: GET `dematholdings` (then one GET `portfolioholdings` per held stock, for its average price)
-- orders: GET `order` (asked once for NSE and once for BSE, for today's India date)
+- orders: GET `order` (asked for NSE only, for today's India date; the documentation lists NSE and NFO for the order endpoints and says BSE is not on Breeze)
 - place: POST `order`
 - cancel: DELETE `order` (the exchange is taken from the order list; an order not listed today sends nothing)
-- Order shape sent: product cash, order type limit, validity day, price to two decimals, buy or sell, NSE or BSE, `user_remark` set.
+- Order shape sent: product cash, order type limit, validity day, price to two decimals, buy or sell, NSE only (an order on BSE is refused before anything is sent), `user_remark` set.
 - Status mapping: 11 mapped strings (5 open, executed, 4 cancelled, rejected); any other status raises. Filled quantity is the order quantity minus the broker's pending and cancelled quantities (a missing one raises); an executed order whose filled quantity differs from the order quantity raises.
 - Client order id: used as the remark when it is 1 to 40 letters and digits, else "A" plus 19 hex characters of its SHA-256.
 - Skips (before reading status or price): orders that are not product cash or not order type limit; a row with no product or order type raises instead.

@@ -140,12 +140,20 @@ def test_unknown_status_raises(tmp_path):
         broker.orders()
 
 
-def test_order_window_is_todays_india_date_for_both_exchanges(tmp_path):
+def test_order_window_is_todays_india_date_and_the_list_is_asked_for_nse_only(tmp_path):
     broker, fake = make(tmp_path, {("GET", "order"): orders_route([])})
     assert broker.orders() == []
     bodies = [json.loads(c["data"]) for c in fake.calls]
-    assert [b["exchange_code"] for b in bodies] == ["NSE", "BSE"]
+    assert [b["exchange_code"] for b in bodies] == ["NSE"]  # the documentation lists NSE and NFO for the order endpoints and says BSE is not on Breeze
     assert bodies[0]["from_date"].startswith("2026-10-29T00:00:00")
+
+
+def test_an_order_on_bse_is_refused_before_anything_is_sent_and_leaves_nothing_unknown(tmp_path):
+    broker, fake = make(tmp_path, {("POST", "order"): ok({"order_id": "1"})})
+    with pytest.raises(NotSent, match="NSE only, not on BSE"):
+        broker.place(req(exchange="BSE"), "x1")
+    assert not any(c["method"] == "POST" for c in fake.calls)
+    assert broker.unresolved() == {}
 
 
 # --- writes ---

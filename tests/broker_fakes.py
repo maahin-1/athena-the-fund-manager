@@ -421,8 +421,6 @@ class Icici(Profile):
     def fixed(self, call):
         if call.kind == "portfolio":
             return self._ok([{"stock_code": "STABAN", "quantity": "10", "average_price": "600.5"}])
-        if call.kind == "orders" and call.sent().get("exchange_code") == "BSE":
-            return self._ok([])
         return None
 
     @staticmethod
