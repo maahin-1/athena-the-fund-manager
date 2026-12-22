@@ -1,6 +1,6 @@
 # Broker verification, December 2026
 
-Status: draft. The "Implements" parts below are read from the code only (the adapters under `src/athena/brokers/live/`). The "Checked against the published documentation" parts were filled on 2026-12-22 from public documentation pages only; "Differences found" counts differences between an adapter and what a page says, not defects proven on an account. Nothing in this report comes from a real account: no login, no funds read, no order was made, by a person or by a test.
+Status: draft. The "Implements" parts below are read from the code only (the adapters under `src/athena/brokers/live/`). The "Checked against the published documentation" parts were filled on 2026-12-22 from public documentation pages only; "Differences found" counts differences between an adapter and what a page says, not defects proven on an account. No step of this report used a real account: no login, funds read or order was made by the writer of the code or by any test. No real order has been sent through any adapter. (A code comment in `angelone.py` records one earlier real Angel One login by the owner; it is not part of this verification.)
 
 Date of the code read: 2026-12-22, branch `feat/broker-report`.
 

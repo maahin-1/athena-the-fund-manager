@@ -511,6 +511,14 @@ def test_kill_still_cancels_in_live_mode(world):
     assert got["data"]["cancelled"] == ["ath-1", "ath-2"]
 
 
+def test_the_agents_guide_does_not_say_trade_cancel_acts_on_real_orders():
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parents[1] / "docs" / "agents.md").read_text(encoding="utf-8")
+    assert "`trade_cancel` and `trade_kill` act on real orders" not in text
+    assert "only `trade_kill` acts on real orders" in text
+
+
 def test_trade_cancel_summary_says_paper_only_and_names_the_kill_switch():
     summary = tools.REGISTRY["trade_cancel"].summary
     assert summary == "Cancel one open paper order (in live mode a person cancels at a console; trade_kill is always available)"
