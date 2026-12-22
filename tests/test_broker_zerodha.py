@@ -178,9 +178,9 @@ def test_other_http_error_passes_through(tmp_path):
     assert caught.value.status == 429
 
 
-def test_settings_names_and_repr_hide_values():
+def test_settings_names_and_repr_hide_values(tmp_path):
     assert ZerodhaBroker.SETTINGS == ("KITE_API_KEY", "KITE_ACCESS_TOKEN") and "KITE_API_SECRET" in ZerodhaBroker.OPTIONAL_SETTINGS
-    assert "TOK456" not in repr(ZerodhaBroker(SETTINGS, Fake({})))
+    assert "TOK456" not in repr(ZerodhaBroker(SETTINGS, Fake({}), tmp_path))
 
 
 def test_hand_placed_orders_are_skipped_before_status_is_read(tmp_path):

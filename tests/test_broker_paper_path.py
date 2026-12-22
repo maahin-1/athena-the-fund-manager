@@ -136,5 +136,23 @@ def test_a_test_that_forgot_a_fake_cannot_reach_a_real_broker_road():
     except ImportError:
         pass
     for road in roads:
-        with pytest.raises(pytest.fail.Exception, match="real broker road"):
+        with pytest.raises(pytest.fail.Exception, match="real broker road|owner's own"):
+            road()
+
+
+def test_the_guard_also_closes_the_token_exchanges_the_login_helpers_and_the_default_ledger_folder():
+    import requests
+
+    from athena.brokers.live import icici, upstox
+    from athena.brokers.live.zerodha import ZerodhaBroker
+
+    roads = (
+        lambda: icici.exchange_api_session("a-made-up-key", "a-made-up-session"),  # no transport given
+        lambda: upstox.exchange_auth_code("a-made-up-key", "a-made-up-secret", "a-code", "http://127.0.0.1/"),
+        lambda: requests.post("https://kite.zerodha.com/api/login", data={"user_id": "made-up"}, timeout=1),  # what the Kite login helper uses
+        lambda: requests.get("https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz", timeout=1),
+        lambda: ZerodhaBroker({"KITE_API_KEY": "a-made-up-key", "KITE_ACCESS_TOKEN": "a-made-up-token"}, lambda *a, **k: (200, {})),  # no ledger_dir: the owner's own folder
+    )
+    for road in roads:
+        with pytest.raises(pytest.fail.Exception, match="real broker|owner's own"):
             road()

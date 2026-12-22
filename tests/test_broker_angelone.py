@@ -218,7 +218,7 @@ def test_complete_with_a_different_filled_quantity_raises(tmp_path):
         make(tmp_path, Fake(getOrderBook=ok([row(orderstatus="complete", filledshares="3", averageprice=100.5)]))).orders()
 
 
-def test_a_token_the_sdk_already_prefixed_with_bearer_is_not_prefixed_twice():
+def test_a_token_the_sdk_already_prefixed_with_bearer_is_not_prefixed_twice(tmp_path):
     from athena.brokers.live.angelone import AngelOneBroker
 
     sent = []
@@ -227,6 +227,6 @@ def test_a_token_the_sdk_already_prefixed_with_bearer_is_not_prefixed_twice():
         sent.append(headers["Authorization"])
         return 200, {"status": True, "data": {"availablecash": "1000.50"}}
 
-    broker = AngelOneBroker(settings={"ANGEL_API_KEY": "k", "ANGEL_CLIENT_CODE": "c", "ANGEL_PIN": "p", "ANGEL_TOTP_SECRET": "s"}, transport=transport, login_fn=lambda: "Bearer abc.def.ghi")
+    broker = AngelOneBroker(settings={"ANGEL_API_KEY": "k", "ANGEL_CLIENT_CODE": "c", "ANGEL_PIN": "p", "ANGEL_TOTP_SECRET": "s"}, transport=transport, ledger_dir=tmp_path, login_fn=lambda: "Bearer abc.def.ghi")
     assert broker.funds().cash == 1000.5
     assert sent == ["Bearer abc.def.ghi"]
