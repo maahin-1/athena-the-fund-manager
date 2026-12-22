@@ -113,6 +113,21 @@ def test_the_client_order_id_fits_the_brokers_tag_rule_and_is_the_same_on_retry(
     assert profile_of(key).tag(t.of("place")[0]) != ""
 
 
+@pytest.mark.parametrize("key", KEYS)
+def test_an_order_athena_placed_is_listed_with_the_client_order_id_it_was_sent_with(key, tmp_path):
+    p, broker, t = rig(key, tmp_path)
+    cid = "ath-0123456789-abcdef"  # the id the desk makes: 21 characters, hyphens
+    t.script.orders, t.script.place = p.orders_reply([]), p.place_reply()
+    broker.place(ask(None), cid)
+    sent = p.tag(t.of("place")[0])
+    t.script.orders = p.orders_reply([p.order_row(tag=sent), p.order_row(order_id="7777", tag="placed-by-hand")])
+    mine, other = broker.orders()
+    assert mine.client_order_id == cid  # so that Desk.kill finds an order that filled while the switch was thrown
+    assert other.client_order_id == "placed-by-hand"
+    t.script.cancel = p.cancel_reply()
+    assert broker.cancel(ORDER_ID).client_order_id == cid
+
+
 def _unknown_cases(p):
     return {
         "a timeout": BrokerApiError("the request did not complete: ReadTimeout"),

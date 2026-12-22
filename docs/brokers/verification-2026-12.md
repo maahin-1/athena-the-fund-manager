@@ -93,7 +93,7 @@ _Not yet filled._
 - cancel: DELETE `/orders/{VARIETY}/{order_id}` (the order id must match a plain id pattern, else nothing is sent)
 - Order shape sent: product CNC, order type LIMIT, validity DAY, price to two decimals, BUY or SELL, NSE or BSE, `tag` set.
 - Status mapping: 14 mapped strings (11 open, complete, cancelled, rejected); any other status raises. A complete order whose filled quantity differs from the order quantity raises.
-- Client order id: the tag is "A" plus the first 19 hex characters of its SHA-256 (always, never the id itself); the tag is not read back, so listed orders carry no client order id.
+- Client order id: the tag is "A" plus the first 19 hex characters of its SHA-256 (always, never the id itself); the tag is read back from the order list, and every adapter maps the tag it sent back to the client order id through its ledger, so a listed order carries the id Athena sent.
 - Skips (before reading status or price): orders that are not CNC, not LIMIT, or not on NSE or BSE.
 - Time zone: `order_timestamp` carries no zone and is assumed to be India time (+05:30).
 - Caches under `.athena/broker/` (names only): the write-ahead ledger `zerodha-orders.json`; no other cache.

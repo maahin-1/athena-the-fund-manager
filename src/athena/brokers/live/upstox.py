@@ -277,6 +277,9 @@ class UpstoxBroker(LiveBroker):
             return client_order_id
         return hashlib.sha256(client_order_id.encode()).hexdigest()[:TAG_MAX]
 
+    def _tag_of(self, client_order_id: str) -> str:
+        return self.tag_for(client_order_id)
+
     def _prepare(self, request: OrderRequest, client_order_id: str) -> dict[str, Any]:
         return {
             "quantity": request.quantity,

@@ -138,7 +138,22 @@ class LiveBroker(ABC):
         return self._holdings()
 
     def orders(self) -> list[Order]:
-        return [self._whole_fills_only(o) for o in self._orders()]
+        return self._listed()
+
+    def _tag_of(self, client_order_id: str) -> str:
+        """The tag this broker is sent for a client order id (what comes back on the order list). The default is the id itself; an adapter whose broker limits the tag overrides it."""
+        return client_order_id
+
+    def _listed(self) -> list[Order]:
+        """The order list with each order Athena placed carrying the client order id it was sent with, not the shortened or hashed tag the broker holds, so `Desk.kill` can find an order that raced it."""
+        try:
+            back = {self._tag_of(client_order_id): client_order_id for client_order_id in self._read_ledger()}
+        except (OSError, ValueError):
+            back = {}  # an unreadable ledger only costs the mapping; the orders themselves are still listed
+        listed = [self._whole_fills_only(o) for o in self._orders()]
+        for order in listed:
+            order.client_order_id = back.get(order.client_order_id, order.client_order_id)
+        return listed
 
     @staticmethod
     def _whole_fills_only(order: Order) -> Order:
@@ -190,11 +205,11 @@ class LiveBroker(ABC):
         return self._order_by_id(str(order_id), request, client_order_id)
 
     def cancel(self, order_id: str) -> Order:
-        known = [o for o in self._orders() if o.order_id == str(order_id)]
+        known = [o for o in self._listed() if o.order_id == str(order_id)]
         if not known:
             raise KeyError(f"no order {order_id} at {self.name}")
         self._cancel(str(order_id))
-        after = [o for o in self._orders() if o.order_id == str(order_id)]
+        after = [o for o in self._listed() if o.order_id == str(order_id)]
         return after[0] if after else known[0]
 
     # --- helpers -----------------------------------------------------------------------------------------------------------------------------

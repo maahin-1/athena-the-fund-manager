@@ -133,9 +133,12 @@ class ZerodhaBroker(LiveBroker):
             raise BrokerApiError(f"order {order_id} cannot be read as a delivery limit order: {exc}") from None
         average = money(row.get("average_price"), "average price") if filled > 0 else 0.0
         message = row.get("status_message")
-        return Order(order_id=order_id, client_order_id="", request=request, status=status, filled_quantity=filled, average_price=average, message=message if isinstance(message, str) else "", placed_at=_placed_at(row.get("order_timestamp")))
+        return Order(order_id=order_id, client_order_id=str(row.get("tag") or ""), request=request, status=status, filled_quantity=filled, average_price=average, message=message if isinstance(message, str) else "", placed_at=_placed_at(row.get("order_timestamp")))
 
     # --- writes ------------------------------------------------------------------------------------------------------------------------------
+    def _tag_of(self, client_order_id: str) -> str:
+        return tag_for(client_order_id)
+
     def _prepare(self, request: OrderRequest, client_order_id: str) -> dict[str, str]:
         return {
             "tradingsymbol": request.symbol, "exchange": request.exchange, "transaction_type": request.side, "quantity": str(request.quantity),

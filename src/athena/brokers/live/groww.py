@@ -134,6 +134,9 @@ class GrowwBroker(LiveBroker):
         )
 
     # --- writes ------------------------------------------------------------------------------------------------------------------------------
+    def _tag_of(self, client_order_id: str) -> str:
+        return reference_id(client_order_id)
+
     def _prepare(self, request: OrderRequest, client_order_id: str) -> dict[str, Any]:
         return {
             "trading_symbol": request.symbol, "quantity": request.quantity, "price": request.limit_price, "validity": "DAY", "exchange": request.exchange,

@@ -248,6 +248,9 @@ class AngelOneBroker(LiveBroker):
 
         return client_order_id if 0 < len(client_order_id) <= TAG_LIMIT else hashlib.sha256(client_order_id.encode()).hexdigest()[:TAG_LIMIT]
 
+    def _tag_of(self, client_order_id: str) -> str:
+        return self._tag(client_order_id)
+
     def _prepare(self, request: OrderRequest, client_order_id: str) -> dict[str, Any]:
         if request.side not in ("BUY", "SELL") or request.product != "CNC":
             raise BrokerApiError("only delivery BUY or SELL limit orders can be sent")

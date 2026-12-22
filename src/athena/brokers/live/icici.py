@@ -351,6 +351,9 @@ class IciciBroker(LiveBroker):
                      message=f"icici status: {raw.title()}", placed_at=_placed_at(row.get("order_datetime")))
 
     # --- writes ------------------------------------------------------------------------------------------------------------------------------
+    def _tag_of(self, client_order_id: str) -> str:
+        return remark_for(client_order_id)
+
     def _prepare(self, request: OrderRequest, client_order_id: str) -> dict[str, str]:
         if request.exchange not in ORDER_EXCHANGES:
             raise BrokerApiError(f"icici's Breeze API takes orders on {' and '.join(ORDER_EXCHANGES)} only, not on {request.exchange}; nothing was sent")
