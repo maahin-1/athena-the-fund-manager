@@ -187,7 +187,7 @@ class AngelOne(Profile):
     TIME = "26-Oct-2026 10:05:07"
     RAW = {"open": "open", "filled": "complete", "cancelled": "cancelled", "rejected": "rejected"}
     FOREIGN = {"producttype": "INTRADAY", "ordertype": "MARKET", "price": None}
-    DROP = ("filledshares",)
+    DROP = ("filledshares", "orderid")
     SCRIPS = [{"token": "3045", "symbol": "SBIN-EQ", "exch_seg": "NSE", "instrumenttype": ""}, {"token": "500112", "symbol": "SBIN", "exch_seg": "BSE", "instrumenttype": ""}]
     _PATHS = {"getRMS": "funds", "getAllHolding": "holdings", "getOrderBook": "orders", "placeOrder": "place", "cancelOrder": "cancel"}
 
@@ -258,7 +258,7 @@ class Zerodha(Profile):
     TIME = "2026-10-26 10:05:07"
     RAW = {"open": "OPEN", "filled": "COMPLETE", "cancelled": "CANCELLED", "rejected": "REJECTED"}
     FOREIGN = {"product": "MIS", "order_type": "MARKET", "price": None}
-    DROP = ("filled_quantity",)
+    DROP = ("filled_quantity", "order_id")
     BASE = "https://api.kite.trade"
 
     def build(self, transport, tmp_path):
@@ -333,7 +333,7 @@ class Groww(Profile):
     TIME = "2026-10-26T10:05:07"
     RAW = {"open": "OPEN", "filled": "EXECUTED", "cancelled": "CANCELLED", "rejected": "REJECTED"}
     FOREIGN = {"product": "MIS", "order_type": "MARKET", "price": None}
-    DROP = ("filled_quantity",)
+    DROP = ("filled_quantity", "groww_order_id")
     BASE = "https://api.groww.in"
 
     def build(self, transport, tmp_path):
@@ -404,7 +404,7 @@ class Icici(Profile):
     TIME = "26-Oct-2026 10:05"
     RAW = {"open": "Ordered", "filled": "Executed", "cancelled": "Cancelled", "rejected": "Rejected"}
     FOREIGN = {"product_type": "Margin", "order_type": "Market", "price": None}
-    DROP = ("pending_quantity",)
+    DROP = ("pending_quantity", "order_id")
     MASTER = {"NSE": {"SBIN": "STABAN"}, "BSE": {"500112": "STABAN"}}
 
     def build(self, transport, tmp_path):
@@ -488,7 +488,7 @@ class Upstox(Profile):
     TIME = "2026-10-26 10:05:07"
     RAW = {"open": "open", "filled": "complete", "cancelled": "cancelled", "rejected": "rejected"}
     FOREIGN = {"product": "I", "order_type": "MARKET", "price": None}
-    DROP = ("filled_quantity",)
+    DROP = ("filled_quantity", "order_id")
     INSTRUMENTS = [{"segment": "NSE_EQ", "instrument_type": "EQ", "trading_symbol": "SBIN", "instrument_key": "NSE_EQ|INE062A01020", "isin": "INE062A01020", "exchange": "NSE", "name": "STATE BANK OF INDIA"}]
 
     def build(self, transport, tmp_path):

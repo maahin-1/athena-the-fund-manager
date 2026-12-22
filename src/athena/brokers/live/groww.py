@@ -121,12 +121,12 @@ class GrowwBroker(LiveBroker):
     def _map_order(self, row: Any) -> Order | None:
         if not isinstance(row, dict):
             raise BrokerApiError("an order in the broker's answer is not an object")
+        # An order placed by hand in the app (market, intraday, other exchange) is not Athena's: skipped before its id, status or price is read, so it can never break the list.
+        if str(row.get("product") or "").upper() != "CNC" or str(row.get("order_type") or "").upper() != "LIMIT" or str(row.get("exchange") or "").upper() not in ("NSE", "BSE"):
+            return None
         order_id = str(row.get("groww_order_id") or "").strip()
         if not order_id:
             raise BrokerApiError("an order in the broker's answer has no groww_order_id")
-        # An order placed by hand in the app (market, intraday, other exchange) is not Athena's: skipped before any status or price is read, so it can never break the list.
-        if str(row.get("product") or "").upper() != "CNC" or str(row.get("order_type") or "").upper() != "LIMIT" or str(row.get("exchange") or "").upper() not in ("NSE", "BSE"):
-            return None
         raw_status = str(row.get("order_status") or "").strip().upper()
         status = STATUS_MAP.get(raw_status)
         if status is None:

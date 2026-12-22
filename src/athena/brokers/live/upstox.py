@@ -257,11 +257,11 @@ class UpstoxBroker(LiveBroker):
 
     def _map_order(self, row: dict[str, Any]) -> Order | None:
         """One order-book row. Orders outside what Athena can place (non-delivery, non-limit, other exchanges) are not Athena's and are left out, not mislabelled."""
+        if str(row.get("product", "")).upper() != "D" or str(row.get("order_type", "")).upper() != "LIMIT" or str(row.get("exchange", "")).upper() not in EXCHANGES:
+            return None  # placed by hand in the app: skipped before its id, status or price is read
         order_id = str(row.get("order_id") or "").strip()
         if not order_id:
             raise BrokerApiError("an order in the broker's answer has no order id")
-        if str(row.get("product", "")).upper() != "D" or str(row.get("order_type", "")).upper() != "LIMIT" or str(row.get("exchange", "")).upper() not in EXCHANGES:
-            return None  # placed by hand in the app: skipped before any status or price is read
         status_text = str(row.get("status") or "").strip().lower()
         if status_text not in STATUS_MAP:
             raise BrokerApiError(f"order {order_id} has a status this adapter does not know: {status_text!r}")
