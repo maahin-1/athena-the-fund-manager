@@ -8,11 +8,11 @@ Date of the code read: 2026-12-22, branch `feat/broker-report`.
 
 | Broker | Adapter | Documentation checked on | Differences found | Fixed | Offline tests | Real-account test |
 |---|---|---|---|---|---|---|
-| Angel One | `athena.brokers.live.angelone.AngelOneBroker` | 2026-12-22 (docs site could not be read; SDK and announcement page) | 0 | not yet | not yet | none |
-| Zerodha | `athena.brokers.live.zerodha.ZerodhaBroker` | 2026-12-22 | 1 (finding 7) | not yet | not yet | none |
-| Groww | `athena.brokers.live.groww.GrowwBroker` | 2026-12-22 | 1 (finding 4) | not yet | not yet | none |
-| ICICI Direct | `athena.brokers.live.icici.IciciBroker` | 2026-12-22 | 1 (finding 3) | not yet | not yet | none |
-| Upstox | `athena.brokers.live.upstox.UpstoxBroker` | 2026-12-22 | 2 (findings 5 and 6) | not yet | not yet | none |
+| Angel One | `athena.brokers.live.angelone.AngelOneBroker` | 2026-12-22 (docs site could not be read; SDK and announcement page) | 0 | yes, see Defects | not yet | none |
+| Zerodha | `athena.brokers.live.zerodha.ZerodhaBroker` | 2026-12-22 | 1 (finding 7) | yes, see Defects | not yet | none |
+| Groww | `athena.brokers.live.groww.GrowwBroker` | 2026-12-22 | 1 (finding 4) | yes, see Defects | not yet | none |
+| ICICI Direct | `athena.brokers.live.icici.IciciBroker` | 2026-12-22 | 1 (finding 3) | yes, see Defects | not yet | none |
+| Upstox | `athena.brokers.live.upstox.UpstoxBroker` | 2026-12-22 | 2 (findings 5 and 6) | yes, see Defects | not yet | none |
 
 ## Angel One (key `angelone`)
 
@@ -76,8 +76,12 @@ _Not yet filled._
 
 ### Defects found and fixed
 
-- Finding 1 (open, fixed in a later step): an invalid-token answer is raised without naming the daily login step. Test: `test_an_expired_token_or_session_says_so_and_names_the_daily_step`.
-- Finding 2 (open, fixed in a later step): a short credential echoed in a broker's error body is not removed from the error text. Test: `test_no_credential_appears_in_any_error_text`.
+- Finding 1: an invalid-token answer (errorcode AG800x) now says the session token expired and names the daily login step. Test: `test_an_expired_token_or_session_says_so_and_names_the_daily_step`. Commit 0ab35d7.
+- Left failing closed, for the owner: an HTTP 200 with `status` false on place is kept as an unknown outcome, because no page read settles that it is a definite refusal. Test: `test_a_refusal_whose_shape_the_documentation_does_not_settle_stays_unknown`.
+- Refusals, failures before the send and a refused retry were treated as unknown outcomes (all adapters; a symbol the adapter could not map, or a retry of a refused client order id, blocked trading until `resolve-send`). Fixed in `base.py` (`_prepare` before the ledger write, `NotSent`, and the desk treats it as a definite refusal). Tests: `test_a_symbol_the_adapter_cannot_map_sends_nothing_and_leaves_nothing_unknown`, `test_a_retry_of_a_refused_client_order_id_sends_nothing_and_says_it_was_refused`, `test_the_desk_does_not_block_trading_after_a_symbol_the_adapter_cannot_map`; the true unknown cases are pinned by `test_a_timeout_or_a_reply_without_an_order_id_is_outcome_unknown_and_blocks_a_second_send` (timeout, dropped connection, no order id, HTTP 502 page, a 200 that is not JSON), `test_an_unknown_send_survives_a_restart_over_the_same_ledger` and `test_the_desk_stops_after_an_unknown_send_and_a_second_confirm_sends_nothing`. Commit 83d001b.
+- A listed order did not carry the client order id it was sent with (Angel One, Groww, ICICI Direct and Zerodha sent a shortened or hashed tag), so `Desk.kill` could not name an order that filled while the switch was thrown. Fixed in `base.py` (the ledger maps the tag back); Zerodha's adapter now reads its `tag` back. Test: `test_an_order_athena_placed_is_listed_with_the_client_order_id_it_was_sent_with`. Commit e69396d.
+- A short credential echoed in a broker's error body or HTML page stayed in the error text (all adapters; finding 2). Fixed in `base.py`: every public call removes the adapter's own settings, login token and sent header values from the text of a `BrokerApiError` (a setting shorter than 8 characters only where it stands alone). Tests: `test_no_credential_appears_in_any_error_text` (8 failure cases per adapter), `test_no_credential_appears_in_the_adapters_repr`, `test_removing_a_credential_leaves_order_ids_and_amounts_readable`. Commit e35e63f.
+- An order Athena did not write was skipped only after its id was read (Groww and Upstox), so a hand-placed row with no id could break the list. Fixed. Test: `test_orders_athena_did_not_write_are_left_out_before_their_status_is_read` (the fake rows now lack the id). Commit bab8ebd.
 
 ## Zerodha (key `zerodha`)
 
@@ -141,7 +145,11 @@ _Not yet filled._
 
 ### Defects found and fixed
 
-- Finding 2 (open, fixed in a later step): a short credential echoed in a broker's error body is not removed from the error text. Test: `test_no_credential_appears_in_any_error_text`.
+- Finding 7: the header comment now states the rate limits and the India-time zone the documentation gives (comment only; the code enforces no limit, like the other four). Commit 3c51b0f.
+- Refusals, failures before the send and a refused retry were treated as unknown outcomes (all adapters; a symbol the adapter could not map, or a retry of a refused client order id, blocked trading until `resolve-send`). Fixed in `base.py` (`_prepare` before the ledger write, `NotSent`, and the desk treats it as a definite refusal). Tests: `test_a_symbol_the_adapter_cannot_map_sends_nothing_and_leaves_nothing_unknown`, `test_a_retry_of_a_refused_client_order_id_sends_nothing_and_says_it_was_refused`, `test_the_desk_does_not_block_trading_after_a_symbol_the_adapter_cannot_map`; the true unknown cases are pinned by `test_a_timeout_or_a_reply_without_an_order_id_is_outcome_unknown_and_blocks_a_second_send` (timeout, dropped connection, no order id, HTTP 502 page, a 200 that is not JSON), `test_an_unknown_send_survives_a_restart_over_the_same_ledger` and `test_the_desk_stops_after_an_unknown_send_and_a_second_confirm_sends_nothing`. Commit 83d001b.
+- A listed order did not carry the client order id it was sent with (Angel One, Groww, ICICI Direct and Zerodha sent a shortened or hashed tag), so `Desk.kill` could not name an order that filled while the switch was thrown. Fixed in `base.py` (the ledger maps the tag back); Zerodha's adapter now reads its `tag` back. Test: `test_an_order_athena_placed_is_listed_with_the_client_order_id_it_was_sent_with`. Commit e69396d.
+- A short credential echoed in a broker's error body or HTML page stayed in the error text (all adapters; finding 2). Fixed in `base.py`: every public call removes the adapter's own settings, login token and sent header values from the text of a `BrokerApiError` (a setting shorter than 8 characters only where it stands alone). Tests: `test_no_credential_appears_in_any_error_text` (8 failure cases per adapter), `test_no_credential_appears_in_the_adapters_repr`, `test_removing_a_credential_leaves_order_ids_and_amounts_readable`. Commit e35e63f.
+- An order Athena did not write was skipped only after its id was read (Groww and Upstox), so a hand-placed row with no id could break the list. Fixed. Test: `test_orders_athena_did_not_write_are_left_out_before_their_status_is_read` (the fake rows now lack the id). Commit bab8ebd.
 
 ## Groww (key `groww`)
 
@@ -203,8 +211,12 @@ _Not yet filled._
 
 ### Defects found and fixed
 
-- Finding 1 (open, fixed in a later step): an HTTP 401 is raised without naming the daily token step. Test: `test_an_expired_token_or_session_says_so_and_names_the_daily_step`.
-- Finding 2 (open, fixed in a later step): a short credential echoed in a broker's error body is not removed from the error text. Test: `test_no_credential_appears_in_any_error_text`.
+- Finding 1: an HTTP 401 or 403 now says the token expired and that it lapses every day at 6:00 AM. Test: `test_an_expired_token_or_session_says_so_and_names_the_daily_step`. Commit 0ab35d7.
+- Finding 4: the order list is read page by page (from 0, 100 a page) until a short page; a repeated page or more than 20 pages raises. Tests in `tests/test_broker_groww.py`. Commit bc1cd4c.
+- Refusals, failures before the send and a refused retry were treated as unknown outcomes (all adapters; a symbol the adapter could not map, or a retry of a refused client order id, blocked trading until `resolve-send`). Fixed in `base.py` (`_prepare` before the ledger write, `NotSent`, and the desk treats it as a definite refusal). Tests: `test_a_symbol_the_adapter_cannot_map_sends_nothing_and_leaves_nothing_unknown`, `test_a_retry_of_a_refused_client_order_id_sends_nothing_and_says_it_was_refused`, `test_the_desk_does_not_block_trading_after_a_symbol_the_adapter_cannot_map`; the true unknown cases are pinned by `test_a_timeout_or_a_reply_without_an_order_id_is_outcome_unknown_and_blocks_a_second_send` (timeout, dropped connection, no order id, HTTP 502 page, a 200 that is not JSON), `test_an_unknown_send_survives_a_restart_over_the_same_ledger` and `test_the_desk_stops_after_an_unknown_send_and_a_second_confirm_sends_nothing`. Commit 83d001b.
+- A listed order did not carry the client order id it was sent with (Angel One, Groww, ICICI Direct and Zerodha sent a shortened or hashed tag), so `Desk.kill` could not name an order that filled while the switch was thrown. Fixed in `base.py` (the ledger maps the tag back); Zerodha's adapter now reads its `tag` back. Test: `test_an_order_athena_placed_is_listed_with_the_client_order_id_it_was_sent_with`. Commit e69396d.
+- A short credential echoed in a broker's error body or HTML page stayed in the error text (all adapters; finding 2). Fixed in `base.py`: every public call removes the adapter's own settings, login token and sent header values from the text of a `BrokerApiError` (a setting shorter than 8 characters only where it stands alone). Tests: `test_no_credential_appears_in_any_error_text` (8 failure cases per adapter), `test_no_credential_appears_in_the_adapters_repr`, `test_removing_a_credential_leaves_order_ids_and_amounts_readable`. Commit e35e63f.
+- An order Athena did not write was skipped only after its id was read (Groww and Upstox), so a hand-placed row with no id could break the list. Fixed. Test: `test_orders_athena_did_not_write_are_left_out_before_their_status_is_read` (the fake rows now lack the id). Commit bab8ebd.
 
 ## ICICI Direct (key `icici`)
 
@@ -269,7 +281,12 @@ _Not yet filled._
 
 ### Defects found and fixed
 
-- Finding 2 (open, fixed in a later step): a short credential echoed in a broker's error body is not removed from the error text. Test: `test_no_credential_appears_in_any_error_text`.
+- Finding 3: Breeze lists NSE and NFO for its order endpoints and says BSE is not available, so an order on BSE is refused before it is sent and the order list is asked for NSE only. Test: `test_an_order_on_bse_is_refused_before_anything_is_sent_and_leaves_nothing_unknown`. Commit c29e6f4.
+- Left failing closed, for the owner: an HTTP 200 whose envelope says `Status` 500 stays an unknown outcome (pinned by `test_an_icici_envelope_that_says_status_500_inside_an_http_200_stays_unknown`).
+- Refusals, failures before the send and a refused retry were treated as unknown outcomes (all adapters; a symbol the adapter could not map, or a retry of a refused client order id, blocked trading until `resolve-send`). Fixed in `base.py` (`_prepare` before the ledger write, `NotSent`, and the desk treats it as a definite refusal). Tests: `test_a_symbol_the_adapter_cannot_map_sends_nothing_and_leaves_nothing_unknown`, `test_a_retry_of_a_refused_client_order_id_sends_nothing_and_says_it_was_refused`, `test_the_desk_does_not_block_trading_after_a_symbol_the_adapter_cannot_map`; the true unknown cases are pinned by `test_a_timeout_or_a_reply_without_an_order_id_is_outcome_unknown_and_blocks_a_second_send` (timeout, dropped connection, no order id, HTTP 502 page, a 200 that is not JSON), `test_an_unknown_send_survives_a_restart_over_the_same_ledger` and `test_the_desk_stops_after_an_unknown_send_and_a_second_confirm_sends_nothing`. Commit 83d001b.
+- A listed order did not carry the client order id it was sent with (Angel One, Groww, ICICI Direct and Zerodha sent a shortened or hashed tag), so `Desk.kill` could not name an order that filled while the switch was thrown. Fixed in `base.py` (the ledger maps the tag back); Zerodha's adapter now reads its `tag` back. Test: `test_an_order_athena_placed_is_listed_with_the_client_order_id_it_was_sent_with`. Commit e69396d.
+- A short credential echoed in a broker's error body or HTML page stayed in the error text (all adapters; finding 2). Fixed in `base.py`: every public call removes the adapter's own settings, login token and sent header values from the text of a `BrokerApiError` (a setting shorter than 8 characters only where it stands alone). Tests: `test_no_credential_appears_in_any_error_text` (8 failure cases per adapter), `test_no_credential_appears_in_the_adapters_repr`, `test_removing_a_credential_leaves_order_ids_and_amounts_readable`. Commit e35e63f.
+- An order Athena did not write was skipped only after its id was read (Groww and Upstox), so a hand-placed row with no id could break the list. Fixed. Test: `test_orders_athena_did_not_write_are_left_out_before_their_status_is_read` (the fake rows now lack the id). Commit bab8ebd.
 
 ## Upstox (key `upstox`)
 
@@ -335,8 +352,13 @@ _Not yet filled._
 
 ### Defects found and fixed
 
-- Finding 1 (open, fixed in a later step): an HTTP 401 is raised without naming the daily login step. Test: `test_an_expired_token_or_session_says_so_and_names_the_daily_step`.
-- Finding 2 (open, fixed in a later step): a short credential echoed in a broker's error body is not removed from the error text. Test: `test_no_credential_appears_in_any_error_text`.
+- Finding 1: an HTTP 401 now says the token expired (it lasts until 03:30) and names the daily login step. Test: `test_an_expired_token_or_session_says_so_and_names_the_daily_step`. Commit 0ab35d7.
+- Finding 5: the instrument cache is not kept across the 6 AM refresh of Upstox's files (it records its fetch time). Tests: `test_a_file_fetched_before_the_6_am_refresh_is_fetched_again_after_it`, `test_a_cache_from_an_older_version_without_a_fetch_time_is_fetched_again`. Commit c42ef11.
+- Finding 6: `is_amo` is still sent as false; a comment now says the documentation ignores it and infers an after-market order from the session (the after-market statuses map to open). No behaviour change. Commit c42ef11.
+- Refusals, failures before the send and a refused retry were treated as unknown outcomes (all adapters; a symbol the adapter could not map, or a retry of a refused client order id, blocked trading until `resolve-send`). Fixed in `base.py` (`_prepare` before the ledger write, `NotSent`, and the desk treats it as a definite refusal). Tests: `test_a_symbol_the_adapter_cannot_map_sends_nothing_and_leaves_nothing_unknown`, `test_a_retry_of_a_refused_client_order_id_sends_nothing_and_says_it_was_refused`, `test_the_desk_does_not_block_trading_after_a_symbol_the_adapter_cannot_map`; the true unknown cases are pinned by `test_a_timeout_or_a_reply_without_an_order_id_is_outcome_unknown_and_blocks_a_second_send` (timeout, dropped connection, no order id, HTTP 502 page, a 200 that is not JSON), `test_an_unknown_send_survives_a_restart_over_the_same_ledger` and `test_the_desk_stops_after_an_unknown_send_and_a_second_confirm_sends_nothing`. Commit 83d001b.
+- A listed order did not carry the client order id it was sent with (Angel One, Groww, ICICI Direct and Zerodha sent a shortened or hashed tag), so `Desk.kill` could not name an order that filled while the switch was thrown. Fixed in `base.py` (the ledger maps the tag back); Zerodha's adapter now reads its `tag` back. Test: `test_an_order_athena_placed_is_listed_with_the_client_order_id_it_was_sent_with`. Commit e69396d.
+- A short credential echoed in a broker's error body or HTML page stayed in the error text (all adapters; finding 2). Fixed in `base.py`: every public call removes the adapter's own settings, login token and sent header values from the text of a `BrokerApiError` (a setting shorter than 8 characters only where it stands alone). Tests: `test_no_credential_appears_in_any_error_text` (8 failure cases per adapter), `test_no_credential_appears_in_the_adapters_repr`, `test_removing_a_credential_leaves_order_ids_and_amounts_readable`. Commit e35e63f.
+- An order Athena did not write was skipped only after its id was read (Groww and Upstox), so a hand-placed row with no id could break the list. Fixed. Test: `test_orders_athena_did_not_write_are_left_out_before_their_status_is_read` (the fake rows now lack the id). Commit bab8ebd.
 
 ## The SEBI circulars behind the April 2026 rules
 
