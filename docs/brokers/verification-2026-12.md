@@ -1,18 +1,18 @@
 # Broker verification, December 2026
 
-Status: draft. The "Implements" parts below are read from the code only (the adapters under `src/athena/brokers/live/`). The "Checked against the published documentation" parts were filled on 2026-12-22 from public documentation pages only; "Differences found" counts differences between an adapter and what a page says, not defects proven on an account. No step of this report used a real account: no login, funds read or order was made by the writer of the code or by any test. No real order has been sent through any adapter. (A code comment in `angelone.py` records one earlier real Angel One login by the owner; it is not part of this verification.)
+Status: final for this branch (written 2026-12-22). The "Implements" parts below are read from the code only (the adapters under `src/athena/brokers/live/`). The "Checked against the published documentation" parts were filled on 2026-12-22 from public documentation pages only; "Differences found" counts differences between an adapter and what a page says, not defects proven on an account. No step of this report used a real account: no login, funds read or order was made by the writer of the code or by any test. No real order has been sent through any adapter. (A code comment in `angelone.py` records one earlier real Angel One login by the owner; it is not part of this verification.)
 
-Date of the code read: 2026-12-22, branch `feat/broker-report`.
+Date of the code read, the documentation read and the offline tests: 2026-12-22, branch `feat/broker-report`. "Fixed" in the table means a defect the offline suite found, or a difference the pages showed, was corrected in the adapter; it does not mean an adapter was run against an account. The last column is "none" for all five: no real-account test of any adapter exists.
 
 ## Summary
 
-| Broker | Adapter | Documentation checked on | Differences found | Fixed | Offline tests | Real-account test |
+| Broker | Adapter | Documentation checked on | Differences found | Fixed | Offline tests (module + contract cases) | Real-account test |
 |---|---|---|---|---|---|---|
-| Angel One | `athena.brokers.live.angelone.AngelOneBroker` | 2026-12-22 (docs site could not be read; SDK and announcement page) | 0 | yes, see Defects | not yet | none |
-| Zerodha | `athena.brokers.live.zerodha.ZerodhaBroker` | 2026-12-22 | 1 (finding 7) | yes, see Defects | not yet | none |
-| Groww | `athena.brokers.live.groww.GrowwBroker` | 2026-12-22 | 1 (finding 4) | yes, see Defects | not yet | none |
-| ICICI Direct | `athena.brokers.live.icici.IciciBroker` | 2026-12-22 | 1 (finding 3) | yes, see Defects | not yet | none |
-| Upstox | `athena.brokers.live.upstox.UpstoxBroker` | 2026-12-22 | 2 (findings 5 and 6) | yes, see Defects | not yet | none |
+| Angel One | `athena.brokers.live.angelone.AngelOneBroker` | 2026-12-22 (docs site could not be read; SDK and announcement page) | 0 | yes, see Defects | 29 + 35 | none |
+| Zerodha | `athena.brokers.live.zerodha.ZerodhaBroker` | 2026-12-22 | 1 (finding 7) | yes, see Defects | 30 + 34 | none |
+| Groww | `athena.brokers.live.groww.GrowwBroker` | 2026-12-22 | 1 (finding 4) | yes, see Defects | 36 + 34 | none |
+| ICICI Direct | `athena.brokers.live.icici.IciciBroker` | 2026-12-22 | 1 (finding 3) | yes, see Defects | 36 + 36 | none |
+| Upstox | `athena.brokers.live.upstox.UpstoxBroker` | 2026-12-22 | 2 (findings 5 and 6) | yes, see Defects | 36 + 36 | none |
 
 ## Angel One (key `angelone`)
 
@@ -64,11 +64,15 @@ Count for Angel One: 8 match, 0 differ, 7 not stated, 3 pages could not be read.
 
 ### Offline tests
 
-_Not yet filled._
+Module `tests/test_broker_angelone.py`: 29 tests (the adapter's own rules: shapes, statuses, rounding, caches, signatures). Contract suite: 35 of its 176 cases run for this adapter. Angel One's refusal answer (HTTP 200 with status false) is not settled by documentation, so the contract suite pins it as an unknown outcome instead of running the 4xx-refusal and refused-retry cases; the symbol-mapping case applies (scrip master).
+
+Contract cases (in `tests/test_broker_contract.py`, run for the adapter over a fake transport): funds, holdings and orders map to the shared model; an unknown status raises and is never read as filled; a partly filled open order keeps its filled quantity; a complete order with fewer shares than ordered raises; place sends a delivery limit DAY order and nothing else; the client order id fits the tag rule and is the same on a new adapter; the listed order carries the client order id it was sent with; a timeout, a dropped connection, a reply without an order id, an HTTP 502 page and a 200 that is not JSON are an unknown outcome that blocks a second send, also after a restart and through the desk; an expired token is reported as expired with the daily step; no credential appears in any error text (8 failure cases), in the repr, and order ids and amounts stay readable; orders Athena did not write are left out before their id and status are read; order times without a zone are India time; cancel of an unknown order sends nothing; the full desk path (preview, a typed confirmation asked once before the send, confirm, cancel, audit lines) runs offline.
+
+The fakes answer in the shape the adapter and its existing tests use, with the documentation URL in a comment; the shapes were not re-read from the pages for the fakes. Cases that rest on an assumed shape: every `PLACE_KEYS` and tag rule (copied from the adapter's body and the documented limits), and for Groww and ICICI Direct the error and expired-token answers; for Angel One the refusal answer.
 
 ### The paper path
 
-_Not yet filled._
+In paper mode the order desk uses `PaperBroker`, and no live adapter is on the order path (`athena.brokers.cli._desk`; pinned for `angelone` by `test_paper_mode_never_builds_a_live_adapter_whatever_broker_is_set`). A live adapter is reached in paper mode only by the read-only `brokers_portfolio` tool, which calls `funds` and `holdings` and nothing else (`test_brokers_portfolio_reads_only_funds_and_holdings_of_the_live_adapter`), and by `python -m athena.brokers check --broker angelone` run by a person, which reads the funds and places nothing (`test_check_logs_in_and_reads_funds_and_places_nothing`, which uses a fake transport). So a paper order never exercises this adapter's `place` or `cancel`; the offline stand-in for that path is the contract suite's desk test, which runs a real live-mode desk over the adapter and a fake transport.
 
 ### Needs a real account
 
@@ -140,11 +144,15 @@ Count for Zerodha: 11 match, 1 differs, 5 not stated, 0 pages could not be read.
 
 ### Offline tests
 
-_Not yet filled._
+Module `tests/test_broker_zerodha.py`: 30 tests (the adapter's own rules: shapes, statuses, rounding, caches, signatures). Contract suite: 34 of its 176 cases run for this adapter. All contract cases apply except the symbol-mapping one (Zerodha has no local symbol lookup).
+
+Contract cases (in `tests/test_broker_contract.py`, run for the adapter over a fake transport): funds, holdings and orders map to the shared model; an unknown status raises and is never read as filled; a partly filled open order keeps its filled quantity; a complete order with fewer shares than ordered raises; place sends a delivery limit DAY order and nothing else; the client order id fits the tag rule and is the same on a new adapter; the listed order carries the client order id it was sent with; a timeout, a dropped connection, a reply without an order id, an HTTP 502 page and a 200 that is not JSON are an unknown outcome that blocks a second send, also after a restart and through the desk; an expired token is reported as expired with the daily step; no credential appears in any error text (8 failure cases), in the repr, and order ids and amounts stay readable; orders Athena did not write are left out before their id and status are read; order times without a zone are India time; cancel of an unknown order sends nothing; the full desk path (preview, a typed confirmation asked once before the send, confirm, cancel, audit lines) runs offline.
+
+The fakes answer in the shape the adapter and its existing tests use, with the documentation URL in a comment; the shapes were not re-read from the pages for the fakes. Cases that rest on an assumed shape: every `PLACE_KEYS` and tag rule (copied from the adapter's body and the documented limits), and for Groww and ICICI Direct the error and expired-token answers; for Angel One the refusal answer.
 
 ### The paper path
 
-_Not yet filled._
+In paper mode the order desk uses `PaperBroker`, and no live adapter is on the order path (`athena.brokers.cli._desk`; pinned for `zerodha` by `test_paper_mode_never_builds_a_live_adapter_whatever_broker_is_set`). A live adapter is reached in paper mode only by the read-only `brokers_portfolio` tool, which calls `funds` and `holdings` and nothing else (`test_brokers_portfolio_reads_only_funds_and_holdings_of_the_live_adapter`), and by `python -m athena.brokers check --broker zerodha` run by a person, which reads the funds and places nothing (`test_check_logs_in_and_reads_funds_and_places_nothing`, which uses a fake transport). So a paper order never exercises this adapter's `place` or `cancel`; the offline stand-in for that path is the contract suite's desk test, which runs a real live-mode desk over the adapter and a fake transport.
 
 ### Needs a real account
 
@@ -213,11 +221,15 @@ Count for Groww: 10 match, 1 differs, 4 not stated, 0 pages could not be read.
 
 ### Offline tests
 
-_Not yet filled._
+Module `tests/test_broker_groww.py`: 36 tests (the adapter's own rules: shapes, statuses, rounding, caches, signatures). Contract suite: 34 of its 176 cases run for this adapter. All contract cases apply except the symbol-mapping one (no local symbol lookup). The paging cases are in the module file.
+
+Contract cases (in `tests/test_broker_contract.py`, run for the adapter over a fake transport): funds, holdings and orders map to the shared model; an unknown status raises and is never read as filled; a partly filled open order keeps its filled quantity; a complete order with fewer shares than ordered raises; place sends a delivery limit DAY order and nothing else; the client order id fits the tag rule and is the same on a new adapter; the listed order carries the client order id it was sent with; a timeout, a dropped connection, a reply without an order id, an HTTP 502 page and a 200 that is not JSON are an unknown outcome that blocks a second send, also after a restart and through the desk; an expired token is reported as expired with the daily step; no credential appears in any error text (8 failure cases), in the repr, and order ids and amounts stay readable; orders Athena did not write are left out before their id and status are read; order times without a zone are India time; cancel of an unknown order sends nothing; the full desk path (preview, a typed confirmation asked once before the send, confirm, cancel, audit lines) runs offline.
+
+The fakes answer in the shape the adapter and its existing tests use, with the documentation URL in a comment; the shapes were not re-read from the pages for the fakes. Cases that rest on an assumed shape: every `PLACE_KEYS` and tag rule (copied from the adapter's body and the documented limits), and for Groww and ICICI Direct the error and expired-token answers; for Angel One the refusal answer.
 
 ### The paper path
 
-_Not yet filled._
+In paper mode the order desk uses `PaperBroker`, and no live adapter is on the order path (`athena.brokers.cli._desk`; pinned for `groww` by `test_paper_mode_never_builds_a_live_adapter_whatever_broker_is_set`). A live adapter is reached in paper mode only by the read-only `brokers_portfolio` tool, which calls `funds` and `holdings` and nothing else (`test_brokers_portfolio_reads_only_funds_and_holdings_of_the_live_adapter`), and by `python -m athena.brokers check --broker groww` run by a person, which reads the funds and places nothing (`test_check_logs_in_and_reads_funds_and_places_nothing`, which uses a fake transport). So a paper order never exercises this adapter's `place` or `cancel`; the offline stand-in for that path is the contract suite's desk test, which runs a real live-mode desk over the adapter and a fake transport.
 
 ### Needs a real account
 
@@ -290,11 +302,15 @@ Count for ICICI Direct: 11 match, 1 differs, 6 not stated, 0 pages could not be 
 
 ### Offline tests
 
-_Not yet filled._
+Module `tests/test_broker_icici.py`: 36 tests (the adapter's own rules: shapes, statuses, rounding, caches, signatures). Contract suite: 36 of its 176 cases run for this adapter. All contract cases apply, plus the symbol-mapping case (security master) and the case of an HTTP 200 envelope that says Status 500, which stays unknown. The BSE refusal is in the module file.
+
+Contract cases (in `tests/test_broker_contract.py`, run for the adapter over a fake transport): funds, holdings and orders map to the shared model; an unknown status raises and is never read as filled; a partly filled open order keeps its filled quantity; a complete order with fewer shares than ordered raises; place sends a delivery limit DAY order and nothing else; the client order id fits the tag rule and is the same on a new adapter; the listed order carries the client order id it was sent with; a timeout, a dropped connection, a reply without an order id, an HTTP 502 page and a 200 that is not JSON are an unknown outcome that blocks a second send, also after a restart and through the desk; an expired token is reported as expired with the daily step; no credential appears in any error text (8 failure cases), in the repr, and order ids and amounts stay readable; orders Athena did not write are left out before their id and status are read; order times without a zone are India time; cancel of an unknown order sends nothing; the full desk path (preview, a typed confirmation asked once before the send, confirm, cancel, audit lines) runs offline.
+
+The fakes answer in the shape the adapter and its existing tests use, with the documentation URL in a comment; the shapes were not re-read from the pages for the fakes. Cases that rest on an assumed shape: every `PLACE_KEYS` and tag rule (copied from the adapter's body and the documented limits), and for Groww and ICICI Direct the error and expired-token answers; for Angel One the refusal answer.
 
 ### The paper path
 
-_Not yet filled._
+In paper mode the order desk uses `PaperBroker`, and no live adapter is on the order path (`athena.brokers.cli._desk`; pinned for `icici` by `test_paper_mode_never_builds_a_live_adapter_whatever_broker_is_set`). A live adapter is reached in paper mode only by the read-only `brokers_portfolio` tool, which calls `funds` and `holdings` and nothing else (`test_brokers_portfolio_reads_only_funds_and_holdings_of_the_live_adapter`), and by `python -m athena.brokers check --broker icici` run by a person, which reads the funds and places nothing (`test_check_logs_in_and_reads_funds_and_places_nothing`, which uses a fake transport). So a paper order never exercises this adapter's `place` or `cancel`; the offline stand-in for that path is the contract suite's desk test, which runs a real live-mode desk over the adapter and a fake transport.
 
 ### Needs a real account
 
@@ -368,11 +384,15 @@ Count for Upstox: 13 match, 2 differ, 4 not stated, 0 pages could not be read.
 
 ### Offline tests
 
-_Not yet filled._
+Module `tests/test_broker_upstox.py`: 36 tests (the adapter's own rules: shapes, statuses, rounding, caches, signatures). Contract suite: 36 of its 176 cases run for this adapter. All contract cases apply, plus the symbol-mapping case (instrument file). The cache and 6 AM cases are in the module file.
+
+Contract cases (in `tests/test_broker_contract.py`, run for the adapter over a fake transport): funds, holdings and orders map to the shared model; an unknown status raises and is never read as filled; a partly filled open order keeps its filled quantity; a complete order with fewer shares than ordered raises; place sends a delivery limit DAY order and nothing else; the client order id fits the tag rule and is the same on a new adapter; the listed order carries the client order id it was sent with; a timeout, a dropped connection, a reply without an order id, an HTTP 502 page and a 200 that is not JSON are an unknown outcome that blocks a second send, also after a restart and through the desk; an expired token is reported as expired with the daily step; no credential appears in any error text (8 failure cases), in the repr, and order ids and amounts stay readable; orders Athena did not write are left out before their id and status are read; order times without a zone are India time; cancel of an unknown order sends nothing; the full desk path (preview, a typed confirmation asked once before the send, confirm, cancel, audit lines) runs offline.
+
+The fakes answer in the shape the adapter and its existing tests use, with the documentation URL in a comment; the shapes were not re-read from the pages for the fakes. Cases that rest on an assumed shape: every `PLACE_KEYS` and tag rule (copied from the adapter's body and the documented limits), and for Groww and ICICI Direct the error and expired-token answers; for Angel One the refusal answer.
 
 ### The paper path
 
-_Not yet filled._
+In paper mode the order desk uses `PaperBroker`, and no live adapter is on the order path (`athena.brokers.cli._desk`; pinned for `upstox` by `test_paper_mode_never_builds_a_live_adapter_whatever_broker_is_set`). A live adapter is reached in paper mode only by the read-only `brokers_portfolio` tool, which calls `funds` and `holdings` and nothing else (`test_brokers_portfolio_reads_only_funds_and_holdings_of_the_live_adapter`), and by `python -m athena.brokers check --broker upstox` run by a person, which reads the funds and places nothing (`test_check_logs_in_and_reads_funds_and_places_nothing`, which uses a fake transport). So a paper order never exercises this adapter's `place` or `cancel`; the offline stand-in for that path is the contract suite's desk test, which runs a real live-mode desk over the adapter and a fake transport.
 
 ### Needs a real account
 
@@ -406,11 +426,13 @@ Read in public documents on 2026-12-22, the same way as above. The fetch tool co
 
 ## The agent guard
 
-_Not yet filled._
+Before this work, `trade_cancel` (the `athena trade cancel` command and the MCP tool) cancelled through the desk in any mode. It now refuses in live mode, as `trade_confirm` does: it reads the limits first and, in `live_delivery`, answers "real orders are cancelled by a person at a console" with the hint `python -m athena.brokers cancel ORDER_ID` (or `trade_kill`) before any desk is built or any broker is reached; after the desk is built it refuses unless both the desk and the broker plainly say paper; unreadable limits are a failure before a desk exists. `trade_kill` still works in every mode and is the only agent tool that reaches real orders. Tests: `tests/test_agent_trade.py` and `tests/test_agent_mcp.py` (commit 86decf9). The console command `python -m athena.brokers cancel` itself does not ask for a typed confirmation.
 
 ## What nobody has done
 
-_Not yet filled._
+No real order has been sent through any of the five adapters by anyone, and no step of this report used a real account. Everything in this report comes from the code, from public documentation pages read on 2026-12-22, and from offline tests over fake transports. Where a page said nothing or could not be read, the report says so and the adapter fails closed (it raises and sends nothing). The registry marks none of the five as tested on a real account, and nothing in this work changes that.
+
+Static IP, order-rate and algo rules are described as the broker pages and the SEBI circulars state them. Athena enforces none of them: it cannot know which address you registered, it has no rate limiter, and it sends no algo id. It places delivery limit orders one at a time, each typed by a person at a console.
 
 ## The owner's checklist
 
@@ -438,3 +460,4 @@ Everything here needs your own account, is done by you at a console, and is not 
 
 Per broker: the items under "Only ... can answer" in each section above, and, for all five, whether showing or storing its market data in Athena is allowed by its data-redistribution terms.
 
+Date: 2026-12-22.

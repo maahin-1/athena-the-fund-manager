@@ -9,6 +9,7 @@ Athena places orders through one broker-neutral desk. You choose the broker; not
 | Angel One (SmartAPI) | `angelone` | [angelone.md](angelone.md) | adapter written from the SDK source (its docs site cannot be read by a script) |
 | ICICI Direct (Breeze) | `icici` | [icici.md](icici.md) | adapter written from the published API docs and SDK |
 | Upstox | `upstox` | [upstox.md](upstox.md) | adapter written from the published API docs |
+| All five | | [verification-2026-12.md](verification-2026-12.md) | dated report of December 2026: what each adapter does, what the documentation said, what the offline tests cover, what only a real account can show |
 
 These are the five largest brokers by NSE active clients (September 2026). **None of them has been tried with a real account yet.** Each guide lists what was read in the documentation and what
 could not be, and the dated report [verification-2026-12.md](verification-2026-12.md) sets out, for all five, what the adapter does, what the published documentation said on 2026-12-22, what the offline tests cover and what only a real account can show. Start with paper trading, then send the smallest real order you can through one broker and read the result before trusting it with more.
