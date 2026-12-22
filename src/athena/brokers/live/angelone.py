@@ -257,6 +257,7 @@ class AngelOneBroker(LiveBroker):
         return self._tag(client_order_id)
 
     def _prepare(self, request: OrderRequest, client_order_id: str) -> dict[str, Any]:
+        self._token()  # the login (if it is the first call) is made here, before the intent is written: a failed login sent no order
         if request.side not in ("BUY", "SELL") or request.product != "CNC":
             raise BrokerApiError("only delivery BUY or SELL limit orders can be sent")
         symbol, token = self._token_for(request)

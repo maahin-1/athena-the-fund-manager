@@ -113,7 +113,11 @@ def _success(answer: Any) -> Any:
     if not isinstance(answer, dict) or "Status" not in answer:
         raise BrokerApiError("icici's answer is not in the documented {Success, Status, Error} shape")
     if answer.get("Status") != 200 or answer.get("Error"):
-        raise BrokerApiError(f"icici refused the request: {str(answer.get('Error') or answer.get('Status'))[:200]}", int(answer["Status"]) if isinstance(answer.get("Status"), int) else 0)
+        # The envelope's own Status is not an HTTP answer and the documentation does not say what it means for an order (read 2026-12-22), so it never makes this a definite refusal: the error carries
+        # status 0 and a placed order stays an unknown outcome. Only a real HTTP 4xx (`_call`) counts as one.
+        if answer.get("Status") in (401, 403):
+            raise BrokerApiError(f"icici answered Status {answer.get('Status')}: {SESSION_HELP}")
+        raise BrokerApiError(f"icici refused the request: {str(answer.get('Error') or answer.get('Status'))[:200]}")
     return answer.get("Success")
 
 

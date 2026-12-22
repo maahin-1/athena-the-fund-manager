@@ -241,6 +241,55 @@ def test_an_expired_token_or_session_says_so_and_names_the_daily_step(key, tmp_p
     assert any(word in text for word in ("daily", "log in", "login", "every day", "every morning")), text
 
 
+@pytest.mark.parametrize("key", KEYS)
+def test_the_expired_token_help_reads_intact_and_still_hides_every_credential(key, tmp_path):
+    p, broker, t = rig(key, tmp_path)
+    t.script.funds = p.funds_reply(1.0)
+    broker.funds()  # one good call: the headers the adapter really sends are now known to the scrubber
+    t.script.funds = p.expired_reply(" ".join(p.secrets))
+    with pytest.raises(BrokerApiError) as caught:
+        broker.funds()
+    text = str(caught.value)
+    assert p.HELP in text, text  # "token" and "Bearer" are words, not secrets
+    assert not any(c in text for c in (*p.secrets, *t.secrets_sent()) if len(c) >= 8)
+
+
+@pytest.mark.parametrize("pad", [*range(376, 400, 2), *range(576, 600, 2)])  # the cut falls inside the credential for some of these, whatever the broker's envelope puts before the message
+@pytest.mark.parametrize("key", KEYS)
+def test_a_credential_cut_at_the_end_of_an_error_text_is_not_left_in_part(key, pad, tmp_path):
+    p, broker, t = rig(key, tmp_path)
+    t.script.funds = p.funds_reply(1.0)
+    broker.funds()
+    long_secrets = [c for c in (*p.secrets, *t.secrets_sent()) if len(c) >= 8]
+    for reply in (p.refusal_reply("x" * pad + p.secrets[0]), (400, "y" * pad + p.secrets[0]), (200, "z" * pad + p.secrets[0])):
+        t.script.funds = reply
+        with pytest.raises(BrokerApiError) as caught:
+            broker.funds()
+        text = str(caught.value)
+        assert not any(c[:8] in text for c in long_secrets), text[-60:]
+
+
+@pytest.mark.parametrize("key", KEYS)
+def test_an_http_4xx_on_place_is_a_refusal_whatever_the_body_says(key, tmp_path):
+    """The base rule (HTTP semantics, not a per-broker documentation claim): a real HTTP 4xx answer means nothing was placed."""
+    p, broker, t = rig(key, tmp_path)
+    t.script.orders, t.script.place = p.orders_reply([]), (400, {"anything": "at all"})
+    with pytest.raises(BrokerApiError) as refused:
+        broker.place(ask(None), "ath-0123456789-abcdef")
+    assert refused.value.status == 400 and broker.unresolved() == {}
+
+
+def test_an_icici_envelope_that_says_status_400_inside_an_http_200_is_not_a_definite_refusal(tmp_path):
+    p, broker, t = rig("icici", tmp_path)
+    t.script.orders, t.script.place = p.orders_reply([]), (200, {"Success": None, "Status": 400, "Error": "bad request"})
+    with pytest.raises(BrokerApiError) as caught:
+        broker.place(ask(None), "ath-0123456789-abcdef")
+    assert caught.value.status == 0 and list(broker.unresolved()) == ["ath-0123456789-abcdef"]
+    with pytest.raises(OutcomeUnknown):
+        broker.place(ask(None), "ath-0123456789-ghijkl")
+    assert t.count("place") == 1
+
+
 CREDENTIAL_CASES = ["funds refused", "funds expired", "funds gateway page", "holdings refused", "orders refused", "place refused", "place gateway page", "a 200 that is not JSON"]
 
 

@@ -33,6 +33,7 @@ LEDGER_DIR = Path(".athena") / "broker"
 TIMEOUT_SECONDS = 15.0
 SENSITIVE_HEADERS = ("authorization", "x-checksum", "x-sessiontoken", "x-privatekey", "x-appkey")  # headers that carry a credential or a value made from one
 REDACTED = "<redacted>"
+AUTH_SCHEMES = ("token", "bearer", "basic")  # the words that name how a header value is read; they are not secrets and the help texts that say "access token" must stay readable
 SHORT_SECRET = 8  # a setting shorter than this (a PIN) is removed only where it stands alone, so an order id or an amount that merely contains its digits is left readable
 Transport = Callable[..., "tuple[int, Any]"]  # transport(method, url, headers=, params=, json=, data=) -> (HTTP status, parsed JSON body or text)
 
@@ -123,11 +124,13 @@ class LiveBroker(ABC):
     # --- one HTTP path -----------------------------------------------------------------------------------------------------------------------
     def _call(self, method: str, url: str, headers: Mapping[str, str] | None = None, params: Mapping[str, Any] | None = None, json: Any = None, data: Any = None, ok: Sequence[int] = (200, 201, 202)) -> Any:  # noqa: A002
         for name, value in (headers or {}).items():
-            if name.lower() in SENSITIVE_HEADERS and isinstance(value, str):
-                self._sent_secrets.update(part for part in (value, *re.split(r"[\s:]+", value)) if len(part) >= 4)
+            # a checksum is a one-way, timestamped hash that changes on every call: it is not kept (the set would grow without end)
+            if name.lower() in SENSITIVE_HEADERS and name.lower() != "x-checksum" and isinstance(value, str):
+                self._sent_secrets.update(part for part in (value, *re.split(r"[\s:]+", value)) if len(part) >= SHORT_SECRET and part.lower() not in AUTH_SCHEMES)
         status, body = self._transport(method, url, headers=headers, params=params, json=json, data=data)
         if status not in ok:
-            raise BrokerApiError(f"{self.name} answered HTTP {status}: {body if isinstance(body, str) else json_text(body)}", status)
+            text = self._scrub(body if isinstance(body, str) else full_json_text(body))[:400]  # scrubbed whole, then cut: a credential is never cut in half at the end
+            raise BrokerApiError(f"{self.name} answered HTTP {status}: {text}", status)
         return body
 
     def _scrub(self, text: str) -> str:
@@ -138,6 +141,11 @@ class LiveBroker(ABC):
                 text = text.replace(secret, REDACTED)
             else:
                 text = re.sub(rf"(?<![A-Za-z0-9])(?<!\d\.){re.escape(secret)}(?![A-Za-z0-9])(?!\.\d)", REDACTED, text)
+        for secret in sorted((s for s in secrets if len(s) >= SHORT_SECRET), key=len, reverse=True):  # a text cut short by an adapter (300 or 200 characters) may end in the first part of one
+            for k in range(len(secret) - 1, 5, -1):
+                if text.endswith(secret[:k]):
+                    text = text[:-k] + REDACTED
+                    break
         return text
 
     # --- what an adapter fills in ------------------------------------------------------------------------------------------------------------
@@ -224,14 +232,18 @@ class LiveBroker(ABC):
                 raise OutcomeUnknown(f"an earlier attempt to place {client_order_id} was sent and no answer was recorded; check {self.name}'s own order list before placing again")
             try:
                 prepared = self._prepare(request, client_order_id)  # before the intent is written: a failure here sent nothing and leaves nothing to resolve
-            except NotSent:
+            except (NotSent, OutcomeUnknown):  # an unknown outcome is never made into a "not sent"
                 raise
             except (BrokerApiError, OrderError) as exc:
                 raise NotSent(str(exc)) from None
+            except Exception as exc:  # noqa: BLE001 - `_prepare` sends nothing to the order endpoint, so whatever else goes wrong in it (a cache that cannot be written, a lookup) is "not sent" too
+                raise NotSent(f"the order could not be prepared ({type(exc).__name__}): {exc}") from None
             ledger[client_order_id] = {"state": "sent", "order_id": "", "request": request.to_dict(), "fingerprint": fingerprint}
             self._write_ledger(ledger)  # intent first: if the next line never returns, a retry finds this and stops
             try:
                 order_id = self._place(request, client_order_id, prepared)
+            except NotSent as exc:  # "nothing sent" can only come from before the ledger write: here it may have been sent, so it is an ordinary failure
+                raise BrokerApiError(str(exc), exc.status) from None
             except BrokerApiError as exc:
                 if 400 <= exc.status < 500:  # the broker answered and refused: nothing was placed, so a later identical order is not blocked by this one
                     ledger[client_order_id]["state"] = "refused"
@@ -290,6 +302,13 @@ class LiveBroker(ABC):
         tmp = self._ledger_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
         os.replace(tmp, self._ledger_path)
+
+
+def full_json_text(body: Any) -> str:
+    try:
+        return json.dumps(body)
+    except (TypeError, ValueError):
+        return str(body)
 
 
 def json_text(body: Any) -> str:

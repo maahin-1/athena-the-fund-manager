@@ -119,7 +119,8 @@ class Profile:
     NEUTRAL: dict[str, Any] = {}
     TIME = ""  # the broker's text for 10:05 on 26 October 2026, with no time zone
     RAW = {"open": "", "filled": "", "cancelled": "", "rejected": ""}
-    REFUSAL_SETTLED = True  # the broker's documentation says a refusal of an order is an HTTP 4xx answer (False: it does not say, so the adapter fails closed)
+    REFUSAL_SETTLED = True  # True only where a page read on 2026-12-22 says a failure is an HTTP 4xx answer (see each profile's evidence note); False: not stated, so the adapter keeps the answer an unknown outcome
+    HELP = ""  # the text the adapter's expired-token help must carry unaltered
     MAPS_SYMBOLS = False  # the adapter looks the symbol up locally (instrument file, scrip master) before it sends
     FOREIGN: dict[str, Any] = {}  # fields that make a row somebody's own order (intraday, market ...)
     DROP: tuple[str, ...] = ()  # fields a foreign row may lack
@@ -179,6 +180,7 @@ class AngelOne(Profile):
     key = "angelone"
     REFUSAL_SETTLED = False
     MAPS_SYMBOLS = True
+    HELP = "session token expired or is invalid (it lapses every day)"
     JWT = "jwt-angel-3f9a1c.payload.sig77"
     settings = {"ANGEL_API_KEY": "AKey8821xy", "ANGEL_CLIENT_CODE": "CC77021", "ANGEL_PIN": "7391", "ANGEL_TOTP_SECRET": "JBSWY3DPEHPK3PXP", "ANGEL_PUBLIC_IP": "203.0.113.5", "ANGEL_MAC_ADDRESS": "aa:bb:cc:dd:ee:ff"}
     secrets = ("AKey8821xy", "7391", "JBSWY3DPEHPK3PXP", JWT, "CC77021")
@@ -226,6 +228,8 @@ class AngelOne(Profile):
     def cancel_reply(self, order_id=ORDER_ID):
         return self._ok({"orderid": order_id})
 
+    # Evidence per shape (read 2026-12-22): paths, headers, place and cancel bodies and `data.orderid`: the SDK source https://raw.githubusercontent.com/angel-one/smartapi-python/main/SmartApi/smartConnect.py (documented, SDK not docs site).
+    # Funds, holdings and order-book field names, the status strings, the order row and the error body: ASSUMED (the docs site https://smartapi.angelone.in/docs could not be read); `ordertag` of 20 characters: a forum post.
     def refusal_reply(self, message="refused"):
         # HTTP 200 with status false, as the adapter's header says SmartAPI answers (https://smartapi.angelone.in/docs could not be read on 2026-12-22; the SDK
         # https://github.com/angel-one/smartapi-python logs a status-false answer and names no HTTP code; a forum thread shows "success": false for AG8001). NOT settled by documentation.
@@ -259,6 +263,7 @@ class Zerodha(Profile):
     RAW = {"open": "OPEN", "filled": "COMPLETE", "cancelled": "CANCELLED", "rejected": "REJECTED"}
     FOREIGN = {"product": "MIS", "order_type": "MARKET", "price": None}
     DROP = ("filled_quantity", "order_id")
+    HELP = "access token expired or is invalid (it lapses every morning)"
     BASE = "https://api.kite.trade"
 
     def build(self, transport, tmp_path):
@@ -302,6 +307,8 @@ class Zerodha(Profile):
     def cancel_reply(self, order_id=ORDER_ID):
         return self._ok({"order_id": order_id})
 
+    # Evidence per shape (read 2026-12-22): every shape here, the error body {status, message, error_type} and TokenException with HTTP 403 are DOCUMENTED at
+    # https://kite.trade/docs/connect/v3/orders/, /portfolio/, /user/ and /exceptions/; the order row's `tag` field is on the orders page.
     def refusal_reply(self, message="refused"):
         return 400, {"status": "error", "message": message, "data": None, "error_type": "InputException"}
 
@@ -334,6 +341,7 @@ class Groww(Profile):
     RAW = {"open": "OPEN", "filled": "EXECUTED", "cancelled": "CANCELLED", "rejected": "REJECTED"}
     FOREIGN = {"product": "MIS", "order_type": "MARKET", "price": None}
     DROP = ("filled_quantity", "groww_order_id")
+    HELP = "access token expired or is invalid (it expires every day at 6:00 AM)"
     BASE = "https://api.groww.in"
 
     def build(self, transport, tmp_path):
@@ -371,6 +379,9 @@ class Groww(Profile):
     def cancel_reply(self, order_id=ORDER_ID):
         return self._ok({"groww_order_id": order_id, "order_status": "CANCELLATION_REQUESTED"})
 
+    # Evidence per shape (read 2026-12-22): funds, holdings, order rows, place and cancel answers and the SUCCESS envelope: DOCUMENTED (https://groww.in/trade-api/docs/curl/margin, /portfolio, /orders);
+    # "a failure is an HTTP 40x or 50x with status FAILURE and an error object (code, message, metadata)": DOCUMENTED (https://groww.in/trade-api/docs/curl); the particular code GA001 and the
+    # 401 body of an expired token are ASSUMED; which 4xx answers mean "nothing was placed" is not stated beyond that.
     def refusal_reply(self, message="refused"):
         return 400, {"status": "FAILURE", "error": {"code": "GA001", "message": message, "metadata": None}}
 
@@ -396,6 +407,7 @@ class Groww(Profile):
 # answers below are NOT read from a page: only the {Success, Status, Error} envelope is.
 class Icici(Profile):
     key = "icici"
+    REFUSAL_SETTLED = False
     MAPS_SYMBOLS = True
     settings = {"ICICI_APP_KEY": "icicikey_55aa", "ICICI_SECRET_KEY": "icicisecret_93bd", "ICICI_SESSION_TOKEN": "c2Vzc2lvbi14eXo="}
     secrets = ("icicikey_55aa", "icicisecret_93bd", "c2Vzc2lvbi14eXo=")
@@ -405,6 +417,7 @@ class Icici(Profile):
     RAW = {"open": "Ordered", "filled": "Executed", "cancelled": "Cancelled", "rejected": "Rejected"}
     FOREIGN = {"product_type": "Margin", "order_type": "Market", "price": None}
     DROP = ("pending_quantity", "order_id")
+    HELP = "session token expired or is invalid (it lapses every day)"
     MASTER = {"NSE": {"SBIN": "STABAN"}, "BSE": {"500112": "STABAN"}}
 
     def build(self, transport, tmp_path):
@@ -456,8 +469,11 @@ class Icici(Profile):
     def cancel_reply(self, order_id=ORDER_ID):
         return self._ok({"order_id": order_id, "message": "Successfully Cancelled the order"})
 
+    # Evidence per shape (read 2026-12-22): funds sample (`allocated_equity`, `block_by_trade_equity`), order row fields, place and cancel bodies and the statuses: DOCUMENTED
+    # (https://api.icicidirect.com/breezeapi/documents/index.html); the {Success, Status, Error} envelope of an ERROR and the HTTP code of a refusal are NOT STATED there, so the refusal below
+    # (HTTP 200, envelope Status 400) and the expired-session answer are ASSUMED, and the adapter keeps such an envelope an unknown outcome.
     def refusal_reply(self, message="refused"):
-        return 400, {"Success": None, "Status": 400, "Error": message}
+        return 200, {"Success": None, "Status": 400, "Error": message}
 
     def expired_reply(self, message=None):
         return 401, {"Success": None, "Status": 401, "Error": message or "Session token is invalid or expired"}
@@ -489,6 +505,7 @@ class Upstox(Profile):
     RAW = {"open": "open", "filled": "complete", "cancelled": "cancelled", "rejected": "rejected"}
     FOREIGN = {"product": "I", "order_type": "MARKET", "price": None}
     DROP = ("filled_quantity", "order_id")
+    HELP = "access token expired or is invalid (it lasts until 03:30 the next morning)"
     INSTRUMENTS = [{"segment": "NSE_EQ", "instrument_type": "EQ", "trading_symbol": "SBIN", "instrument_key": "NSE_EQ|INE062A01020", "isin": "INE062A01020", "exchange": "NSE", "name": "STATE BANK OF INDIA"}]
 
     def build(self, transport, tmp_path):
@@ -528,6 +545,9 @@ class Upstox(Profile):
     def cancel_reply(self, order_id=ORDER_ID):
         return 200, {"status": "success", "data": {"order_id": order_id}, "metadata": {"latency": 9}}
 
+    # Evidence per shape (read 2026-12-22): place and cancel answers, the order book, holdings, funds and the statuses: DOCUMENTED (https://upstox.com/developer/api-documentation/v3/place-order/, /v3/cancel-order/,
+    # /get-order-book/, /get-holdings/, /get-user-fund-margin/, /appendix/order-status/); an invalid token is UDAPI100050 with HTTP 401: DOCUMENTED (/error-codes/); the error BODY shape is not stated (the page it points to
+    # was not read), so the errors list below is ASSUMED.
     def refusal_reply(self, message="refused"):
         return 400, {"status": "error", "errors": [{"errorCode": "UDAPI100010", "message": message, "propertyPath": None, "invalidValue": None}]}
 
