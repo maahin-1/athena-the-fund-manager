@@ -87,11 +87,16 @@ class ReferenceStore:
         import pandas
 
         frame = pandas.DataFrame(list(rows), columns=columns)
-        self._con.register("incoming", frame)
+        # A private cursor: DuckDB 2.x refuses to register a frame while an earlier fetchone() on this connection has left its result open.
+        cur = self._con.cursor()
         try:
-            self._con.execute(f"INSERT OR REPLACE INTO {table} ({', '.join(columns)}) SELECT {', '.join(columns)} FROM incoming")
+            cur.register("incoming", frame)
+            try:
+                cur.execute(f"INSERT OR REPLACE INTO {table} ({', '.join(columns)}) SELECT {', '.join(columns)} FROM incoming")
+            finally:
+                cur.unregister("incoming")
         finally:
-            self._con.unregister("incoming")
+            cur.close()
         return len(rows)
 
     # ---- industry statistics
