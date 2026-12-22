@@ -984,3 +984,132 @@ def test_dashboard_start_uses_the_shared_detached_spawn(dash, tmp_path, monkeypa
     assert got["ok"] is True and got["data"]["pid"] == 777 and FakePopen.started == []
     (argv, cwd, out, err), = calls
     assert argv[0] == str(binary) and cwd == tmp_path and out.name.endswith(".out") and err.name.endswith(".err")
+
+
+# ---- the jobs tools: on, off, every, run and schedule --------------------------------------------
+
+@pytest.fixture
+def jobs_root(tmp_path, monkeypatch):
+    from athena.ops import schedule as schedule_module
+
+    monkeypatch.setattr(t_status, "_jobs", lambda now: [])
+    monkeypatch.setattr(paths, "ROOT", tmp_path)
+    monkeypatch.setattr(schedule_module, "status", lambda root: {"registered": False, "name": "n", "times": [], "command": "", "platform": "cron", "problem": ""})
+    t_jobs.reset_schedule_cache()
+    return tmp_path
+
+
+def _prices(data):
+    return next(row for row in data["supervisor"] if row["name"] == "prices")
+
+
+def test_jobs_on_and_off_write_through_the_one_writer_and_jobs_list_shows_it(jobs_root):
+    off = tools.call("jobs_off", {"name": "prices"})
+    assert off["ok"] is True and off["data"]["job"]["name"] == "prices" and off["data"]["job"]["enabled"] is False
+    assert json.loads((jobs_root / ".athena" / "jobs.json").read_text(encoding="utf-8"))["disabled"] == ["prices"]
+    assert _prices(tools.call("jobs_list", {})["data"])["enabled"] is False
+    on = tools.call("jobs_on", {"name": "prices"})
+    assert on["ok"] is True and on["data"]["job"]["enabled"] is True
+    assert _prices(tools.call("jobs_list", {})["data"])["enabled"] is True
+    assert not list((jobs_root / ".athena").glob("*.lock")) and not list((jobs_root / ".athena").glob("*.tmp"))
+    bad = tools.call("jobs_off", {"name": "nope"})
+    assert bad["ok"] is False and "unknown job" in bad["error"] and "prices" in bad["hint"]
+
+
+def test_a_jobs_file_that_cannot_be_used_is_refused_and_left_alone(jobs_root):
+    path = jobs_root / ".athena" / "jobs.json"
+    path.parent.mkdir()
+    path.write_text("{bad", encoding="utf-8")
+    got = tools.call("jobs_off", {"name": "prices"})
+    assert got["ok"] is False and str(path) in got["error"] and "{bad" not in got["error"] and path.read_text(encoding="utf-8") == "{bad"
+    assert tools.call("jobs_list", {})["data"]["switches"]["problem"]
+
+
+def test_jobs_every_refuses_a_bad_value_with_a_hint(jobs_root):
+    for hours in (0, 0.1, 745, -3):
+        got = tools.call("jobs_every", {"name": "derivs", "hours": hours})
+        assert got["ok"] is False and "0.25" in got["hint"] and "744" in got["hint"], hours
+    assert not (jobs_root / ".athena" / "jobs.json").exists()
+    got = tools.call("jobs_every", {"name": "derivs", "hours": 24.0})
+    assert got["ok"] is True and got["data"]["job"]["every_hours"] == 24 and got["data"]["job"]["default_every_hours"] == 6
+    assert tools.call("jobs_every", {"name": "derivs", "hours": 6.0})["data"]["job"]["every_hours"] == 6
+
+
+def test_jobs_run_returns_started_or_the_refusal(jobs_root, monkeypatch):
+    from athena.ops import run_now
+
+    answers = iter([{"started": True, "job": "prices", "pid": 77}, {"started": False, "refused": "nse is held by pid 5 (derivs)", "lock": "nse", "holder_pid": 5, "holder_job": "derivs"}])
+    seen = []
+    monkeypatch.setattr(run_now, "start", lambda name, root, **kw: seen.append((name, root)) or next(answers))
+    started = tools.call("jobs_run", {"name": "prices"})
+    assert started["ok"] is True and started["data"] == {"started": True, "job": "prices", "pid": 77} and seen == [("prices", jobs_root)]
+    refused = tools.call("jobs_run", {"name": "prices"})
+    assert refused["ok"] is True and refused["data"]["started"] is False and refused["data"]["refused"] == "nse is held by pid 5 (derivs)"
+    monkeypatch.undo()
+    assert tools.call("jobs_run", {"name": "nope"})["ok"] is False
+
+
+def test_jobs_schedule_calls_the_schedule_module_for_each_action(jobs_root, monkeypatch):
+    from athena.ops import schedule as schedule_module
+
+    calls = []
+    for action in ("enable", "disable", "status"):
+        monkeypatch.setattr(schedule_module, action, lambda root, _a=action: calls.append((_a, root)) or {"registered": _a == "enable", "problem": ""})
+    for action, expected in (("on", "enable"), ("off", "disable"), ("status", "status")):
+        got = tools.call("jobs_schedule", {"action": action})
+        assert got["ok"] is True and got["data"]["registered"] is (expected == "enable")
+    assert calls == [("enable", jobs_root), ("disable", jobs_root), ("status", jobs_root)]
+    assert tools.call("jobs_schedule", {"action": "maybe"})["ok"] is False
+
+
+def test_jobs_list_rows_have_the_panel_fields_and_no_secret(jobs_root, monkeypatch):
+    monkeypatch.setattr("athena.ops.jobs.pid_alive", lambda pid: pid in (4321, 99))
+    monkeypatch.setattr("athena.ops.supervisor.pid_alive", lambda pid: pid in (4321, 99))
+    state = jobs_root / ".athena" / "supervisor.json"
+    state.parent.mkdir()
+    state.write_text(json.dumps({"pid": 99, "heartbeat": "2026-12-22T10:00:00+00:00", "tasks": {"prices": {
+        "last_start": "s", "last_end": "e", "last_ok": "o", "last_exit": 1, "last_reason": "timeout", "last_error": "failed: token=abcdefgh1234 more", "fail_streak": 2,
+        "next_due": "2030-01-01T00:00:00+00:00", "running": {"pid": 4321, "since": "t", "by": "run now"}},
+        "derivs": {"running": {"pid": 5, "since": "t", "by": "run now"}}}}), encoding="utf-8")
+    (jobs_root / ".athena" / "checks.json").write_text(json.dumps({"at": "x", "verdict": "warn", "lines": []}), encoding="utf-8")
+    data = tools.call("jobs_list", {})["data"]
+    row = _prices(data)
+    assert set(row) == {"name", "enabled", "every_hours", "default_every_hours", "running", "last_start", "last_end", "last_ok", "last_exit", "last_reason", "last_error", "fail_streak", "next_due", "due_now"}
+    assert row["running"] == {"pid": 4321, "since": "t", "by": "run now"} and row["fail_streak"] == 2 and row["due_now"] is False and row["next_due"].startswith("2030")
+    assert "abcdefgh1234" not in row["last_error"] and "<redacted>" in row["last_error"]
+    assert next(r for r in data["supervisor"] if r["name"] == "derivs")["running"] is None  # a row of a process that is gone is not shown as running
+    assert data["supervisor_process"] == {"running": True, "pid": 99, "heartbeat": "2026-12-22T10:00:00+00:00"}
+    assert data["checks"]["verdict"] == "warn" and data["schedule"]["registered"] is False and data["switches"]["problem"] == ""
+    assert "abcdefgh1234" not in json.dumps(data)
+
+
+def test_the_schedule_is_asked_once_a_minute_and_a_failure_is_a_problem(jobs_root, monkeypatch):
+    from athena.ops import schedule as schedule_module
+
+    asked = []
+
+    def broken(root):
+        asked.append(1)
+        raise RuntimeError("no scheduler here")
+
+    monkeypatch.setattr(schedule_module, "status", broken)
+    t_jobs.reset_schedule_cache()
+    first = tools.call("jobs_list", {})["data"]["schedule"]
+    assert first["registered"] is None and "no scheduler here" in first["problem"]
+    tools.call("jobs_list", {})
+    assert len(asked) == 1  # kept for a minute
+    t_jobs.reset_schedule_cache()
+    tools.call("jobs_list", {})
+    assert len(asked) == 2
+
+
+def test_the_new_jobs_tools_are_commands():
+    from athena.agent import cli
+
+    expected = {"jobs_on": ["jobs", "on"], "jobs_off": ["jobs", "off"], "jobs_every": ["jobs", "every"], "jobs_run": ["jobs", "run"], "jobs_schedule": ["jobs", "schedule"]}
+    for name, path in expected.items():
+        assert tools.REGISTRY[name].cli_path == path and tools.REGISTRY[name].read_only is False
+    parsed = cli.build_parser().parse_args(["jobs", "every", "derivs", "24"])
+    assert parsed.hours == 24.0 and isinstance(parsed.hours, float) and parsed.name == "derivs"
+    assert cli.main(["jobs", "schedule", "maybe"]) == 2
+    assert cli.main(["jobs", "on", "nope"]) == 2  # a name that is not a job is a usage error

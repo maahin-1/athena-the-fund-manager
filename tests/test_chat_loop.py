@@ -719,3 +719,13 @@ def test_a_moved_start_is_said_once_for_the_model_with_each_symbol_once(monkeypa
     slim = loop._backtest_for_the_model(answer)
     moved = [entry for entry in slim["data"]["window_notes"] if "was moved to" in entry["note"]]
     assert len(moved) == 1 and moved[0]["symbols"] == names  # one sentence, each symbol named once
+
+
+def test_a_jobs_card_names_the_job(chat):
+    result = chat.send("switch off prices", FakeLLM(say("jobs_off", name="prices")), FakeCall())
+    assert result.card is not None and result.card.tool == "jobs_off" and result.card.title == "Switch a data job off?"
+    assert 'name: "prices"' in result.card.lines  # the card lists the arguments as they are sent
+    titles = {"jobs_on": "Switch a data job on?", "jobs_every": "Change how often a data job runs?", "jobs_run": "Run a data job now?"}
+    for tool, title in titles.items():
+        args = {"name": "prices", "hours": 24.0} if tool == "jobs_every" else {"name": "prices"}
+        assert chat.send("go", FakeLLM(say(tool, **args)), FakeCall()).card.title == title
