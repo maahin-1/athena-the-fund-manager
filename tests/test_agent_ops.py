@@ -972,3 +972,15 @@ def test_models_check_starts_nothing_for_an_agent_it_cannot_check(models, agent,
     got = tools.call("models_check", {"agent": agent})
 
     assert got["ok"] is False and said in got["error"] and models.sent == []
+
+
+def test_dashboard_start_uses_the_shared_detached_spawn(dash, tmp_path, monkeypatch):
+    from athena.ops import detach
+
+    binary = _build(tmp_path)
+    calls = []
+    monkeypatch.setattr(detach, "spawn_detached", lambda argv, cwd, stdout=None, stderr=None: calls.append((list(argv), cwd, stdout, stderr)) or 777)
+    got = t_dashboard.dashboard_start(tmp_path, False, 8715)
+    assert got["ok"] is True and got["data"]["pid"] == 777 and FakePopen.started == []
+    (argv, cwd, out, err), = calls
+    assert argv[0] == str(binary) and cwd == tmp_path and out.name.endswith(".out") and err.name.endswith(".err")
