@@ -288,7 +288,7 @@ _Not yet filled._
 - Client order id: used as the tag when 1 to 40 letters, digits, hyphen or underscore, else the first 40 hex characters of its SHA-256.
 - Skips (before reading status or price): orders that are not product D, not LIMIT, or not on NSE or BSE.
 - Time zone: times without a zone are read as India time (+05:30).
-- Caches under `.athena/broker/` (names only): `upstox-instruments-NSE.json` and `upstox-instruments-BSE.json` (refreshed once per India-time day) and the write-ahead ledger `upstox-orders.json`.
+- Caches under `.athena/broker/` (names only): `upstox-instruments-NSE.json` and `upstox-instruments-BSE.json` (fetched again once after each 6 AM India-time refresh of Upstox's files) and the write-ahead ledger `upstox-orders.json`.
 - Login and expiry: the access token is a setting made by the daily login (`authorize_url`, `exchange_auth_code`); the adapter has no expiry check of its own and raises what the broker answers.
 
 ### Checked against the published documentation
