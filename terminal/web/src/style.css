@@ -827,3 +827,17 @@ abbr.fact { text-decoration: underline dotted; cursor: help; }
 .btcompare tr.btdiffers td { color: var(--label); }
 .btfailed div { margin: 2px 0; }
 .livebar input[type='date'] { width: 9.5em; }
+
+/* the Jobs panel */
+.jobs .pb { display: flex; flex-direction: column; gap: 6px; padding: 6px; overflow: auto; }
+.jobs-head { display: flex; flex-wrap: wrap; gap: 2px 14px; color: var(--fg-dim); }
+.jobs-bad { color: var(--dn); overflow-wrap: anywhere; }
+.jobs-table { width: 100%; }
+.jobs-table td, .jobs-table th { padding: 2px 6px; text-align: left; vertical-align: top; }
+.jobs-off .sym, .jobs-off .jobs-last, .jobs-off .jobs-next { color: var(--fg-dim); }
+.jobs-hours { width: 56px; text-align: right; font-variant-numeric: tabular-nums; }
+.jobs-error { max-width: 260px; overflow-wrap: anywhere; color: var(--dn); }
+.jobs-note { margin-left: 6px; color: var(--fg-dim); }
+.jobs-note.jobs-bad { color: var(--dn); }
+.jobs-confirm td { background: var(--bg-hover, rgba(128, 128, 128, 0.12)); }
+.jobs-confirm .btn { margin-left: 8px; }
