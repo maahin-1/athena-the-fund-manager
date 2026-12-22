@@ -2,6 +2,9 @@
 
 Code: `src/athena/brokers/live/zerodha.py`. Delivery (CNC) limit orders only, long only.
 
+## Rules since 1 April 2026
+A static IP is required for API order placement from 1 April 2026; reads and the order book work from any address; one or two addresses, changeable once per calendar week (Zerodha's support article on static IP, read 2026-12-22). The terms (https://kite.trade/terms, clause 2e) say the APIs are not meant for fully automated trades without manual intervention, a static IP may be registered only by retail clients who meet SEBI's "tech-savvy" description, and no third party may use the registered address (clause 13). Athena sends delivery LIMIT, DAY orders one at a time, each typed at a console; it does not know or check your registered address, and whether a typed confirmation is the "manual intervention" of clause 2e is for you to decide. See [verification-2026-12.md](verification-2026-12.md) for what was read in the documentation on 2026-12-22, what the offline tests cover, and what only a real account can show. No real order has been sent through this adapter.
+
 ## Getting API access
 1. Have a Zerodha trading account, then create a developer app at https://developers.kite.trade (needs the account login).
 2. Set the app's redirect URL to `http://127.0.0.1:5000/` (what the login helper listens on).
@@ -30,15 +33,16 @@ Per the user's note and not re-verified here: orders work on the free Personal p
 - Place: `POST /orders/regular`, form body with `tradingsymbol, exchange, transaction_type, quantity, product=CNC, order_type=LIMIT, price, validity=DAY, tag`.
 - `tag`: docs say alphanumeric, max 20 characters; the tag is `A` + 19 hex characters of sha256(client order id).
 - Cancel: `DELETE /orders/regular/:order_id`.
-- `order_timestamp` has no zone in the docs; it is assumed to be India time (+05:30).
+- `order_timestamp` has no zone in the string; the response-structure page says timestamps are India time, and it is read as +05:30. The order's `tag` is read back and mapped to the client order id.
 
-## Verified against the docs (read 2026-10-29)
-- https://kite.trade/docs/connect/v3/orders/ (endpoints, form fields, tag limit, statuses, order fields)
-- https://kite.trade/docs/connect/v3/portfolio/ (holdings fields)
-- https://kite.trade/docs/connect/v3/user/ (margins, Authorization header)
-- https://kite.trade/docs/connect/v3/exceptions/ (error body, TokenException with 403)
+## Read in the documentation (2026-12-22; code first read 2026-10-29)
+- https://kite.trade/docs/connect/v3/orders/ (endpoints, form fields, `tag` of up to 20 alphanumeric characters, the statuses)
+- https://kite.trade/docs/connect/v3/portfolio/ (holdings fields), /user/ (margins, `Authorization: token`, token ends 6 AM next day)
+- https://kite.trade/docs/connect/v3/exceptions/ (error body, TokenException with 403, **rate limits**: orders 10 per second, 400 per minute, 5,000 per day, 25 modifications per order, HTTP 429)
+- https://kite.trade/docs/connect/v3/response-structure/ (form-encoded POST, timestamps in India time)
+- https://support.zerodha.com/category/trading-and-markets/general-kite/kite-api/articles/static-ip (static IP) and https://kite.trade/terms (clauses 2a, 2e, 4b, 13)
 
-## NOT verified
+## Not stated, or not checked
 - Nothing has touched a real account or any live endpoint; the tests use a fake transport with fixtures shaped like the docs.
-- Rate limits (the rate-limit page returned 404); none are enforced by the adapter.
-- The timezone of `order_timestamp` (assumed IST); whether `quantity` in holdings includes pledged shares; the full list of statuses (docs say others can occur); plan prices.
+- The rate limits are published but the adapter enforces none (nor do the other four).
+- Whether holdings `quantity` already includes `collateral_quantity`; the status `UPDATE` (in the adapter's open set, on no page read); the `X-Kite-Version` header on the pages read; any ban on market or IOC orders and any algo id rule (none found on the Kite Connect pages); plan prices.

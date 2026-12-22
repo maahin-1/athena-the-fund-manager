@@ -72,7 +72,14 @@ _Not yet filled._
 
 ### Needs a real account
 
-_Not yet filled._
+Steps are numbered as in the owner's checklist at the end of this report.
+1. Register your static IP with Angel One and set `ANGEL_PUBLIC_IP` to it. Proves nothing alone; without the setting the adapter sends this machine's local address and cannot know whether Angel One accepts it (decision BR3 is left to the owner).
+2. `python -m athena.brokers check --broker angelone`: proves the SDK login with the PIN and TOTP, the text of an expired-token answer (error code AG800x), and that `availablecash` is the funds field.
+3. Holdings and today's orders from the dashboard's portfolio column: proves the holdings fields (`quantity`, whether it includes T1 shares) and which order-book status strings Angel One really sends (the list is not published).
+4. One resting delivery limit buy: proves that `ordertag` is accepted in the hashed 20-character form, the open and cancelled status strings, and the `variety` the cancel needs.
+5. A fill and a next-day sale (only if wanted): proves the `complete` status with `filledshares` and the order-book `averageprice`.
+6. `python -m athena.brokers kill` with one resting order.
+Only Angel One can answer: whether a business refusal (margin exceeded, rejected) comes as HTTP 200 with `status` false, which decides whether Athena may call it a definite refusal instead of an unknown outcome; whether the order gateway checks the `X-ClientPublicIP` header or only the address the request comes from; how long the token lasts; the order-status list; the instrument file address; whether `squareoff` and `stoploss` "0" are wanted for delivery.
 
 ### Defects found and fixed
 
@@ -141,7 +148,14 @@ _Not yet filled._
 
 ### Needs a real account
 
-_Not yet filled._
+Steps are numbered as in the owner's checklist at the end of this report.
+1. Register your static IP in the Kite developer console (one or two addresses, one change per calendar week).
+2. Run the daily login helper `python -m athena.brokers.kite_login --listen`, then `python -m athena.brokers check --broker zerodha`: proves the login, the 403 TokenException text the next morning, and the margin fields (`available.cash`, `utilised.debits`).
+3. Holdings and today's orders: proves `quantity` plus `t1_quantity`, and whether `quantity` already includes `collateral_quantity`.
+4. One resting delivery limit buy: proves the `tag` form (20 characters, read back on the order list), the open and cancelled statuses and the cancel by `regular` variety.
+5. A fill and a next-day sale (only if wanted).
+6. `python -m athena.brokers kill` with one resting order.
+Only Zerodha can answer: whether a console-typed confirmation counts as the "manual intervention" of clause 2e of the terms; whether you meet the retail ("tech-savvy") description for a static IP; whether the status `UPDATE` exists; whether market data terms allow showing its prices in Athena.
 
 ### Defects found and fixed
 
@@ -207,7 +221,14 @@ _Not yet filled._
 
 ### Needs a real account
 
-_Not yet filled._
+Steps are numbered as in the owner's checklist at the end of this report.
+1. Take the Trading API subscription and register a static IP if Groww asks for one (only a blog page says it does).
+2. Put a fresh `GROWW_ACCESS_TOKEN` in the settings (it lapses at 6:00 AM) and run `python -m athena.brokers check --broker groww`: proves the login, the 401 text and `cnc_balance_available`.
+3. Holdings and today's orders: proves the symbol form (`SBIN` or `SBIN-EQ`), that holdings are on NSE, the time zone of `created_at`, and the order statuses seen (including `OPEN`).
+4. One resting delivery limit buy: proves the `order_reference_id` form (the hashed "AT" form is used for a desk id), the open and cancelled statuses and the cancel.
+5. A fill and a next-day sale (only if wanted).
+6. `python -m athena.brokers kill` with one resting order.
+Only Groww can answer: the subscription price and limits; whether a static IP is required and from when; the symbol form and how BSE symbols are written; whether the order-list paging behaves as documented for a day with more than 100 orders.
 
 ### Defects found and fixed
 
@@ -277,7 +298,14 @@ _Not yet filled._
 
 ### Needs a real account
 
-_Not yet filled._
+Steps are numbered as in the owner's checklist at the end of this report.
+1. Register the static IP when the API key is made (changeable once a week) and ask ICICI Direct whether API order placement needs a separate activation.
+2. Do the daily browser login, exchange the `API_Session` value for the session token, put it in `ICICI_SESSION_TOKEN`, and run `python -m athena.brokers check --broker icici`: proves the signature, the session exchange, the expired-session answer and the funds fields (`allocated_equity`, `block_by_trade_equity`).
+3. Holdings and today's orders: proves the `portfolioholdings` fields (`average_price`), the `order_datetime` zone and the security-master download.
+4. One resting delivery limit buy on NSE: proves that `user_remark` is accepted in the hashed form, the status strings (Ordered, Cancelled), and the cancel.
+5. A fill and a next-day sale (only if wanted).
+6. `python -m athena.brokers kill` with one resting order.
+Only ICICI Direct can answer: whether API orders need an activation; how long a session token lasts; the answer envelope of a refusal; the security-master address; whether BSE will ever be offered.
 
 ### Defects found and fixed
 
@@ -348,7 +376,14 @@ _Not yet filled._
 
 ### Needs a real account
 
-_Not yet filled._
+Steps are numbered as in the owner's checklist at the end of this report.
+1. Register a primary static IP (and a secondary) in the Upstox app.
+2. Do the daily login (`authorize_url`, then `exchange_auth_code`), put the token in `UPSTOX_ACCESS_TOKEN`, and run `python -m athena.brokers check --broker upstox`: proves the login, the 401 text and the v2 funds fields (`available_margin`, `used_margin`).
+3. Holdings and today's orders: proves the holdings fields and whether `quantity` includes `t1_quantity`, the order-book shape (bare array or wrapped) and the `order_timestamp` zone.
+4. One resting delivery limit buy: proves the `tag`, the v3 place and cancel answers, the open and cancelled statuses, and what `is_amo` does outside market hours.
+5. A fill and a next-day sale (only if wanted).
+6. `python -m athena.brokers kill` with one resting order.
+Only Upstox can answer: whether a personal app below 10 orders per second needs `X-Algo-Name`; when the v2 funds endpoint ends; the character set of `tag`; the shape of an error body.
 
 ### Defects found and fixed
 
@@ -379,4 +414,27 @@ _Not yet filled._
 
 ## The owner's checklist
 
-_Not yet filled._
+Everything here needs your own account, is done by you at a console, and is not done by any test or by the writer of this report. Do the steps in order, per broker, one broker at a time. Before step 4 you need the limits file in `live_delivery` mode with a short allowlist (one cheap symbol), `max_orders_per_day` 1, `daily_loss_enforcement` "advisory" and the holidays file, pinned with `python -m athena.brokers pin-limits`.
+
+| Step | What you do | What it proves | How to undo |
+|---|---|---|---|
+| 1 | Register a static IP with the broker; set the IP setting where the adapter has one (`ANGEL_PUBLIC_IP`) | Nothing yet; it is what lets a later order through | Change or remove the address at the broker (most allow one change per calendar week, so choose it once) |
+| 2 | `python -m athena.brokers check --broker KEY` (it logs in and reads the funds; places nothing) | The login, the expired-token message the next day, the funds fields | Nothing to undo; the token ends by itself |
+| 3 | Read holdings and today's orders from the dashboard's portfolio column | The holdings fields (T1 quantity, pledged shares) and the order-book statuses actually seen | Nothing to undo (read only) |
+| 4 | With a pinned limits file allowing one cheap symbol and one order: preview and confirm at the console the smallest delivery limit buy priced well below the market, so that it rests open; look at it in the broker's own app; cancel it at the console (`python -m athena.brokers cancel ORDER_ID`) | Place, the tag, the open status, cancel and the cancelled status | The cancel is the undo; if it does not cancel, cancel in the broker's app and run `python -m athena.brokers kill` |
+| 5 | Only if you want a fill: one share at the market price, then a sale the next day | The filled and settled path | A fill cannot be undone; sell the share (a delivery share can be sold only once it is in your holdings) |
+| 6 | `python -m athena.brokers kill` with one resting order | The kill sweep against the real order book | `python -m athena.brokers resume` after any unknown send is resolved |
+
+### Decisions left to you
+
+- **Angel One and `ANGEL_PUBLIC_IP` (decision BR3).** With the setting unset the adapter sends this machine's own local address as the public-IP header and places the order anyway. Refusing to place without the setting is a small change to a real-order path; it was not built.
+- **Zerodha clause 2e.** The terms say the APIs are not meant for fully automated trades without manual intervention. Athena needs a person to type each order at a console; whether that is enough is your reading of the terms.
+- **Angel One's HTTP 200 with `status` false.** Today the adapter keeps such a refusal as an unknown outcome and blocks an identical order until you resolve it; that fails closed.
+- **A Groww or Upstox 200 with a non-success body, and an ICICI 200 with `Status` 500** are kept as unknown outcomes in the same way.
+- **One unknown order status** makes the whole order list raise, so the kill switch cannot list or cancel anything and says so; it fails closed.
+- **The console `cancel` command** does not ask a person to type anything (the agent tool for it refuses in live mode).
+
+### Questions only a broker can answer
+
+Per broker: the items under "Only ... can answer" in each section above, and, for all five, whether showing or storing its market data in Athena is allowed by its data-redistribution terms.
+
