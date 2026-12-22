@@ -18,6 +18,13 @@ pub fn spawn_supervisor(python: &str) -> std::io::Result<std::process::Child> {
     cmd.spawn()
 }
 
+/// The data jobs, in the order of the supervisor's `TASKS`; a test in the Python suite compares this list with `athena.ops.switches.JOB_NAMES`. A job name from outside is never used unless it is on this list.
+#[allow(dead_code)]
+pub const JOB_NAMES: [&str; 14] = [
+    "prices", "derivs", "events", "evidence", "evidence_nse", "ipo", "evidence_claims", "index_members", "fundamentals_ingest", "holdings", "documents", "annual_reports",
+    "valuation_snapshot", "checks",
+];
+
 fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
 }
