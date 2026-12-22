@@ -17,7 +17,8 @@ class Fake:
 
     def __call__(self, method, url, headers=None, params=None, json=None, data=None):
         self.calls.append({"method": method, "url": url, "headers": headers, "params": params, "json": json})
-        return self.routes[(method, url.replace("https://api.groww.in", ""))]
+        reply = self.routes[(method, url.replace("https://api.groww.in", ""))]
+        return reply(params) if callable(reply) else reply
 
 
 def ok(payload):
@@ -184,9 +185,35 @@ def test_missing_times_raise_instead_of_an_empty_placed_at(tmp_path):
         b.orders()
 
 
-def test_a_full_page_of_orders_raises_because_paging_is_undocumented(tmp_path):
-    b, _ = make(tmp_path, listing(*[row(groww_order_id=f"G{i}") for i in range(100)]))
-    with pytest.raises(BrokerApiError, match="full page"):
+def _pages(pages):
+    """A list that answers by page number (numbered from 0, as the documentation says); a page past the end is empty."""
+    return {("GET", "/v1/order/list"): lambda params: ok({"order_list": pages[params["page"]] if params["page"] < len(pages) else []})}
+
+
+def test_the_order_list_is_read_page_by_page_until_a_short_page(tmp_path):
+    pages = [[row(groww_order_id=f"A{i}") for i in range(100)], [row(groww_order_id=f"B{i}") for i in range(100)], [row(groww_order_id="C0")]]
+    b, fake = make(tmp_path, _pages(pages))
+    got = b.orders()
+    assert len(got) == 201 and got[-1].order_id == "C0"
+    assert [c["params"] for c in fake.calls] == [{"segment": "CASH", "page": n, "page_size": 100} for n in range(3)]
+
+
+def test_a_full_last_page_is_followed_by_one_more_read_that_comes_back_empty(tmp_path):
+    b, fake = make(tmp_path, _pages([[row(groww_order_id=f"A{i}") for i in range(100)]]))
+    assert len(b.orders()) == 100 and len(fake.calls) == 2
+
+
+def test_a_page_that_repeats_is_an_error_not_an_endless_read(tmp_path):
+    same = [row(groww_order_id=f"G{i}") for i in range(100)]
+    b, fake = make(tmp_path, listing(*same))
+    with pytest.raises(BrokerApiError, match="not being honoured"):
+        b.orders()
+    assert len(fake.calls) == 2
+
+
+def test_more_pages_than_the_cap_is_an_error(tmp_path):
+    b, _ = make(tmp_path, {("GET", "/v1/order/list"): lambda params: ok({"order_list": [row(groww_order_id=f"P{params['page']}-{i}") for i in range(100)]})})
+    with pytest.raises(BrokerApiError, match="more than 20 pages"):
         b.orders()
 
 

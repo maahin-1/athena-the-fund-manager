@@ -152,7 +152,7 @@ _Not yet filled._
 - Host: `https://api.groww.in`.
 - funds: GET `/v1/margins/detail/user`
 - holdings: GET `/v1/holdings/user`
-- orders: GET `/v1/order/list` (segment CASH, page size 100; a full page raises because no paging is built)
+- orders: GET `/v1/order/list` (segment CASH, page size 100, pages from 0 read until a short page; a repeated page or more than 20 pages raises)
 - place: POST `/v1/order/create`
 - cancel: POST `/v1/order/cancel`
 - Order shape sent: segment CASH, product CNC, order type LIMIT, validity DAY, BUY or SELL, NSE or BSE, `order_reference_id` set.
