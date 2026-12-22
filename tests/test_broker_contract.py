@@ -27,7 +27,6 @@ IST_OFFSET = timedelta(hours=5, minutes=30)
 # (test name, adapter key) -> finding number. Each is a defect found by this suite; Task 6 fixes it and removes the entry.
 FINDINGS: dict[tuple[str, str], int] = {
     **{("test_an_expired_token_or_session_says_so_and_names_the_daily_step", key): 1 for key in ("angelone", "groww", "upstox")},
-    **{("test_no_credential_appears_in_any_error_text", key): 2 for key in KEYS},
 }
 
 
@@ -244,41 +243,59 @@ def test_an_expired_token_or_session_says_so_and_names_the_daily_step(key, tmp_p
     assert any(word in text for word in ("daily", "log in", "login", "every day", "every morning")), text
 
 
-def _failures(p, broker, t):
-    """Every way a call can fail with a broker's error text in it, each echoing every credential back."""
+CREDENTIAL_CASES = ["funds refused", "funds expired", "funds gateway page", "holdings refused", "orders refused", "place refused", "place gateway page", "a 200 that is not JSON"]
+
+
+def _failure(case, p, broker, t):
+    """One way a call can fail with a broker's error text in it, the text echoing every credential back. Returns what was raised."""
     echo = " ".join(p.secrets) + " " + " ".join(t.secrets_sent())
     t.script.orders = p.orders_reply([])
-    cases = [
-        ("funds", lambda: broker.funds(), p.refusal_reply(echo)),
-        ("funds", lambda: broker.funds(), p.expired_reply(echo)),
-        ("funds", lambda: broker.funds(), p.server_error_reply(echo)),
-        ("holdings", lambda: broker.holdings(), p.refusal_reply(echo)),
-        ("orders", lambda: broker.orders(), p.refusal_reply(echo)),
-        ("place", lambda: broker.place(ask(None), f"ath-{len(echo)}-{id(echo) % 99999:05d}"), p.refusal_reply(echo)),
-        ("place", lambda: broker.place(ask(None), f"ath-{len(echo)}-{id(echo) % 88888:05d}"), p.server_error_reply(echo)),
-    ]
-    messages = []
-    for kind, run, reply in cases:
-        setattr(t.script, kind, reply)
-        try:
-            run()
-        except Exception as exc:  # noqa: BLE001 - the text of whatever was raised is what is searched
-            messages += [str(exc), repr(exc), *map(str, exc.args), str(exc.__cause__), str(exc.__context__)]
-        else:
-            pytest.fail(f"{kind} did not raise for an error reply")
-    return messages
+    runs = {
+        "funds refused": ("funds", lambda: broker.funds(), p.refusal_reply(echo)),
+        "funds expired": ("funds", lambda: broker.funds(), p.expired_reply(echo)),
+        "funds gateway page": ("funds", lambda: broker.funds(), p.server_error_reply(echo)),
+        "holdings refused": ("holdings", lambda: broker.holdings(), p.refusal_reply(echo)),
+        "orders refused": ("orders", lambda: broker.orders(), p.refusal_reply(echo)),
+        "place refused": ("place", lambda: broker.place(ask(None), "ath-0123456789-abcdef"), p.refusal_reply(echo)),
+        "place gateway page": ("place", lambda: broker.place(ask(None), "ath-0123456789-ghijkl"), p.server_error_reply(echo)),
+        "a 200 that is not JSON": ("funds", lambda: broker.funds(), (200, f"<html>{echo}</html>")),
+    }
+    kind, run, reply = runs[case]
+    setattr(t.script, kind, reply)
+    with pytest.raises(Exception) as caught:  # noqa: PT011 - the text of whatever was raised is what is searched
+        run()
+    exc = caught.value
+    return [str(exc), repr(exc), *map(str, exc.args), str(exc.__cause__), str(exc.__context__)]
 
 
+@pytest.mark.parametrize("case", CREDENTIAL_CASES)
 @pytest.mark.parametrize("key", KEYS)
-def test_no_credential_appears_in_any_error_text(key, tmp_path):
+def test_no_credential_appears_in_any_error_text(key, case, tmp_path):
     p, broker, t = rig(key, tmp_path)
     t.script.funds = p.funds_reply(1.0)
     broker.funds()  # one good call, so the headers the adapter really sends are known
-    messages = _failures(p, broker, t) + [repr(broker), str(broker)]
+    messages = _failure(case, p, broker, t)
     credentials = {c for c in (*p.secrets, *t.secrets_sent()) if len(c) >= 4}
     assert credentials
-    leaked = sorted(c for c in credentials for m in messages if c in m)
-    assert leaked == []
+    assert sorted(c for c in credentials for m in messages if c in m) == []
+
+
+@pytest.mark.parametrize("key", KEYS)
+def test_no_credential_appears_in_the_adapters_repr(key, tmp_path):
+    p, broker, t = rig(key, tmp_path)
+    t.script.funds = p.funds_reply(1.0)
+    broker.funds()
+    assert not any(c in text for c in (*p.secrets, *t.secrets_sent()) if len(c) >= 4 for text in (repr(broker), str(broker)))
+
+
+@pytest.mark.parametrize("key", KEYS)
+def test_removing_a_credential_leaves_order_ids_and_amounts_readable(key, tmp_path):
+    p, broker, t = rig(key, tmp_path)
+    t.script.funds = p.refusal_reply(f"order {ORDER_ID} for Rs 7391.50 refused; your key {p.secrets[0]} is wrong")
+    with pytest.raises(BrokerApiError) as caught:
+        broker.funds()
+    text = str(caught.value)
+    assert ORDER_ID in text and "7391.50" in text and p.secrets[0] not in text
 
 
 @pytest.mark.parametrize("key", KEYS)

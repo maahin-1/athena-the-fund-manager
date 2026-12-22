@@ -12,8 +12,10 @@ five adapters cannot differ in the parts that matter for money:
 Nothing here decides whether an order may be sent. That is the desk's job (`athena.brokers.desk`), which also refuses a live adapter unless the live-mode prerequisites are met."""
 from __future__ import annotations
 
+import functools
 import json
 import os
+import re
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -29,6 +31,9 @@ from athena.llm.envfile import DEFAULT_ENV_FILE, read_setting
 
 LEDGER_DIR = Path(".athena") / "broker"
 TIMEOUT_SECONDS = 15.0
+SENSITIVE_HEADERS = ("authorization", "x-checksum", "x-sessiontoken", "x-privatekey", "x-appkey")  # headers that carry a credential or a value made from one
+REDACTED = "<redacted>"
+SHORT_SECRET = 8  # a setting shorter than this (a PIN) is removed only where it stands alone, so an order id or an amount that merely contains its digits is left readable
 Transport = Callable[..., "tuple[int, Any]"]  # transport(method, url, headers=, params=, json=, data=) -> (HTTP status, parsed JSON body or text)
 
 
@@ -83,6 +88,21 @@ def money(value: Any, what: str) -> float:
     return number
 
 
+def _scrubbed(method: Callable[..., Any]) -> Callable[..., Any]:
+    """A `BrokerApiError` leaves a public call with this adapter's own credentials removed from its text, whatever the broker's error body echoed (the shared `redact` only masks 32 or more characters)."""
+
+    @functools.wraps(method)
+    def wrapper(self: "LiveBroker", *args: Any, **kwargs: Any) -> Any:
+        try:
+            return method(self, *args, **kwargs)
+        except BrokerApiError as exc:
+            exc.args = tuple(self._scrub(a) if isinstance(a, str) else a for a in exc.args)
+            exc.__cause__ = exc.__context__ = None
+            raise
+
+    return wrapper
+
+
 class LiveBroker(ABC):
     """Subclasses set `name`, `SETTINGS` (required setting names), `OPTIONAL_SETTINGS`, and implement the five `_` methods."""
 
@@ -95,16 +115,30 @@ class LiveBroker(ABC):
         self.settings = dict(settings) if settings is not None else load_settings(self.SETTINGS, env_file, optional=self.OPTIONAL_SETTINGS)
         self._transport = transport or requests_transport
         self._ledger_path = Path(ledger_dir) / f"{self.name}-orders.json"
+        self._sent_secrets: set[str] = set()  # the credential-bearing header values this adapter has sent
 
     def __repr__(self) -> str:  # a broker object may end up in a log: show no setting
         return f"{type(self).__name__}()"
 
     # --- one HTTP path -----------------------------------------------------------------------------------------------------------------------
     def _call(self, method: str, url: str, headers: Mapping[str, str] | None = None, params: Mapping[str, Any] | None = None, json: Any = None, data: Any = None, ok: Sequence[int] = (200, 201, 202)) -> Any:  # noqa: A002
+        for name, value in (headers or {}).items():
+            if name.lower() in SENSITIVE_HEADERS and isinstance(value, str):
+                self._sent_secrets.update(part for part in (value, *re.split(r"[\s:]+", value)) if len(part) >= 4)
         status, body = self._transport(method, url, headers=headers, params=params, json=json, data=data)
         if status not in ok:
             raise BrokerApiError(f"{self.name} answered HTTP {status}: {body if isinstance(body, str) else json_text(body)}", status)
         return body
+
+    def _scrub(self, text: str) -> str:
+        """`text` with every credential this adapter holds or has sent (settings, the login token, header values) replaced by a marker."""
+        secrets = {str(v) for v in self.settings.values() if isinstance(v, str)} | {str(getattr(self, "_jwt", "") or "")} | self._sent_secrets
+        for secret in sorted((s for s in secrets if len(s) >= 4), key=len, reverse=True):
+            if len(secret) >= SHORT_SECRET:
+                text = text.replace(secret, REDACTED)
+            else:
+                text = re.sub(rf"(?<![A-Za-z0-9])(?<!\d\.){re.escape(secret)}(?![A-Za-z0-9])(?!\.\d)", REDACTED, text)
+        return text
 
     # --- what an adapter fills in ------------------------------------------------------------------------------------------------------------
     @abstractmethod
@@ -131,12 +165,15 @@ class LiveBroker(ABC):
         """Ask the broker to cancel one order. Raises `BrokerApiError` if it refuses."""
 
     # --- the Broker shape the desk uses -----------------------------------------------------------------------------------------------------
+    @_scrubbed
     def funds(self) -> Funds:
         return self._funds()
 
+    @_scrubbed
     def holdings(self) -> list[Holding]:
         return self._holdings()
 
+    @_scrubbed
     def orders(self) -> list[Order]:
         return self._listed()
 
@@ -163,11 +200,13 @@ class LiveBroker(ABC):
             order.message = (order.message + "; " if order.message else "") + f"{order.filled_quantity} of {order.request.quantity} filled"
         return order
 
+    @_scrubbed
     def ping(self) -> str:
         """Prove the credentials work without trading: reads the funds. Returns a one-line summary with no secret in it."""
         funds = self._funds()
         return f"{self.name}: logged in, available Rs {funds.available:,.2f}"
 
+    @_scrubbed
     def place(self, request: OrderRequest, client_order_id: str) -> Order:
         with exclusive(self._ledger_path.with_suffix(".lock")):
             ledger = self._read_ledger()
@@ -204,6 +243,7 @@ class LiveBroker(ABC):
             self._write_ledger(ledger)
         return self._order_by_id(str(order_id), request, client_order_id)
 
+    @_scrubbed
     def cancel(self, order_id: str) -> Order:
         known = [o for o in self._listed() if o.order_id == str(order_id)]
         if not known:
