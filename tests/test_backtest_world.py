@@ -59,7 +59,7 @@ class Loads:
         return RiskWorld({date(2026, 1, 1): float(self.version)}, {date(2026, 1, 1): float(self.version) + 0.5}, {})
 
 
-@pytest.fixture
+@pytest.fixture(autouse=True)  # every test builds a world, and building one loads the market series: never from the network
 def loads(monkeypatch):
     loads = Loads()
     monkeypatch.setattr(world_module, "refresh_risk_data_from", loads.refresh)
