@@ -1,18 +1,20 @@
 """Zerodha (Kite Connect v3 REST) live adapter: funds, holdings, today's orders, place and cancel a delivery (CNC) limit order.
 
-Official docs read on 2026-10-29 (nothing here has touched a real account):
+Official docs read on 2026-10-29 and again on 2026-12-22 (nothing here has touched a real account):
   * https://kite.trade/docs/connect/v3/orders/      place `POST /orders/:variety` (form body), cancel `DELETE /orders/:variety/:order_id`, `GET /orders`, statuses, `tag` (alphanumeric, max 20)
   * https://kite.trade/docs/connect/v3/portfolio/   `GET /portfolio/holdings`
   * https://kite.trade/docs/connect/v3/user/        `GET /user/margins/:segment`, `Authorization: token api_key:access_token`, `X-Kite-Version: 3`
   * https://kite.trade/docs/connect/v3/exceptions/  error body `{status, message, error_type}`; TokenException comes with HTTP 403
-Rate limits could not be read (the docs page returned 404 / no content), so none are enforced here.
+Rate limits (read 2026-12-22 on the exceptions page): orders 10 per second, 400 per minute and 5,000 per day per API key, 25 modifications per order, other endpoints 10 per second, HTTP 429 beyond them.
+This adapter enforces none of them (nor do the other four); one order at a time, each typed at a console, keeps it far under them.
 
 Choices the docs leave open:
   * Funds: cash = `available.cash`, reserved = `utilised.debits`; the docs' example (245431.6 - 145706.55 = 99725.05) shows that equals `available.live_balance` and `net`. Collateral is not counted as cash.
   * Holdings: quantity = `quantity` (settled, "T+2") + `t1_quantity` ("quantity on T+1 day after order execution"), so shares bought but not yet credited still count as owned.
     Pledged shares (`collateral_quantity`) are not added: the docs do not say whether `quantity` already includes them.
   * `tag`: the docs allow alphanumeric, max 20 characters, so the tag is "A" + the first 19 hex characters of sha256(client_order_id): short, stable, never a secret.
-  * `order_timestamp` is a string like `2021-05-31 09:18:57` with no zone; the docs do not name one. It is ASSUMED to be India time (UTC+05:30) and written out as ISO-8601 with that offset.
+  * `order_timestamp` is a string like `2021-05-31 09:18:57` with no zone in the string; the response-structure page (https://kite.trade/docs/connect/v3/response-structure/, read 2026-12-22) says timestamps are India time.
+    It is read as India time (UTC+05:30) and written out as ISO-8601 with that offset.
   * Orders that are not CNC (e.g. a person's own intraday orders) cannot be an Athena `OrderRequest`; they are left out of the list.
   * Cancel always uses variety `regular`, the only variety this adapter places.
 Plans: orders work on the free Personal plan; market data (quotes, historical candles) needs the paid Connect plan."""
