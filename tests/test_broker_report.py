@@ -9,8 +9,6 @@ import importlib
 import re
 from pathlib import Path
 
-import pytest
-
 from athena.brokers import registry
 from athena.brokers.live import ADAPTERS
 
@@ -121,7 +119,6 @@ def test_the_registry_marks_no_adapter_live_tested():
 _CHECKED_LINE = re.compile(r"^- .*https?://\S+.*\b\d{4}-\d{2}-\d{2}\b", re.MULTILINE)
 
 
-@pytest.mark.xfail(strict=True, reason="filled in Task 5, which removes this mark")
 def test_every_checked_line_has_a_url_and_a_date():
     for key, body in _broker_sections().items():
         checked = _split(body, "### ")["Checked against the published documentation"]
