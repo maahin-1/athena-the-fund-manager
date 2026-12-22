@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import os
 import time
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,12 +21,32 @@ from typing import Any
 STATUS_DIR = Path(".athena") / "status"
 LOCK_DIR = Path(".athena") / "locks"
 BEAT_EVERY = 5.0  # seconds between status writes while progress is reported
+UNREADABLE_LOCK_SECONDS = 4.0  # a lock file with no readable record this old was left by a process that died between creating and filling it (less than a waiter's default 5 s)
+FILL_WAIT_SECONDS = 1.0  # how long a freshly created, still empty lock file is given to be filled by the process that made it
+
+
+def unlink_retry(path: Path, wait: float = 3.0, still: Callable[[], bool] | None = None) -> bool:
+    """Remove `path`. On Windows a file another process has open for a moment (a waiter reading who holds it) cannot be deleted: that is retried for `wait` seconds, since a lock left
+    behind by a live process would stop everyone else until it ends. `still`, when given, is asked before each retry whether the file is still the one to remove (it may have been
+    replaced by someone else's lock meanwhile). True when the file is gone or was not there, False when it could not be removed or was no longer the one."""
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            path.unlink()
+            return True
+        except FileNotFoundError:
+            return True
+        except PermissionError:
+            if time.monotonic() >= deadline or (still is not None and not still()):
+                return False
+            time.sleep(0.005)
 
 
 class JobLocked(Exception):
-    def __init__(self, lock: str, holder_pid: int, holder_job: str):
+    def __init__(self, lock: str, holder_pid: int, holder_job: str, clearable: bool = False):
         super().__init__(f"{lock} is held by pid {holder_pid} ({holder_job})")
         self.lock, self.holder_pid, self.holder_job = lock, holder_pid, holder_job
+        self.clearable = clearable  # True only for an unresolved record whose child process is not known: no process is there to wait for, so an operator may clear it
 
 
 UNRESOLVED = "unresolved"  # a lock record's `state` for a writer whose process could not be confirmed to have exited
@@ -126,6 +146,32 @@ def clear_unresolved(lock: str, lock_dir: Path = LOCK_DIR) -> bool:
     return found
 
 
+def holder(lock: str, lock_dir: Path = LOCK_DIR) -> tuple[int, str] | None:
+    """Who holds `lock` now, as (pid, job name), without taking it. None when nobody does. A holder is a running process, an unresolved record whose child may still be running (or
+    whose pid is unknown), or this process's memory of one (`_QUARANTINE`); a record whose process has gone does not count, since the next job takes the lock over."""
+    path = _lock_path(lock, Path(lock_dir))
+    remembered = _QUARANTINE.get(str(path))
+    if remembered is not None:
+        blocker = _unresolved_blocker(remembered)
+        if blocker is not None:
+            return blocker or int(remembered.get("supervisor_pid", 0) or 0), str(remembered.get("job", "unresolved"))
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict):
+        return None
+    if record.get("state") == UNRESOLVED:
+        blocker = _unresolved_blocker(record)
+        if blocker is None:
+            return None
+        return blocker or int(record.get("supervisor_pid", 0) or 0), str(record.get("job", "unresolved"))
+    pid = int(record.get("pid", 0) or 0)
+    if pid and pid_alive(pid):
+        return pid, str(record.get("job", "?"))
+    return None
+
+
 def pid_alive(pid: int) -> bool:
     """Whether a process with this id is running. Never signals it: on Windows `os.kill` would end the process."""
     if pid <= 0:
@@ -183,10 +229,12 @@ def _lock_path(lock: str, directory: Path) -> Path:
 
 
 class Job:
-    """`with Job("holdings", locks=("nse", "writer:fundamentals.duckdb")) as job: ... job.beat(done=3, last="TCS")`. Raises `JobLocked` on entry when a lock is held by a running job."""
+    """`with Job("holdings", locks=("nse", "writer:fundamentals.duckdb")) as job: ... job.beat(done=3, last="TCS")`. Raises `JobLocked` on entry when a lock is held by a running job.
+    `write_status=False` takes the locks and writes no status file."""
 
-    def __init__(self, name: str, locks: Sequence[str] = (), status_dir: Path = STATUS_DIR, lock_dir: Path = LOCK_DIR):
+    def __init__(self, name: str, locks: Sequence[str] = (), status_dir: Path = STATUS_DIR, lock_dir: Path = LOCK_DIR, write_status: bool = True):
         self.name, self.locks, self._status_dir, self._lock_dir = name, tuple(locks), Path(status_dir), Path(lock_dir)
+        self._write_status = write_status  # False: only the locks are wanted (the supervisor's per-job lock); the job's own process keeps the status file
         self._held: list[Path] = []
         self._held_names: dict[str, Path] = {}
         self._data: dict[str, Any] = {}
@@ -200,33 +248,41 @@ class Job:
         if remembered is not None:
             blocker = _unresolved_blocker(remembered)
             if blocker is not None:
-                raise JobLocked(lock, blocker, str(remembered.get("job", "unresolved")))
+                raise JobLocked(lock, blocker, str(remembered.get("job", "unresolved")), clearable=blocker == 0)
             _QUARANTINE.pop(str(path), None)  # its child is confirmed gone
-        for _ in range(3):
+        filled = time.monotonic() + FILL_WAIT_SECONDS
+        for _ in range(8):
             try:
                 fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             except FileExistsError:
                 try:
                     holder = json.loads(path.read_text(encoding="utf-8"))
                 except (OSError, ValueError):
+                    holder = None
+                if not isinstance(holder, dict) or not holder:
+                    # No readable record: one that has just been made and not yet filled belongs to a process that is starting this very job, not to nobody.
+                    try:
+                        age = time.time() - path.stat().st_mtime
+                    except OSError:
+                        continue  # gone already: the next try takes it
+                    if age < UNREADABLE_LOCK_SECONDS:
+                        if time.monotonic() < filled:
+                            time.sleep(0.02)
+                            continue
+                        raise JobLocked(lock, 0, "starting") from None
                     holder = {}
+                seen = holder
                 if holder.get("state") == UNRESOLVED:
                     # Never reclaimed because the supervisor that wrote it is this process or has ended: only a known child pid that is confirmed gone frees it.
                     blocker = _unresolved_blocker(holder)
                     if blocker is not None:
-                        raise JobLocked(lock, blocker or int(holder.get("supervisor_pid", 0) or 0), str(holder.get("job", "unresolved"))) from None
-                    try:
-                        path.unlink()
-                    except FileNotFoundError:
-                        pass
+                        raise JobLocked(lock, blocker or int(holder.get("supervisor_pid", 0) or 0), str(holder.get("job", "unresolved")), clearable=blocker == 0) from None
+                    self._clear(path, lock, seen)
                     continue
                 pid = int(holder.get("pid", 0) or 0)
                 if pid and pid != os.getpid() and pid_alive(pid):
                     raise JobLocked(lock, pid, str(holder.get("job", "?"))) from None
-                try:
-                    path.unlink()  # the holder is gone: take the lock over
-                except FileNotFoundError:
-                    pass
+                self._clear(path, lock, seen)  # the holder is gone: take the lock over
                 continue
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(json.dumps({"pid": os.getpid(), "job": self.name, "since": _now()}))
@@ -235,11 +291,28 @@ class Job:
             return
         raise JobLocked(lock, 0, "unknown")
 
+    @staticmethod
+    def _clear(path: Path, lock: str, seen: dict[str, Any]) -> None:
+        """Remove a lock record judged dead, if the file is still the record that was judged. A file that cannot be removed (Windows: another process has it open) or that was replaced
+        in the meantime is somebody's live lock, not a free one."""
+        def same() -> bool:
+            if not seen:  # an old record that never became readable: nothing to compare
+                return True
+            try:
+                return json.loads(path.read_text(encoding="utf-8")) == seen
+            except (OSError, ValueError):
+                return False
+
+        if not same():
+            return
+        if not unlink_retry(path, still=same):
+            raise JobLocked(lock, 0, "a lock file that is in use")
+
     def _release(self) -> None:
         for path in self._held:
             try:
                 if json.loads(path.read_text(encoding="utf-8")).get("pid") == os.getpid():
-                    path.unlink()
+                    unlink_retry(path)
             except (OSError, ValueError):
                 pass
         self._held.clear()
@@ -278,6 +351,8 @@ class Job:
 
     # --- status ---
     def _save(self, force: bool = False) -> None:
+        if not self._write_status:
+            return
         if not force and time.monotonic() - self._last_write < BEAT_EVERY:
             return
         self._data["heartbeat"] = _now()

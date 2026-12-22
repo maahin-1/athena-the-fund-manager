@@ -1,8 +1,13 @@
 import { STRIP_PX as CHAT_STRIP_PX } from './chat';
 import { GROUPS, type Group } from './links';
 
-export const PANEL_TYPES = ['watchlist', 'chart', 'depth', 'quote', 'tape', 'analysis', 'verdict', 'details', 'notes', 'portfolio', 'chat'] as const;
+export const PANEL_TYPES = ['watchlist', 'chart', 'depth', 'quote', 'tape', 'analysis', 'verdict', 'details', 'notes', 'portfolio', 'chat', 'jobs'] as const;
 export type PanelType = (typeof PANEL_TYPES)[number];
+
+/** The panels that show no symbol: a typed symbol never goes to one, and a new one is not given one. */
+export const SYMBOLLESS: ReadonlySet<PanelType> = new Set<PanelType>(['watchlist', 'tape', 'portfolio', 'chat', 'jobs']);
+/** The panels with no link colour: they follow no group (the watchlist has one of its own). */
+export const UNLINKED: ReadonlySet<PanelType> = new Set<PanelType>(['tape', 'portfolio', 'chat', 'jobs']);
 
 export interface PanelState {
   type: PanelType;

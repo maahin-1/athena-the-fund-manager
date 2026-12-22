@@ -80,3 +80,70 @@ def test_standalone_is_used_when_there_is_no_consolidated_filing_and_an_unknown_
         company(store, "SOLO", basis="standalone")
         assert packet_source.payload_from_store(store, "SOLO", table={}) is not None
         assert packet_source.payload_from_store(store, "NOPE", table={}) is None
+
+
+# ---- the packet step reads the store once
+def test_the_packet_step_opens_the_fundamentals_store_once(tmp_path, monkeypatch):
+    path = tmp_path / "f.duckdb"
+    with FundamentalsStore(path) as store:
+        company(store, "ABC")
+        company(store, "DEF")
+    opened = []
+    real = packet_source.open_read
+    monkeypatch.setattr(packet_source, "open_read", lambda p, **k: opened.append(p) or real(p, **k))
+    holder = packet_source.packet_filings(path)
+    with holder as find:
+        found = [find(symbol) for symbol in ["ABC", "DEF", "ABC", "NONE", "DEF"]]
+    assert len(opened) == 1 and holder.note == ""
+    assert [f is not None for f in found] == [True, True, True, False, True]
+    assert found[0][0]["info"]["sharesOutstanding"] == 100_000_000.0
+
+
+def test_a_busy_fundamentals_store_costs_one_wait_not_one_per_symbol(tmp_path, monkeypatch):
+    import duckdb
+
+    path = tmp_path / "f.duckdb"
+    path.write_bytes(b"")
+    sleeps = []
+    real = duckdb.connect
+
+    def busy(database, *args, **kwargs):
+        if str(database) == str(path):
+            raise duckdb.IOException("held by a running job")
+        return real(database, *args, **kwargs)
+
+    monkeypatch.setattr(duckdb, "connect", busy)
+    holder = packet_source.packet_filings(path, sleep=sleeps.append)
+    with holder as find:
+        found = [find(f"S{i}") for i in range(50)]
+    assert found == [None] * 50 and sleeps == [0.4, 0.4, 0.4, 0.4]  # open_read's four pauses, once
+    assert "warehouse holds" in holder.note and "fundamentals store" in holder.note
+
+
+def test_no_store_means_no_filings(tmp_path):
+    assert packet_source.packet_filings(tmp_path / "missing.duckdb") is None
+
+
+def test_the_connection_is_closed_after_the_step_and_a_note_counts_unreadable_companies(tmp_path, monkeypatch):
+    path = tmp_path / "f.duckdb"
+    with FundamentalsStore(path) as store:
+        company(store, "ABC")
+    holder = packet_source.packet_filings(path)
+    calls = []
+
+    def flaky(store, symbol, *a, **k):
+        calls.append(symbol)
+        raise RuntimeError("the connection broke")
+
+    monkeypatch.setattr(packet_source, "payload_from_store", flaky)
+    try:
+        with holder as find:
+            assert find("ABC") is None and find("DEF") is None
+            raise KeyError("an error in the step")
+    except KeyError:
+        pass
+    assert "2 stocks" in holder.note and "warehouse holds" in holder.note  # not silent
+    with FundamentalsStore(path) as store:  # the read-only connection is gone: the file can be opened for writing
+        assert store.company("ABC") is not None
+    with holder:  # reused: the old note does not carry over
+        assert holder.note == ""

@@ -108,3 +108,193 @@ def test_a_build_with_a_failed_step_is_a_warning_naming_the_step():
 def test_a_build_older_than_a_day_and_a_half_is_stale():
     level, line = assess_build(status(), NOW + timedelta(hours=40))
     assert level == BAD and "stale" in line and "40 hours" in line
+
+
+# ---- the build says which step it is in and how long each took
+class Ticker:
+    """A clock the steps advance by hand."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+
+def test_each_step_says_when_it_starts_and_how_long_it_took(monkeypatch):
+    ticks = Ticker()
+    monkeypatch.setattr("athena.warehouse.build.ingest_actions", lambda *a, **k: ticks.__setattr__("now", ticks.now + 90.0) or {"rows": 0})
+    lines = []
+    outcome = run_build(Warehouse(":memory:"), NOW, FIRST, archive, Store({date(2026, 10, 9): {"TCS": ROW}}), lists, lambda s: GOOD, 0, on_progress=lines.append, clock=ticks)
+    assert lines.index("prices: started") < lines.index("actions: started") < lines.index("indices: started")
+    assert any(line.startswith("actions: ") and "(took 90 s)" in line for line in lines)
+    by_name = {s["name"]: s for s in outcome["steps"]}
+    assert by_name["actions"]["seconds"] == 90.0 and by_name["prices"]["seconds"] == 0.0
+    assert outcome["finished"] is True
+
+
+def test_a_partial_status_is_written_after_each_step(tmp_path, monkeypatch):
+    path, reports = tmp_path / "status.json", tmp_path / "reports"
+    seen = []
+
+    def on_step(partial):
+        write_build_status(partial, NOW, None, path, reports)
+        seen.append(json.loads(path.read_text(encoding="utf-8")))
+
+    def third(*a, **k):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("athena.warehouse.build.ingest_indices", third)  # prices, actions, then indices: the third step
+    try:
+        run_build(Warehouse(":memory:"), NOW, FIRST, archive, Store({date(2026, 10, 9): {"TCS": ROW}}), lists, lambda s: GOOD, 0, on_step=on_step)
+    except KeyboardInterrupt:
+        pass
+    last = json.loads(path.read_text(encoding="utf-8"))
+    assert last["finished"] is False and last["finished_at"] is None and last["in_progress"] == "indices"
+    assert [s["name"] for s in last["steps"]] == ["prices", "actions"]
+    assert "not finished" in (reports / "build_latest.md").read_text(encoding="utf-8") and "in step indices" in (reports / "build_latest.md").read_text(encoding="utf-8")
+    assert len(seen) == 5  # before and after each of two steps, and before the third
+
+
+def test_the_monitor_reads_a_partial_status_as_a_build_that_has_not_finished(tmp_path):
+    from athena.warehouse.monitor import assess_build
+
+    partial = {"ok": True, "steps": [], "last_loaded_day": "2026-10-09", "finished": False, "in_progress": "statements", "started_at": NOW.isoformat(), "finished_at": None}
+    level, line = assess_build(partial, NOW + timedelta(hours=2))
+    assert level == WARN and "in statements" in line
+    assert assess_build(partial, NOW + timedelta(days=5))[0] == BAD
+
+
+def test_long_loops_report_every_hundred_items():
+    from athena.warehouse.packets import build_packets
+    from athena.warehouse.statements import refresh_statements
+
+    w = Warehouse(":memory:")
+    w.upsert_day(date(2026, 10, 9), {"S0": ROW}, NOW)
+    w.set_universe([(f"S{i}", "stock", f"Stock {i}", "") for i in range(250)], NOW)
+    ticks, lines = Ticker(), []
+
+    def fetch(symbol):
+        ticks.now += 60.0
+        return GOOD
+
+    refresh_statements(w, fetch, NOW, 250, sleep=lambda s: None, on_progress=lines.append, clock=ticks)
+    progress = [line for line in lines if line.startswith("statements: ")]
+    assert progress == ["statements: 100 of 250 tried, 100.0 min so far", "statements: 200 of 250 tried, 200.0 min so far"]
+    packet_lines = []
+    build_packets(w, NOW, on_progress=packet_lines.append, clock=ticks)
+    assert [line.split(" min")[0] for line in packet_lines if line.startswith("packets: ")][:2] == ["packets: 100 of 250 looked at, 0.0", "packets: 200 of 250 looked at, 0.0"]
+
+
+# ---- the time budget
+def two_days():
+    return Store({date(2026, 10, 8): {"TCS": ROW}, date(2026, 10, 9): {"TCS": ROW}})
+
+
+def test_the_build_stops_starting_steps_when_the_budget_is_spent_and_still_exits_zero(monkeypatch, tmp_path):
+    ticks = Ticker()
+    monkeypatch.setattr("athena.warehouse.build.ingest_prices", lambda *a, **k: ticks.__setattr__("now", ticks.now + 1000.0) or {"stopped": False, "failed": []})
+    lines = []
+    outcome = run_build(Warehouse(":memory:"), NOW, FIRST, archive, two_days(), lists, lambda s: GOOD, 5, on_progress=lines.append, clock=ticks, deadline=900.0)
+    skipped = [s["name"] for s in outcome["steps"] if s["detail"] == "skipped: time budget"]
+    assert skipped == ["actions", "indices", "universe", "statements", "packets"] and all(s["ok"] for s in outcome["steps"]) and outcome["ok"] is True
+    assert "actions: started" not in lines and any("skipped" in line for line in lines)
+    # and the command exits 0 for it
+    import athena.warehouse.build as build_module
+
+    monkeypatch.setattr(build_module, "run_build", lambda *a, **k: outcome)
+    monkeypatch.setattr(build_module, "write_build_status", lambda *a, **k: tmp_path / "r.md")
+    assert build_module.main(["--db", str(tmp_path / "w.duckdb"), "--budget-minutes", "150"]) == 0
+
+
+def test_the_price_step_is_never_cut_by_the_budget():
+    w = Warehouse(":memory:")
+    outcome = run_build(w, NOW, FIRST, archive, two_days(), lists, lambda s: GOOD, 5, clock=Ticker(), deadline=-1.0)  # the budget was spent before the build began
+    by_name = {s["name"]: s for s in outcome["steps"]}
+    assert by_name["prices"]["ok"] is True and w.last_loaded_day() == date(2026, 10, 9) and w.bars("TCS") and len(w.bars("TCS")) == 2  # every ready day is loaded
+    assert [n for n, s in by_name.items() if s["detail"] == "skipped: time budget"] == ["actions", "indices", "universe", "statements", "packets"]
+    assert outcome["ok"] is True
+
+
+def test_a_real_failure_still_fails_the_run(monkeypatch, tmp_path):
+    outcome = run_build(Warehouse(":memory:"), NOW, FIRST, archive, Store({}, fail=[date(2026, 10, 8), date(2026, 10, 9)]), lists, lambda s: GOOD, 0, clock=Ticker(), deadline=10_000.0)
+    assert outcome["ok"] is False and [s["name"] for s in outcome["steps"] if not s["ok"]] == ["prices"]
+    import athena.warehouse.build as build_module
+
+    monkeypatch.setattr(build_module, "run_build", lambda *a, **k: outcome)
+    monkeypatch.setattr(build_module, "write_build_status", lambda *a, **k: tmp_path / "r.md")
+    assert build_module.main(["--db", str(tmp_path / "w.duckdb"), "--budget-minutes", "150"]) == 1
+
+
+def test_the_statement_queue_has_its_own_cap_whatever_is_left_of_the_budget(monkeypatch):
+    from athena.warehouse import build as build_module
+
+    w = Warehouse(":memory:")
+    w.upsert_day(date(2026, 10, 9), {"S0": ROW}, NOW)
+    w.set_universe([(f"S{i}", "stock", f"Stock {i}", "") for i in range(200)], NOW)
+    ticks = Ticker()
+    real = build_module.refresh_statements
+    monkeypatch.setattr(build_module, "refresh_statements", lambda *a, **k: real(*a, sleep=lambda s: None, **k))
+
+    def fetch(symbol):
+        ticks.now += 60.0  # a minute a stock
+        return GOOD
+
+    many = lambda: ({f"S{i}": {"name": f"Stock {i}", "isin": f"INE{i:09d}"} for i in range(200)}, {})  # noqa: E731
+    outcome = run_build(w, NOW, FIRST, archive, Store({date(2026, 10, 9): {"TCS": ROW}}), many, fetch, 200, clock=ticks, deadline=ticks.now + 100 * 3600.0)
+    step = next(s for s in outcome["steps"] if s["name"] == "statements")
+    assert step["detail"]["stopped"] is True and step["detail"]["reason"] == "time budget" and step["detail"]["ok"] == build_module.STATEMENTS_MAX_MINUTES and step["ok"] is True
+
+
+def test_a_progress_record_that_cannot_be_written_never_fails_the_build():
+    calls, lines = [], []
+
+    def on_step(partial):
+        calls.append(partial)
+        raise OSError(28, "No space left on device")
+
+    outcome = run_build(Warehouse(":memory:"), NOW, FIRST, archive, two_days(), lists, lambda s: GOOD, 5, on_progress=lines.append, on_step=on_step)
+    assert outcome["finished"] is True and [s["name"] for s in outcome["steps"]] == ["prices", "actions", "indices", "universe", "statements", "packets"]
+    assert len(calls) == 12 and len([line for line in lines if "progress record not written" in line]) == 1  # said once, not at every step
+
+
+def test_the_build_status_is_written_atomically(tmp_path, monkeypatch):
+    from athena.ops import filelock
+
+    seen = []
+    real = filelock.write_json_atomic
+    monkeypatch.setattr(filelock, "write_json_atomic", lambda path, data, *a, **k: seen.append(path) or real(path, data, *a, **k))
+    path = tmp_path / "status.json"
+    write_build_status({"ok": True, "steps": [{"name": "x", "ok": True, "detail": {"day": date(2026, 10, 9)}}], "last_loaded_day": "2026-10-09"}, NOW, NOW, path, tmp_path / "r")
+    assert seen == [path] and json.loads(path.read_text(encoding="utf-8"))["steps"][0]["detail"]["day"] == "2026-10-09"
+    monkeypatch.setattr("os.replace", lambda *a: (_ for _ in ()).throw(PermissionError(13, "in use")))
+    try:
+        write_build_status({"ok": False, "steps": [], "last_loaded_day": "x"}, NOW, NOW, path, tmp_path / "r")
+    except PermissionError:
+        pass
+    assert json.loads(path.read_text(encoding="utf-8"))["steps"][0]["name"] == "x" and not list(tmp_path.glob("*.tmp"))  # the old record survives a failed write
+
+
+def test_the_budget_option_reaches_the_build_as_a_deadline_and_must_be_positive(monkeypatch, tmp_path):
+    import time
+
+    import athena.warehouse.build as build_module
+
+    captured = {}
+
+    def fake(*a, **k):
+        captured.update(k)
+        return {"ok": True, "steps": [], "last_loaded_day": "x", "finished": True}
+
+    monkeypatch.setattr(build_module, "run_build", fake)
+    monkeypatch.setattr(build_module, "write_build_status", lambda *a, **k: tmp_path / "r.md")
+    before = time.monotonic()
+    assert build_module.main(["--db", str(tmp_path / "w.duckdb"), "--budget-minutes", "150"]) == 0
+    assert before + 9000 <= captured["deadline"] <= time.monotonic() + 9000
+    for bad in ("0", "-5", "x"):
+        try:
+            build_module.main(["--db", str(tmp_path / "w.duckdb"), "--budget-minutes", bad])
+        except SystemExit as exc:
+            assert exc.code == 2
+        else:
+            raise AssertionError(bad)

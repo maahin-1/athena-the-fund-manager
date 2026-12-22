@@ -11,6 +11,7 @@ TypeScript and Vite page served by the Rust server: docked panels (dockview), ch
 | The launch token on API calls (the server injects it into the page it serves; the Vite dev server's page has none, so private routes refuse it) | `terminal/web/src/apitoken.ts`; checked in `terminal/src/server.rs` |
 | Live quotes from the server | `terminal/web/src/feed.ts`, `terminal/web/src/live.ts` |
 | Panels | `terminal/web/src/panels/` |
+| Jobs panel (switches, gaps, last run and error, run now; polls `GET /api/jobs/table` every 30 s while the page is shown) | `terminal/web/src/panels/jobs.ts`, `terminal/web/src/jobs.ts`; routes in `docs/agents.md` |
 | Portfolio column (broker and paper tabs, live P&L, strip) | `terminal/web/src/panels/portfolio.ts`, `terminal/web/src/portfolio.ts`; served by `GET /api/portfolio` in `terminal/src/portfolio.rs` |
 | Chat column (conversation, confirm cards, strip), its settings area, help text and the first-run screen | `terminal/web/src/panels/chat.ts`, `terminal/web/src/chat.ts`, `terminal/web/src/panels/settingsview.ts`, `terminal/web/src/settings.ts`, `terminal/web/src/firstrun.ts`, `terminal/web/src/helptext.ts` (same text as `docs/help.md`, kept equal by `tests/test_help_text.py`); all text is drawn with `textContent`; routes in `docs/agents.md` |
 | Chart Lab, drawings, indicators | `terminal/web/src/chartlab/`, `terminal/web/src/indicators.ts` |

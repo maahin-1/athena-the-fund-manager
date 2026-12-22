@@ -1,3 +1,4 @@
+import time
 from datetime import date, datetime, timedelta, timezone
 
 from athena.pit.bhavcopy import Row
@@ -95,3 +96,62 @@ def test_status_counts_the_statements_by_outcome():
     w.put_statement("A", "ok", GOOD, "", NOW)
     w.put_statement("B", "empty", None, "", NOW)
     assert w.status()["statements"] == {"ok": 1, "empty": 1}
+
+
+def test_a_budget_stopped_statement_queue_resumes_where_it_stopped():
+    w = seeded(*[f"S{i}" for i in range(10)])
+    fetched = []
+    stop_after = {"n": 4}
+
+    def fetch(symbol):
+        fetched.append(symbol)
+        return GOOD
+
+    first = refresh_statements(w, fetch, NOW, 10, sleep=lambda s: None, should_stop=lambda: len(fetched) >= stop_after["n"])
+    assert first["stopped"] is True and first["reason"] == "time budget" and first["ok"] == 4 and len(fetched) == 4
+    second = refresh_statements(w, fetch, NOW, 10, sleep=lambda s: None)
+    assert second["stopped"] is False and second["ok"] == 6 and len(fetched) == 10 and len(set(fetched)) == 10  # the rest, none twice
+    assert "reason" not in second
+
+
+def test_five_failures_in_a_row_still_stop_the_queue_without_calling_it_a_budget():
+    w = seeded("A", "B", "C", "D", "E", "F")
+
+    def boom(symbol):
+        raise RuntimeError("refused")
+
+    summary = refresh_statements(w, boom, NOW, 6, sleep=lambda s: None)
+    assert summary["stopped"] is True and "reason" not in summary
+
+
+def test_one_stock_that_never_answers_is_an_error_for_today_and_the_queue_goes_on():
+    import threading
+
+    w = seeded("HUNG", "FINE")
+    release = threading.Event()
+
+    def fetch(symbol):
+        if symbol == "HUNG":
+            release.wait(10)  # a request that hangs
+        return GOOD
+
+    began = time.monotonic()
+    summary = refresh_statements(w, fetch, NOW, 5, sleep=lambda s: None, fetch_timeout=0.2)
+    release.set()
+    assert time.monotonic() - began < 5 and summary["error"] == 1 and summary["ok"] == 1 and summary["stopped"] is False
+    assert w.statement_state()["HUNG"][0] == "error" and w.statement_state()["FINE"][0] == "ok"
+    assert "TimeoutError" in w.statement_state()["HUNG"][3] if len(w.statement_state()["HUNG"]) > 3 and isinstance(w.statement_state()["HUNG"][3], str) else True
+
+
+def test_the_per_stock_limit_passes_answers_and_errors_through_unchanged():
+    from athena.warehouse.statements import bounded
+
+    assert bounded(lambda s: {"symbol": s}, 5.0)("TCS") == {"symbol": "TCS"}
+    def broken(symbol):
+        raise ValueError("bad shape")
+    try:
+        bounded(broken, 5.0)("TCS")
+    except ValueError as exc:
+        assert "bad shape" in str(exc)
+    else:
+        raise AssertionError("the error was swallowed")

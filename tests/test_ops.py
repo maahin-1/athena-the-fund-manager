@@ -1,6 +1,7 @@
 import io
 import json
 import os
+from pathlib import Path
 from datetime import date, datetime, timedelta, timezone
 
 import duckdb
@@ -396,3 +397,59 @@ def test_a_store_a_long_job_is_writing_is_reported_busy_not_failed(tmp_path):
     holder.close()
     assert gates.worst([gates.Gate("a", gates.OK, ""), gates.Gate("b", gates.WARN, "")]) == gates.WARN
     assert gates.worst([gates.Gate("a", gates.BAD, ""), gates.Gate("b", gates.WARN, "")]) == gates.BAD
+
+
+# ---- the checks job records its findings instead of failing on them
+def _fake_checks(monkeypatch, level, detail="a finding"):
+    monkeypatch.setattr(cli, "all_status", lambda *a, **k: [])
+    monkeypatch.setattr(gates, "all_gates", lambda now: [gates.Gate("prices_fresh", level, detail)])
+
+
+def test_check_record_exits_zero_with_bad_findings_and_writes_them(tmp_path, monkeypatch, capsys):
+    _fake_checks(monkeypatch, gates.BAD, "2 weekdays missing")
+    out = tmp_path / "checks.json"
+    assert cli.main(["check", "--record", "--out", str(out)]) == 0
+    record = json.loads(out.read_text(encoding="utf-8"))
+    assert record["verdict"] == "bad" and record["at"]
+    assert record["lines"] == [{"name": "prices_fresh", "level": "bad", "detail": "2 weekdays missing"}]
+    assert "verdict: bad" in capsys.readouterr().out  # still printed as before
+    assert not list(tmp_path.glob("*.tmp")) and not list(tmp_path.glob("*.lock"))
+    assert cli.read_checks(out) == record
+
+
+def test_plain_check_keeps_its_exit_codes(monkeypatch):
+    for level, code in ((gates.OK, 0), (gates.WARN, 1), (gates.BAD, 2)):
+        _fake_checks(monkeypatch, level)
+        assert cli.main(["check"]) == code
+    assert cli.read_checks(Path("no-such-folder") / "checks.json") is None
+
+
+def test_a_crash_inside_the_check_is_still_a_failure_and_keeps_the_old_record(tmp_path, monkeypatch):
+    out = tmp_path / "checks.json"
+    out.write_text('{"at": "old", "verdict": "ok", "lines": []}', encoding="utf-8")
+    monkeypatch.setattr(cli, "all_status", lambda *a, **k: [])
+
+    def boom(now):
+        raise RuntimeError("the check itself broke")
+
+    monkeypatch.setattr(gates, "all_gates", boom)
+    with pytest.raises(RuntimeError):
+        cli.main(["check", "--record", "--out", str(out)])  # a traceback ends the process with a non-zero code
+    assert json.loads(out.read_text(encoding="utf-8"))["at"] == "old"
+
+
+def test_recorded_details_are_redacted_and_cut(tmp_path, monkeypatch):
+    _fake_checks(monkeypatch, gates.WARN, "error: api_key=abcd1234efgh5678 " + "x" * 500)
+    out = tmp_path / "checks.json"
+    assert cli.main(["check", "--record", "--out", str(out)]) == 0
+    detail = json.loads(out.read_text(encoding="utf-8"))["lines"][0]["detail"]
+    assert "abcd1234" not in detail and "<redacted>" in detail and len(detail) <= 300
+
+
+def test_the_supervisor_counts_a_recorded_check_as_a_success():
+    from athena.ops import supervisor as sup
+
+    task = next(t for t in sup.TASKS if t.name == "checks")
+    assert task.argv == ("athena.ops", "check", "--record")
+    row = sup.after_run(task, {"fail_streak": 4}, 0, datetime(2026, 12, 22, tzinfo=timezone.utc), {})
+    assert row["fail_streak"] == 0 and row["last_ok"]

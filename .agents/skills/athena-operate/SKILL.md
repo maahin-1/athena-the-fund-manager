@@ -21,7 +21,9 @@ Athena is a free-data research desk and terminal for NSE stocks. It is research 
 | What brokers exist (paper desk) | `python -m athena.brokers brokers` | Nothing; places no order |
 | Dashboard, jobs, data freshness and which keys are set | `athena status` | Nothing; read-only |
 | One stock's fundamentals, valuation and stored verdict | `athena research SBIN` | Stored data; no model |
-| The background data jobs and the supervisor's switches | `athena jobs list` | Nothing; read-only |
+| The background data jobs, their switches, last errors, the schedule and the last checks | `athena jobs list` | Nothing; read-only |
+| A data job switched on or off, its gap changed, or one run now (see the `athena-jobs` skill) | `athena jobs on NAME`, `athena jobs off NAME`, `athena jobs every NAME 24`, `athena jobs run NAME` | Only when asked; the network (some jobs call a model); changes `.athena/jobs.json` |
+| The operating-system schedule for the data jobs | `athena jobs schedule on`, `off` or `status` | Only when asked; off by default |
 | Every tool, with what it does and what it costs | `athena tools` | Nothing; read-only |
 
 Prefer `athena <command>` wherever a tool exists: it prints one JSON object (`{ok, data, as_of}`, or `{ok: false, error, hint}`), which is easier to read than the output of the `python -m` commands. If your client supports MCP, the same tools are served by `python -m athena.agent.mcp`; `athena agents setup <agent>` prints the configuration, and `.mcp.json` already has it for Claude Code. `docs/agents.md` lists every tool and the setup for each agent. Use `python -m athena.cli SBIN` for a full analysis; `athena analyse` also spends model calls, so run it only when asked.

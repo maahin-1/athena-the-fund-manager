@@ -40,6 +40,11 @@ RULES: dict[str, Rule] = {
     "screen": _RUN,
     "search": _RUN,
     "verdict": Rule(Policy.RUN, confirm_if="fresh"),
+    "jobs_on": _CONFIRM,  # each of these changes what the data jobs do, or starts one (network use; some call a model)
+    "jobs_off": _CONFIRM,
+    "jobs_every": _CONFIRM,
+    "jobs_run": _CONFIRM,
+    "jobs_schedule": _HIDDEN,  # an operating-system task that runs network jobs while the dashboard is closed is set from a console or by the person's own agent, never by the chat
     "analyse": _CONFIRM,
     "backtest": _CONFIRM,
     "strategies_save": _CONFIRM,  # it writes the saved strategies the panel shows

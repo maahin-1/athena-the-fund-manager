@@ -32,6 +32,7 @@ every coding agent (Claude Code, Codex, Gemini, Hermes, Cursor, Copilot).
 - `python -m athena.cli SYMBOL` runs a full analysis (calls a model).
 - `python -m athena.backtest --help` lists the backtest rules, presets and options.
 - `python -m athena.ops.supervisor --list` shows the background data jobs.
+- `athena jobs list | on | off | every | run | schedule` shows and changes them: a switch, the gap in hours, a run now, and the optional operating-system schedule (off unless asked for). Change switches with these commands, not by editing `.athena/jobs.json`. See `.agents/skills/athena-jobs/SKILL.md`.
 - `scripts/terminal.ps1` (Windows PowerShell) runs until stopped, so start it as
   a background process. It builds first (npm and cargo) and opens a browser.
   Live mode also starts the background data-job supervisor (network; some jobs

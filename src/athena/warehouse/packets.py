@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from datetime import date, datetime, time, timedelta, timezone
+from time import monotonic
 from typing import Any
 
 from athena.technicals.packet import build_technical_packet
@@ -12,7 +13,7 @@ from athena.metrics.fundamentals import build_fundamentals_packet
 from athena.trading_calendar import ist_date
 from athena.warehouse.history import adjusted_history
 from athena.warehouse.screen import screen_row
-from athena.warehouse.statements import STALE_OK_DAYS
+from athena.warehouse.statements import PROGRESS_EVERY, STALE_OK_DAYS, TIME_BUDGET
 from athena.warehouse.warehouse import ETF, STOCK, Warehouse
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -80,11 +81,14 @@ def build_packets(
     industry: Callable[[str, date], dict[str, Any] | None] | None = None,
     filings: Callable[[str], tuple[dict[str, Any], datetime] | None] | None = None,
     valuations: Mapping[str, Mapping[str, Any]] | None = None,
+    clock: Callable[[], float] = monotonic,
+    should_stop: Callable[[], bool] = lambda: False,
 ) -> dict[str, Any]:
     """Technical packets for every stock and ETF with enough recent prices; fundamentals packets for every stock whose statements
     are held. `industry(symbol, day)` (optional) gives a stock's industry benchmarks for its fundamentals packet. `filings(symbol)` (optional) gives the statements
     from the exchange's filings as `(payload, filed)`; a stock it has none for falls back to the statements the warehouse holds. `valuations` (optional) is each stock's last recorded
-    valuation range, for the screen's value columns. Returns what was built and why anything was left out."""
+    valuation range, for the screen's value columns. `should_stop` is asked before each stock; when it says yes the step ends with `stopped: True, reason: "time budget"`, what was built is
+    kept and the screen's other rows are left as they were. Returns what was built and why anything was left out."""
     last = warehouse.last_loaded_day()
     summary: dict[str, Any] = {"technical": 0, "fundamentals": 0, "no_prices": 0, "inactive": 0, "no_statements": 0, "failed": []}
     if last is None:
@@ -94,7 +98,15 @@ def build_packets(
     chosen = set(symbols) if symbols is not None else None
     rows: list[tuple[str, str, date, list[str], dict[str, Any]]] = []
     screen: list[dict[str, Any]] = []
-    for entry in warehouse.universe():
+    entries = warehouse.universe()
+    began = clock()
+    for seen, entry in enumerate(entries):
+        if should_stop():
+            summary["stopped"], summary["reason"] = True, TIME_BUDGET
+            on_progress(f"packets: stopped at the time budget after {seen} of {len(entries)}; the next run starts again from the top")
+            break
+        if seen and seen % PROGRESS_EVERY == 0:
+            on_progress(f"packets: {seen} of {len(entries)} looked at, {(clock() - began) / 60:.1f} min so far")
         symbol, kind = entry["symbol"], entry["kind"]
         if kind not in (STOCK, ETF) or (chosen is not None and symbol not in chosen):
             continue
@@ -132,5 +144,5 @@ def build_packets(
             summary["failed"].append(f"{symbol}: {type(exc).__name__}: {str(exc)[:80]}")
             on_progress(f"{symbol}: packet failed ({type(exc).__name__})")
     warehouse.put_packets(rows, now)
-    summary["screen"] = warehouse.put_screen(screen, now, replace_all=chosen is None)
+    summary["screen"] = warehouse.put_screen(screen, now, replace_all=chosen is None and not summary.get("stopped"))
     return summary

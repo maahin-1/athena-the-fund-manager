@@ -8,13 +8,15 @@ Each run writes `.athena/build_status.json` and a report under `.athena/reports/
 from __future__ import annotations
 
 import argparse
-import json
+import contextlib
+import time
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from athena.clock import utc_now
+from athena.ops import filelock
 from athena.warehouse.actions import ingest_actions
 from athena.warehouse.events import refresh_events
 from athena.warehouse.members import refresh_members
@@ -25,10 +27,13 @@ from athena.fundamentals.packet_source import packet_filings
 from athena.valuation.industry import packet_lookup
 from athena.valuation.ledger import latest_snapshots
 from athena.warehouse.packets import build_packets
-from athena.warehouse.statements import refresh_statements
+from athena.warehouse.statements import GAP_SECONDS, STATEMENT_FETCH_SECONDS, TIME_BUDGET, refresh_statements
 from athena.warehouse.warehouse import DEFAULT_PATH, Warehouse
 
 BACKFILL_DAYS = 730
+STATEMENTS_MAX_MINUTES = 45  # the Yahoo queue is the one step with no natural end: it never uses more than this, whatever is left of the budget
+# A step after the price step is not started when less than this is left of the budget (minutes); it resumes on the next run.
+STEP_FLOOR_MINUTES = {"actions": 2, "renames": 1, "members": 1, "events": 1, "indices": 3, "universe": 1, "statements": 10, "packets": 10}
 BUILD_STATUS_PATH = Path(".athena") / "build_status.json"
 REPORT_DIR = Path(".athena") / "reports"
 
@@ -80,20 +85,58 @@ def run_build(
     renames_fetch: Callable[[], Any] | None = None,
     members_get: Callable[[str], bytes | None] | None = None,
     events_get: Callable[[str], bytes | None] | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    on_step: Callable[[dict[str, Any]], None] | None = None,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """Run every step of the nightly build, one failing never stopping the next, and say what each did. The price step is the one the
-    others lean on: if it stopped early the build is not ok even when the later steps ran."""
+    others lean on: if it stopped early the build is not ok even when the later steps ran.
+
+    Each step says `<name>: started` before it begins and how long it took (`seconds`, from `clock`) when it ends. `on_step` is given the run so far (`finished: False` and the step in
+    progress) before and after every step, so a run that is killed still leaves a record of how far it got.
+
+    `deadline` (a value of `clock`) is the time budget. The price step is never cut by it: every ready day is loaded. Each later step is skipped, as ok with the detail
+    `skipped: time budget`, when less than its `STEP_FLOOR_MINUTES` is left, and the statement queue and the packet step stop at it; whatever was skipped or stopped is picked up by the
+    next run, so a budget is never a failure. The statement queue also has its own cap, `STATEMENTS_MAX_MINUTES`."""
     steps: list[dict[str, Any]] = []
 
+    record_failed: list[bool] = []
+
+    def partial(running: str | None) -> None:
+        """Hand the run so far to `on_step`. The record is a convenience for the monitor: a failure to write it (a full disk, a file another program holds) is said once and never stops the build."""
+        if on_step is None:
+            return
+        try:
+            on_step({"ok": all(s["ok"] for s in steps), "steps": list(steps), "last_loaded_day": str(warehouse.last_loaded_day()), "finished": False, "in_progress": running})
+        except Exception as exc:  # noqa: BLE001
+            if not record_failed:
+                record_failed.append(True)
+                on_progress(f"progress record not written ({type(exc).__name__}: {str(exc)[:100]}); the build goes on")
+
+    def spent() -> bool:
+        return deadline is not None and clock() >= deadline
+
     def step(name: str, work: Callable[[], Any], is_ok: Callable[[Any], bool] = lambda result: True) -> Any:
+        if deadline is not None and name in STEP_FLOOR_MINUTES and deadline - clock() < STEP_FLOOR_MINUTES[name] * 60:
+            steps.append({"name": name, "ok": True, "detail": f"skipped: {TIME_BUDGET}", "seconds": 0.0})
+            on_progress(f"{name}: skipped, {TIME_BUDGET} spent; the next run picks it up")
+            partial(None)
+            return None
+        on_progress(f"{name}: started")
+        partial(name)
+        began = clock()
         try:
             result = work()
         except Exception as exc:  # a step's failure is recorded; the data it did not refresh keeps its last good value
-            steps.append({"name": name, "ok": False, "detail": f"{type(exc).__name__}: {str(exc)[:160]}"})
-            on_progress(f"{name}: FAILED ({type(exc).__name__}: {str(exc)[:100]})")
+            seconds = round(clock() - began, 1)
+            steps.append({"name": name, "ok": False, "detail": f"{type(exc).__name__}: {str(exc)[:160]}", "seconds": seconds})
+            on_progress(f"{name}: FAILED ({type(exc).__name__}: {str(exc)[:100]}) after {seconds:g} s")
+            partial(None)
             return None
-        steps.append({"name": name, "ok": bool(is_ok(result)), "detail": result})
-        on_progress(f"{name}: {result}")
+        seconds = round(clock() - began, 1)
+        steps.append({"name": name, "ok": bool(is_ok(result)), "detail": result, "seconds": seconds})
+        on_progress(f"{name}: {result} (took {seconds:g} s)")
+        partial(None)
         return result
 
     step("prices", lambda: ingest_prices(warehouse, price_store, first, now), lambda r: not r["stopped"] and not r["failed"])
@@ -107,27 +150,51 @@ def run_build(
     step("indices", lambda: ingest_indices(warehouse, get, first, now), lambda r: not r["stopped"] and not r["failed"])
     step("universe", lambda: ingest_universe(warehouse, *lists(), now))
     if statements_budget and statements_fetch is not None:
-        step("statements", lambda: refresh_statements(warehouse, statements_fetch, now, statements_budget), lambda r: not r["stopped"])
-    step("packets", lambda: build_packets(warehouse, now, industry=packet_lookup(), filings=packet_filings(), valuations=latest_snapshots()), lambda r: not r["failed"])
-    return {"ok": all(s["ok"] for s in steps), "steps": steps, "last_loaded_day": str(warehouse.last_loaded_day())}
+        def statements() -> dict[str, Any]:
+            cap = clock() + STATEMENTS_MAX_MINUTES * 60
+            keep = STEP_FLOOR_MINUTES["packets"] * 60 + STATEMENT_FETCH_SECONDS + GAP_SECONDS  # the packets read the prices just loaded: the queue leaves them their time, a last fetch included
+            return refresh_statements(warehouse, statements_fetch, now, statements_budget, on_progress=on_progress, clock=clock,
+                                      should_stop=lambda: (deadline is not None and clock() >= deadline - keep) or clock() >= cap)
+
+        step("statements", statements, lambda r: not r["stopped"] or r.get("reason") == TIME_BUDGET)
+
+    def packets() -> dict[str, Any]:
+        holder = packet_filings()  # one read of the fundamentals store for the whole step, or none when there is no store
+        with holder if holder is not None else contextlib.nullcontext(None) as filings:
+            result = build_packets(warehouse, now, on_progress=on_progress, industry=packet_lookup(), filings=filings, valuations=latest_snapshots(), clock=clock, should_stop=spent)
+        if holder is not None and holder.note:
+            on_progress(f"packets: {holder.note}")
+            result["note"] = holder.note
+        return result
+
+    step("packets", packets, lambda r: not r["failed"])
+    return {"ok": all(s["ok"] for s in steps), "steps": steps, "last_loaded_day": str(warehouse.last_loaded_day()), "finished": True}
 
 
-def write_build_status(status: dict[str, Any], started: datetime, finished: datetime, path: Path = BUILD_STATUS_PATH, report_dir: Path = REPORT_DIR) -> Path:
+def write_build_status(status: dict[str, Any], started: datetime, finished: datetime | None, path: Path = BUILD_STATUS_PATH, report_dir: Path = REPORT_DIR) -> Path:
     """Save the run as JSON for the monitor and as a short report for people."""
-    record = {**status, "started_at": started.isoformat(), "finished_at": finished.isoformat()}
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(record, indent=1, default=str), encoding="utf-8")
+    done = status.get("finished", True) and finished is not None  # a partial record (`finished: False`) has no end time, so the monitor does not read it as a finished build
+    record = {**status, "started_at": started.isoformat(), "finished_at": finished.isoformat() if done else None}
+    filelock.write_json_atomic(path, record, default=str)  # a monitor reading while this runs sees the last record or the new one, never half of one
     lines = [
         f"# Nightly build, {started:%Y-%m-%d %H:%M} UTC",
         "",
-        f"- Result: **{'ok' if status['ok'] else 'problems'}**; took {(finished - started).total_seconds() / 60:.1f} minutes; prices to {status['last_loaded_day']}.",
+        (f"- Result: **{'ok' if status['ok'] else 'problems'}**; took {(finished - started).total_seconds() / 60:.1f} minutes; prices to {status['last_loaded_day']}."
+         if done else f"- Result: **not finished**; in step {status.get('in_progress') or 'between steps'}; prices to {status['last_loaded_day']}."),
         "",
-    ] + [f"- {'ok' if s['ok'] else 'FAILED'} {s['name']}: {s['detail']}" for s in status["steps"]]
+    ] + [f"- {'ok' if s['ok'] else 'FAILED'} {s['name']}: {s['detail']}" + (f" ({s['seconds'] / 60:.1f} min)" if "seconds" in s else "") for s in status["steps"]]
     report_dir.mkdir(parents=True, exist_ok=True)
     report = report_dir / f"build_{started:%Y%m%d_%H%M}.md"
     report.write_text("\n".join(lines) + "\n", encoding="utf-8")
     (report_dir / "build_latest.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     return report
+
+
+def positive_minutes(text: str) -> float:
+    value = float(text)
+    if not value > 0:
+        raise argparse.ArgumentTypeError("the budget must be more than 0 minutes (leave the option out for no budget)")
+    return value
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -136,8 +203,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--db", default=str(DEFAULT_PATH))
     parser.add_argument("--status", action="store_true", help="only report what the database holds")
     parser.add_argument("--statements", type=int, default=300, help="how many stocks' statements to fetch this run (0: none)")
+    parser.add_argument("--budget-minutes", type=positive_minutes, default=None, help="stop starting later steps after this many minutes (the price step is never cut); what is left is picked up by the next run")
     args = parser.parse_args(argv)
     started = utc_now()
+    deadline = time.monotonic() + args.budget_minutes * 60 if args.budget_minutes else None
     first = date.fromisoformat(args.since) if args.since else ready_through(started) - timedelta(days=BACKFILL_DAYS)
     warehouse = Warehouse(Path(args.db), wait_seconds=300)  # a long fill may hold the file for a moment
     ok = True
@@ -148,7 +217,7 @@ def main(argv: list[str] | None = None) -> int:
             from athena.pit.bhavcopy import ArchiveClient, BhavcopyStore
 
             client = ArchiveClient()
-            outcome = run_build(warehouse, started, first, client.get, BhavcopyStore(client), masters, default_fetch, args.statements, on_progress=print, full_actions=bool(args.since), renames_fetch=fetch_symbol_changes, members_get=client.get, events_get=client.get)
+            outcome = run_build(warehouse, started, first, client.get, BhavcopyStore(client), masters, default_fetch, args.statements, on_progress=print, full_actions=bool(args.since), renames_fetch=fetch_symbol_changes, members_get=client.get, events_get=client.get, on_step=lambda partial: write_build_status(partial, started, None), deadline=deadline)
             ok = outcome["ok"]
             print("report:", write_build_status(outcome, started, utc_now()))
         print(format_status(warehouse.status(first, ready_through(started)), first))

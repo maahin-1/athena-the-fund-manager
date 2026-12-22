@@ -10,7 +10,7 @@ import { attachSuggest, commandContext, commandFor, searchInstruments } from './
 import { Feed } from './feed';
 import {
   deserialize, LayoutError, markChatOffered, markPortfolioOffered, NARROW_PX, offerChat, offerPortfolio, PORTFOLIO_OFFER_WIDTH, PRESET_NAMES, PRESETS, serialize, DEFAULT_WATCHLIST,
-  type LayoutModel, type PanelState, type PanelType, type PresetName,
+  SYMBOLLESS, UNLINKED, type LayoutModel, type PanelState, type PanelType, type PresetName,
 } from './layout';
 import { LinkBus } from './links';
 import { marketState } from './market';
@@ -39,16 +39,17 @@ import { badge, readDataSources } from './provenance';
 import { TapePanel } from './panels/tape';
 import { VerdictPanel } from './panels/verdict';
 import { ChatPanel } from './panels/chat';
+import { JobsPanel } from './panels/jobs';
 import { PortfolioPanel } from './panels/portfolio';
 import { WatchlistPanel } from './panels/watchlist';
 
 const STORE_KEY = 'athena.terminal.current';
 const LAST_NAME = '_last';
 const VIEW_KEY = 'athena.terminal.view';
-const NEW_PANEL_TYPES: PanelType[] = ['chart', 'watchlist', 'depth', 'quote', 'details', 'analysis', 'verdict', 'notes', 'portfolio', 'chat', 'tape'];
+const NEW_PANEL_TYPES: PanelType[] = ['chart', 'watchlist', 'depth', 'quote', 'details', 'analysis', 'verdict', 'notes', 'portfolio', 'chat', 'tape', 'jobs'];
 type View = 'terminal' | 'lab' | 'grid' | 'options' | 'fund' | 'research' | 'sentiment' | 'screen' | 'ipo';
 const BUILDERS: Record<PanelType, new (id: string, ctx: AppContext) => Panel> = {
-  watchlist: WatchlistPanel, chart: ChartPanel, depth: DepthPanel, quote: QuotePanel, tape: TapePanel, analysis: AnalysisPanel, verdict: VerdictPanel, details: DetailsPanel, notes: NotesPanel, portfolio: PortfolioPanel, chat: ChatPanel,
+  watchlist: WatchlistPanel, chart: ChartPanel, depth: DepthPanel, quote: QuotePanel, tape: TapePanel, analysis: AnalysisPanel, verdict: VerdictPanel, details: DetailsPanel, notes: NotesPanel, portfolio: PortfolioPanel, chat: ChatPanel, jobs: JobsPanel,
 };
 
 class App implements AppContext {
@@ -283,7 +284,7 @@ class App implements AppContext {
     const paint = () => {
       const id = group.activePanel?.id;
       dot.dataset.group = (id && this.states[id]?.group) || 'none';
-      dot.hidden = !id || this.states[id]?.type === 'tape' || this.states[id]?.type === 'portfolio' || this.states[id]?.type === 'chat';
+      dot.hidden = !id || UNLINKED.has(this.states[id]?.type as PanelType);
       const maximized = group.api.isMaximized();
       const floating = group.api.location.type === 'floating';
       max.textContent = maximized ? '⤡' : '⤢';
@@ -315,8 +316,8 @@ class App implements AppContext {
     while (this.states[`${type}-${n}`]) n++;
     const id = `${type}-${n}`;
     const symbol = this.bus.symbolOf('blue') ?? this.watchlist.items[0] ?? 'SBIN';
-    const state: PanelState = { type, group: type === 'tape' || type === 'portfolio' || type === 'chat' ? 'none' : 'blue' };
-    if (type !== 'watchlist' && type !== 'tape' && type !== 'portfolio' && type !== 'chat') state.symbol = symbol;
+    const state: PanelState = { type, group: UNLINKED.has(type) ? 'none' : 'blue' };
+    if (!SYMBOLLESS.has(type)) state.symbol = symbol;
     if (type === 'chart') state.range = '6M';
     this.states[id] = state;
     const ref = this.dock.activePanel?.id;
@@ -781,7 +782,7 @@ class App implements AppContext {
 
   /** The panel a typed symbol goes to: the active one if it shows a symbol, else the first chart. */
   private focusTarget(type: PanelType | null): string | null {
-    const withSymbol = Object.entries(this.states).filter(([, s]) => s.type !== 'watchlist' && s.type !== 'tape' && s.type !== 'portfolio' && s.type !== 'chat');
+    const withSymbol = Object.entries(this.states).filter(([, s]) => !SYMBOLLESS.has(s.type));
     if (type) return withSymbol.find(([, s]) => s.type === type)?.[0] ?? null;
     const active = this.dock.activePanel?.id;
     if (active && this.states[active] && withSymbol.some(([id]) => id === active)) return active;

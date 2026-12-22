@@ -20,6 +20,7 @@ from pathlib import Path
 from athena.agent import paths, t_status
 from athena.agent.envelope import fail, ok
 from athena.agent.tools import Param, Tool, register
+from athena.ops import detach
 
 PID_FILE = Path(".athena") / "terminal.pid.json"
 WEB_DIR = "terminal/web/dist"
@@ -28,10 +29,6 @@ BUILD_HINT = "cargo build --release --manifest-path terminal/Cargo.toml"
 _WINDOWS = sys.platform == "win32"
 _CONNECT_SECONDS = 0.5
 _QUERY_SECONDS = 10
-# subprocess.DETACHED_PROCESS and friends exist only on Windows; these are their values.
-_DETACHED_PROCESS = 0x00000008
-_CREATE_NEW_PROCESS_GROUP = 0x00000200
-_CREATE_NO_WINDOW = 0x08000000
 
 
 def binary_path(root: Path) -> Path:
@@ -136,14 +133,6 @@ def _write_pid_file(root: Path, doc: dict) -> None:
     os.replace(tmp, path)
 
 
-def _spawn(root: Path, command: list[str], out_path: Path, err_path: Path) -> subprocess.Popen:
-    """Start ``command`` detached from this process, with its output in two log files."""
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    kwargs: dict = {"creationflags": _DETACHED_PROCESS | _CREATE_NEW_PROCESS_GROUP | _CREATE_NO_WINDOW} if _WINDOWS else {"start_new_session": True}
-    with open(out_path, "ab") as out, open(err_path, "ab") as err:
-        return subprocess.Popen(command, cwd=root, stdin=subprocess.DEVNULL, stdout=out, stderr=err, **kwargs)
-
-
 def dashboard_status(port: int) -> dict:
     return ok({"up": t_status._probe_dashboard(port), "port": port})
 
@@ -178,12 +167,15 @@ def dashboard_start(root: Path, fake: bool, port: int, jobs: bool = False) -> di
         command.append("--no-jobs")  # the terminal's own flag: no background data jobs
     if fake:
         command.append("--fake-feed")  # the binary's name for the fake feed; a plain --fake would be ignored
-    proc = _spawn(root, command, root / "logs" / f"terminal-agent-{name}.out", root / "logs" / f"terminal-agent-{name}.err")
-    doc = {"pid": proc.pid, "port": port, "started": stamp.isoformat()}
+    pid = detach.spawn_detached(command, root, root / "logs" / f"terminal-agent-{name}.out", root / "logs" / f"terminal-agent-{name}.err")
+    doc = {"pid": pid, "port": port, "started": stamp.isoformat()}
     try:
         _write_pid_file(root, doc)
     except OSError:
-        proc.terminate()  # a running dashboard that nothing can stop later is worse than none
+        try:
+            _terminate(pid)  # a running dashboard that nothing can stop later is worse than none
+        except (OSError, subprocess.SubprocessError):
+            pass
         raise
     return ok(doc)
 

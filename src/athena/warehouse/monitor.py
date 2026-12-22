@@ -65,6 +65,13 @@ def assess_build(status: dict[str, Any] | None, now: datetime) -> tuple[str, str
     """(level, one line) for the nightly build: ok, warn (a step failed), bad (no recent build), none (never run)."""
     if status is None:
         return NONE, "no build status found: the nightly build has not run"
+    if status.get("finished") is False:  # a build that is running, or that was killed: the record written after each step says how far it got
+        began = _parse(status.get("started_at", ""))
+        hours = (now - began).total_seconds() / 3600 if began else float("inf")
+        where = status.get("in_progress") or "between steps"
+        if hours > STALE_BUILD_HOURS:
+            return BAD, f"the build that started {hours:.0f} hours ago never finished (it was in {where}; prices to {status.get('last_loaded_day')})"
+        return WARN, f"a build started {hours:.1f} h ago has not finished (in {where}; prices to {status.get('last_loaded_day')}); a killed run stops here"
     finished = _parse(status.get("finished_at", ""))
     age_hours = (now - finished).total_seconds() / 3600 if finished else float("inf")
     if age_hours > STALE_BUILD_HOURS:
@@ -72,6 +79,9 @@ def assess_build(status: dict[str, Any] | None, now: datetime) -> tuple[str, str
     failed = [s["name"] for s in status.get("steps", []) if not s["ok"]]
     if failed:
         return WARN, f"build finished {age_hours:.1f} h ago with problems in: {', '.join(failed)} (see .athena/reports/build_latest.md)"
+    left = [s["name"] for s in status.get("steps", []) if s.get("detail") == "skipped: time budget" or (isinstance(s.get("detail"), dict) and s["detail"].get("reason") == "time budget")]
+    if left:  # not a failure (the exit code stays 0), but the data those steps refresh is not fresh: the next run picks it up
+        return WARN, f"build finished {age_hours:.1f} h ago; skipped or stopped for time: {', '.join(left)} (prices to {status.get('last_loaded_day')})"
     return OK, f"build ok, finished {age_hours:.1f} h ago, prices to {status.get('last_loaded_day')}"
 
 

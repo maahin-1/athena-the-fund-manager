@@ -139,6 +139,12 @@ pub enum HelperOp {
     ChatSettingsSet,
     ModelsSettingsSave,
     SetupStatus,
+    /// The jobs panel's view: every job's switch, gap and last run.
+    JobsView,
+    /// A switch or a gap changed through the one writer of the jobs file.
+    JobsSet,
+    /// A job started now, in the background.
+    JobsRun,
 }
 
 impl HelperOp {
@@ -146,11 +152,13 @@ impl HelperOp {
     pub fn idempotent(self) -> bool {
         match self {
             // the portfolio reads the funds and the holdings and logs in to the broker at most once per call; it places and changes nothing
-            HelperOp::Page | HelperOp::Valuation | HelperOp::ChartBars | HelperOp::FlowBoard | HelperOp::Portfolio | HelperOp::ModelsStatus | HelperOp::ChatHistory | HelperOp::ChatSettingsGet | HelperOp::SetupStatus => true,
+            HelperOp::Page | HelperOp::Valuation | HelperOp::ChartBars | HelperOp::FlowBoard | HelperOp::Portfolio | HelperOp::ModelsStatus | HelperOp::ChatHistory | HelperOp::ChatSettingsGet | HelperOp::SetupStatus | HelperOp::JobsView => true,
             // another request may have changed the store since: repeating a store or a delete could undo it
             HelperOp::ModelsKeySet | HelperOp::ModelsKeyDelete => false,
             // clearing deletes whatever is there by then, so a repeat could delete a turn that began since; a setting that may have been changed since is not set again
             HelperOp::ChatClear | HelperOp::ChatSettingsSet | HelperOp::ModelsSettingsSave => false,
+            // a switch that may have been changed since is not set again, and a job that may have been started is never started a second time by a retry
+            HelperOp::JobsSet | HelperOp::JobsRun => false,
         }
     }
 
@@ -171,6 +179,9 @@ impl HelperOp {
             HelperOp::ChatSettingsSet => "chat_settings_set",
             HelperOp::ModelsSettingsSave => "models_settings_save",
             HelperOp::SetupStatus => "setup_status",
+            HelperOp::JobsView => "jobs_view",
+            HelperOp::JobsSet => "jobs_set",
+            HelperOp::JobsRun => "jobs_run",
         }
     }
 }
@@ -433,6 +444,11 @@ for line in sys.stdin:
             [HelperOp::ChatHistory, HelperOp::ChatClear, HelperOp::ChatSettingsGet, HelperOp::ChatSettingsSet, HelperOp::ModelsSettingsSave, HelperOp::SetupStatus].map(HelperOp::kind),
             ["chat_history", "chat_clear", "chat_settings_get", "chat_settings_set", "models_settings_save", "setup_status"]
         );
+        assert_eq!(HelperOp::JobsView.idempotent(), true, "the view only reads");
+        for op in [HelperOp::JobsSet, HelperOp::JobsRun] {
+            assert_eq!(op.idempotent(), false, "{op:?} changes something or starts a job");
+        }
+        assert_eq!([HelperOp::JobsView, HelperOp::JobsSet, HelperOp::JobsRun].map(HelperOp::kind), ["jobs_view", "jobs_set", "jobs_run"]);
         assert_eq!(HelperOp::Portfolio.kind(), "portfolio");
         assert_eq!([HelperOp::ModelsStatus, HelperOp::ModelsKeySet, HelperOp::ModelsKeyDelete].map(HelperOp::kind), ["models_status", "models_key_set", "models_key_delete"]);
     }

@@ -57,3 +57,13 @@ def test_every_tool_that_changes_state_or_calls_a_model_is_confirm_or_hidden_exc
         if (not tool.read_only or tool.calls_model) and policy.RULES[name].policy is Policy.RUN
     }
     assert loose == set(RUNS_WITHOUT_A_CLICK)
+
+
+def test_switches_and_run_now_need_a_click_and_the_schedule_is_never_offered():
+    for name in ("jobs_on", "jobs_off", "jobs_every", "jobs_run"):
+        assert needs_confirm(name, {"name": "prices"}) and is_offered(name, False), name
+    assert not needs_confirm("jobs_list", {}) and is_offered("jobs_list", False)
+    for broker_tools in (False, True):
+        assert not is_offered("jobs_schedule", broker_tools) and "jobs_schedule" not in names(offered(broker_tools))
+    assert RULES["jobs_schedule"].policy is Policy.HIDDEN
+    assert set(RUNS_WITHOUT_A_CLICK) == {"verdict", "trade_preview"}  # unchanged: no new tool runs without a click

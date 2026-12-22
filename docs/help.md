@@ -22,3 +22,8 @@
 - **Coding agent.** Tick the warning box to switch one on or to check it. Check sends one prompt on your own subscription or account and uses some of its allowance.
 - **Judge.** Asks for a judge from another model family than the analysts, when one is set up.
 - **Broker tools.** Off by default. When on, the chat can read your funds, holdings and orders, and they go to the model provider you chose. For that, OpenRouter's free models and NVIDIA's free catalogue are left out unless you also allow free models.
+
+**Background data jobs.** The Jobs panel (add it from the panel list) shows each data job: its switch, the hours it waits after a good run, how its last run went, when the next one is and the last error. A job runs only while something runs the jobs: the dashboard when it was started with its jobs, or the optional schedule. These jobs use the network, and some call a model.
+- **Switch and gap.** Click on or off to switch a job, or type the hours (0.25 to 744) and press Enter. The supervisor reads the change at its next step; a run that is going is not stopped.
+- **Run now.** Starts the job at once in the background, also when it is switched off (it asks first). It is refused, naming what holds the lock, while the job or something it needs is running. If the answer is lost the panel says the job may have started: look at the table before trying again.
+- **Schedule.** Off unless you ask. `athena jobs schedule on` registers a task of your operating system that runs the due jobs at 08:00 and 20:30 while the dashboard is closed, and `athena jobs schedule off` removes it.
