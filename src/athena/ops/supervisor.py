@@ -347,6 +347,9 @@ def _clip(text: str) -> str:
     return text[:ERROR_CHARS]
 
 
+clip = _clip  # the public name: text about a job (or a command) that leaves this process is redacted and cut with this
+
+
 def _last_line(path: Path, offset: int = 0) -> str:
     """The last non-empty line a run printed: the end of the log (at most `TAIL_BYTES`) after `offset`, where the run began. Undecodable bytes are replaced, never raised."""
     try:

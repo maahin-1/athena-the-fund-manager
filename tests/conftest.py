@@ -104,12 +104,12 @@ def _tests_never_use_the_owners_lists_folder(monkeypatch):
 @pytest.fixture(autouse=True)
 def _tests_never_touch_the_owners_jobs_files():
     """The data jobs keep their switches in ``.athena/jobs.json``, their schedule in ``.athena/supervisor.json`` and their locks under ``.athena/locks``.
-    In every test a write to any of those in the project's own folder fails, so a test that forgot a temporary path fails instead of changing the
+    In every test a call of ``schedule._run`` (the one place ``schtasks`` and ``crontab`` are run) fails unless the test fakes it, and a write to any of those in the project's own folder fails, so a test that forgot a temporary path fails instead of changing the
     owner's jobs; temporary paths work as usual. Callers reach the writers through the module (``filelock.locked``, ``filelock.write_json_atomic``), so every call is seen here,
     and every lock file path (take, release, read, clear) goes through ``jobs._lock_path``. The guard has its own patcher, so a test's ``monkeypatch.undo()`` cannot remove it."""
     from pathlib import Path
 
-    from athena.ops import filelock, jobs
+    from athena.ops import filelock, jobs, schedule
 
     root = Path(__file__).resolve().parents[1] / ".athena"
     files = {root / "jobs.json", root / "supervisor.json", root / "checks.json"}
@@ -138,7 +138,11 @@ def _tests_never_touch_the_owners_jobs_files():
         assert not owners(path), "a test tried to use a lock in the owner's locks folder"
         return path
 
+    def no_schtasks(argv, input=None):  # noqa: A002
+        raise AssertionError(f"a test reached the operating system's scheduler ({argv[0]}); fake athena.ops.schedule._run")
+
     patcher = pytest.MonkeyPatch()
+    patcher.setattr(schedule, "_run", no_schtasks)
     patcher.setattr(filelock, "locked", guarded_locked)
     patcher.setattr(filelock, "write_json_atomic", guarded_atomic)
     patcher.setattr(jobs, "_write", guarded_write)
