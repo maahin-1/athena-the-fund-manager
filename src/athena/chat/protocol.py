@@ -30,6 +30,8 @@ SAY_CHARS = 200
 _BANNER_CHARS = 200
 _FENCE = re.compile(r"```(?:json)?[ \t]*\n(.*)\n[ \t]*```", re.DOTALL | re.IGNORECASE)
 _CUT = " ...[cut: the rest is not shown]"
+STALE_FAILURE = "(an earlier failure; the data may be there now: call the tool again if you need it)"
+STALE_REPLY = "this reply was made from a failed tool result"
 
 
 @dataclass(frozen=True)
@@ -117,6 +119,11 @@ Answer with exactly one JSON object and nothing else, in one of these two forms:
 One tool at a time; its result comes back to you in the next turn. Some tools first show the user a card and run only
 after a click. You cannot place an order yourself.
 
+A failure marked as earlier may be out of date: the data may be there now, so call the tool again before you say it is
+missing. For the price of one or a few stocks call quote. Do not call screen for the whole market: call screen with symbols,
+or with sort and limit, and only ask for the rows you need. A tool you already called in this conversation is answered
+again from a saved copy while the data has not changed, so asking again is cheap.
+
 The tools:
 """
 
@@ -130,7 +137,9 @@ def _cut(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit] + _CUT
 
 
-def _line(entry: Entry) -> str:
+def _line(entry: Entry, stale: bool = False, from_failures: bool = False) -> str:
+    """One turn. ``stale``: a tool failure from before the user's last message, shown without its text. ``from_failures``: a
+    reply that was made from a failed tool result."""
     turn: dict[str, Any] = {"from": entry.role}
     if entry.tool:
         turn["tool"] = entry.tool
@@ -138,14 +147,41 @@ def _line(entry: Entry) -> str:
         turn["args"] = entry.args
     if entry.ok is not None:
         turn["ok"] = entry.ok
-    turn["text"] = _cut(redact(entry.text), RESULT_CHARS if entry.role == "tool" else MESSAGE_CHARS)
+    if from_failures:
+        turn["note"] = STALE_REPLY
+    if stale:
+        turn["text"] = STALE_FAILURE
+    else:
+        turn["text"] = _cut(redact(entry.text), RESULT_CHARS if entry.role == "tool" else MESSAGE_CHARS)
     return json.dumps(turn, ensure_ascii=False, default=str)
 
 
+def _earlier_failures(entries: Sequence[Entry], asked: int | None) -> tuple[set[int], set[int]]:
+    """The tool failures, and the replies made from one, that come before the user's last message (``asked``)."""
+    failures: set[int] = set()
+    replies: set[int] = set()
+    if asked is None:
+        return failures, replies
+    last_tool_failed = False  # the latest tool answer of the turn being walked
+    for n in range(asked):
+        entry = entries[n]
+        if entry.role == "user":
+            last_tool_failed = False
+        elif entry.role == "tool":
+            last_tool_failed = entry.ok is False
+            if last_tool_failed:
+                failures.add(n)
+        elif entry.role == "assistant" and last_tool_failed:
+            replies.add(n)
+    return failures, replies
+
+
 def build_user(entries: Sequence[Entry]) -> str:
-    """Today's conversation, the oldest turns left out first; the user's last message is always kept."""
-    lines = [_line(entry) for entry in entries]
+    """Today's conversation, the oldest turns left out first; the user's last message is always kept. A tool failure from
+    before that message is sent as a stale note, not its error text, and a reply made from one carries a note."""
     asked = next((n for n in reversed(range(len(entries))) if entries[n].role == "user"), None)
+    failures, replies = _earlier_failures(entries, asked)
+    lines = [_line(entry, n in failures, n in replies) for n, entry in enumerate(entries)]
     kept = set() if asked is None else {asked}
     used = sum(len(lines[n]) + 1 for n in kept)
     for n in reversed(range(len(lines))):

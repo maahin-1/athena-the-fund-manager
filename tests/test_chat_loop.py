@@ -62,10 +62,11 @@ class Chat:
         self.root = root
         self.events: list[dict] = []
         self.results: list[loop.TurnResult] = []
+        self.cache = None
 
     def options(self, llm, call, broker_tools):
         return {"llm": llm, "call": call, "settings": ChatSettings(broker_tools=broker_tools), "root": self.root,
-                "emit": self.events.append, "now": lambda: NOW}
+                "emit": self.events.append, "now": lambda: NOW, "cache": self.cache}
 
     def send(self, text, llm, call=None, broker_tools=False):
         call = FakeCall() if call is None else call
@@ -729,3 +730,59 @@ def test_a_jobs_card_names_the_job(chat):
     for tool, title in titles.items():
         args = {"name": "prices", "hours": 24.0} if tool == "jobs_every" else {"name": "prices"}
         assert chat.send("go", FakeLLM(say(tool, **args)), FakeCall()).card.title == title
+
+
+@pytest.fixture
+def cache(chat, tmp_path, monkeypatch):
+    """A tool cache over tmp stores, so a read tool's answer is kept."""
+    from athena.chat import toolcache
+
+    for name in ("warehouse", "fundamentals", "reference"):
+        store = tmp_path / f"{name}.db"
+        store.write_text("data", encoding="utf-8")
+        monkeypatch.setitem(toolcache.SOURCES, name, lambda store=store: store)
+    chat.cache = toolcache.ToolCache(tmp_path / "cache" / toolcache.FILE_NAME)
+    return chat.cache
+
+
+def test_a_repeated_read_call_in_one_turn_runs_once_with_a_cache(chat, cache):
+    llm = FakeLLM(say("quote", symbols=["SBIN"]), say("quote", symbols=["SBIN"]), reply("done"))
+    call = FakeCall()
+
+    chat.send("price?", llm, call)
+
+    tool_entries = [e for e in chat.entries() if e.role == "tool"]
+    assert len(call.made) == 1 and len(tool_entries) == 2
+    assert '"cached": true' in tool_entries[1].text and "cached" not in tool_entries[0].text
+
+
+def test_without_a_cache_every_call_runs(chat):
+    llm = FakeLLM(say("quote", symbols=["SBIN"]), say("quote", symbols=["SBIN"]), reply("done"))
+    call = FakeCall()
+
+    chat.send("price?", llm, call)
+
+    assert len(call.made) == 2 and len([e for e in chat.entries() if e.role == "tool"]) == 2
+
+
+def _market(count):
+    return {"ok": True, "data": [{"symbol": f"ROWSYM{n:04d}", "name": "Some Company Limited", "close": 123.45} for n in range(count)], "as_of": "x"}
+
+
+def test_a_whole_market_screen_reaches_the_model_as_a_count_and_a_hint(chat):
+    llm = FakeLLM(say("screen"), reply("done"))
+
+    chat.send("everything", llm, FakeCall(screen=_market(300)))
+
+    prompt = llm.sent[1][1]
+    assert loop.SCREEN_TOO_LONG in prompt and "ROWSYM" not in prompt
+    assert '\\"rows\\": 300' in prompt  # the count, inside the tool turn's JSON text
+
+
+def test_a_filtered_screen_reaches_the_model_whole(chat):
+    llm = FakeLLM(say("screen", symbols=["ROWSYM0000"]), reply("done"))
+
+    chat.send("one", llm, FakeCall(screen=_market(5)))
+
+    prompt = llm.sent[1][1]
+    assert "ROWSYM0000" in prompt and "ROWSYM0004" in prompt and loop.SCREEN_TOO_LONG not in prompt

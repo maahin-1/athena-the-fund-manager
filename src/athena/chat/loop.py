@@ -19,6 +19,7 @@ from athena.agent import paths, schema, t_backtest, t_trade, tools
 from athena.agent.envelope import dumps, fail
 from athena.chat import history, policy, protocol
 from athena.chat.history import CHAT_DIR, ChatSettings, Entry, Pending
+from athena.chat.toolcache import ToolCache, cached_call
 from athena.contracts import AthenaError
 from athena.llm.agent_client import AGENTS
 from athena.llm.budget import BUDGET_PATH, USAGE_PATH, BudgetExceeded, BudgetUnavailable, Meter
@@ -35,6 +36,7 @@ STEP_LIMIT = f"I stopped at the step limit ({protocol.MAX_STEPS} steps) before f
 NO_CARD = "That card is no longer waiting: it has run, was dismissed or has expired. Ask again."
 EMPTY = "The model gave an empty answer."
 TOKEN_KEPT = "token kept for the confirm card"
+SCREEN_TOO_LONG = "the whole market is too long to show; call screen with symbols, or with sort and limit, or call quote"
 _LINE_CHARS = 500
 _NAME_CHARS = 60
 _SAVE_LINE_CHARS = 30_000  # a card that saves a strategy shows it whole (a tree is at most 20,000 bytes), not cut at a line's usual length
@@ -109,8 +111,9 @@ def chat_llm(settings: ChatSettings) -> ChatClient:
 
 class _Turn:
     def __init__(self, llm: ChatClient, call: Callable[[str, dict], dict], settings: ChatSettings, root: Path, emit: Emit,
-                 now: Callable[[], datetime]):
+                 now: Callable[[], datetime], cache: ToolCache | None = None):
         self.llm, self.call, self.settings, self.root, self.emit, self.now = llm, call, settings, root, emit, now
+        self.cache = cache
         entries = history.today(root, now())[0]
         if settings.broker_tools:
             self.entries = entries
@@ -173,6 +176,8 @@ class _Turn:
             result = _research_for_the_model(result)
         elif name == "backtest":
             result = _backtest_for_the_model(result)
+        elif name == "screen":
+            result = _screen_for_the_model(result)
         text = dumps(result)
         if secret:
             text = text.replace(secret, TOKEN_KEPT)
@@ -238,7 +243,7 @@ class _Turn:
                 if card is not None:
                     return card
             else:
-                self.record(name, args, self.call(name, args))
+                self.record(name, args, cached_call(self.cache, self.call, name, args)[0])
         return self.done(done + STEP_LIMIT, "steps")
 
 
@@ -290,6 +295,17 @@ def _research_for_the_model(result: dict) -> dict:
     return {**result, "data": parts}
 
 
+def _screen_for_the_model(result: dict) -> dict:
+    """A screen answer that fits is shown whole. One that does not (the whole market) is a row count and a hint, since a cut list
+    of rows would look like the whole answer."""
+    data = result.get("data")
+    if result.get("ok") is not True or len(dumps(result)) <= protocol.RESULT_CHARS:
+        return result
+    rows = data if isinstance(data, list) else data.get("rows") if isinstance(data, dict) else None
+    count = len(rows) if isinstance(rows, list) else 0
+    return {**result, "data": {"rows": count, "left_out": SCREEN_TOO_LONG}}
+
+
 def _backtest_for_the_model(result: dict) -> dict:
     """What a backtest says that fits what the history keeps: who ran and who did not, the comparison table and each symbol's window and
     notes. The per-rule panels, the trades and the long text are left out, so that the symbols not run (the last thing the answer
@@ -337,18 +353,19 @@ def _argument_lines(args: dict) -> list[str]:
 
 
 def run_message(text: str, *, llm: ChatClient, call: Callable[[str, dict], dict] = tools.call, settings: ChatSettings,
-                root: Path = CHAT_DIR, emit: Emit, now: Callable[[], datetime]) -> TurnResult:
+                root: Path = CHAT_DIR, emit: Emit, now: Callable[[], datetime], cache: ToolCache | None = None) -> TurnResult:
     """One message from the user."""
-    turn = _Turn(llm, call, settings, root, emit, now)
+    turn = _Turn(llm, call, settings, root, emit, now, cache)
     turn.add("user", tools.redact(text.strip())[:protocol.MESSAGE_CHARS])
     return turn.run(protocol.MAX_STEPS)
 
 
 def run_confirmed(action_id: str, decision: Literal["run", "dismiss"], *, llm: ChatClient,
                   call: Callable[[str, dict], dict] = tools.call, settings: ChatSettings, root: Path = CHAT_DIR, emit: Emit,
-                  now: Callable[[], datetime]) -> TurnResult:
-    """The user's click on a card. Only ``"run"`` runs anything; a dismissal calls no model."""
-    turn = _Turn(llm, call, settings, root, emit, now)
+                  now: Callable[[], datetime], cache: ToolCache | None = None) -> TurnResult:
+    """The user's click on a card. Only ``"run"`` runs anything; a dismissal calls no model. The card's own tool is never
+    read from the cache (a tool that needs a click is not cacheable); the cache serves the reads of the steps after it."""
+    turn = _Turn(llm, call, settings, root, emit, now, cache)
     card = history.take_pending(action_id, root, now())
     if card is None:
         return turn.done(NO_CARD, "expired")
