@@ -65,6 +65,7 @@ def test_price_questions_match(message, name):
 
 @pytest.mark.parametrize("message", [
     "should I buy bajaj auto", "price of bajaj auto and its pe", "compare tcs and infy prices", "what is the price of " + "x" * 80, "price", "",
+    "price of tcs 2020", "tcs target price", "fair price of tcs", "intrinsic price of infy", "price of tcs 2020 03",
 ])
 def test_other_messages_do_not_match(message):
     assert fast.match(message) is None

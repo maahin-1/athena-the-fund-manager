@@ -649,6 +649,46 @@ def test_resolve_symbol_takes_a_unique_name(world):
     assert resolve_symbol("State Bank of India") == "SBIN"
 
 
+def test_resolve_symbol_takes_an_exact_unique_name_with_relatives(world):
+    from athena.agent.t_research import resolve_symbol
+
+    world.universe = [
+        {"symbol": "BAJAJ-AUTO", "kind": "stock", "name": "Bajaj Auto Limited", "isin": "INE917I01010"},
+        {"symbol": "BAJFINANCE", "kind": "stock", "name": "Bajaj Finance Limited", "isin": "INE296A01024"},
+        {"symbol": "BAJAJFINSV", "kind": "stock", "name": "Bajaj Finserv Limited", "isin": "INE918I01026"},
+        {"symbol": "BAJAJST", "kind": "stock", "name": "Bajaj Steel Industries Limited", "isin": "INE704C01027"},
+        {"symbol": "HDFCBANK", "kind": "stock", "name": "HDFC Bank Limited", "isin": "INE040A01034"},
+        {"symbol": "HDFCLIFE", "kind": "stock", "name": "HDFC Life Insurance Company Limited", "isin": "INE795G01014"},
+        {"symbol": "ICICIBANK", "kind": "stock", "name": "ICICI Bank Limited", "isin": "INE090A01021"},
+    ]
+    assert resolve_symbol("bajaj auto") == "BAJAJ-AUTO"
+    assert resolve_symbol("Bajaj Auto Limited") == "BAJAJ-AUTO"
+    assert resolve_symbol("hdfc bank") == "HDFCBANK"
+    assert resolve_symbol("bajaj-auto") == "BAJAJ-AUTO" and resolve_symbol("INE040A01034") == "HDFCBANK"
+
+
+def test_resolve_symbol_does_not_settle_a_partial_or_fuzzy_name(world):
+    from athena.agent.t_research import resolve_symbol
+
+    world.universe = [
+        {"symbol": "BAJAJ-AUTO", "kind": "stock", "name": "Bajaj Auto Limited", "isin": "INE917I01010"},
+        {"symbol": "BAJFINANCE", "kind": "stock", "name": "Bajaj Finance Limited", "isin": "INE296A01024"},
+        {"symbol": "HDFCBANK", "kind": "stock", "name": "HDFC Bank Limited", "isin": "INE040A01034"},
+    ]
+    assert resolve_symbol("bajaj") is None
+    assert resolve_symbol("hdfc bnk") is None  # a typo of one name is a fuzzy match: the person is asked
+    assert resolve_symbol("hdfc") is None
+
+
+def test_search_still_lists_the_relatives_of_an_exact_name(world):
+    world.universe = [
+        {"symbol": "BAJAJ-AUTO", "kind": "stock", "name": "Bajaj Auto Limited", "isin": "INE917I01010"},
+        {"symbol": "BAJFINANCE", "kind": "stock", "name": "Bajaj Finance Limited", "isin": "INE296A01024"},
+    ]
+    got = tools.call("search", {"text": "bajaj auto"})
+    assert [row["symbol"] for row in got["data"]] == ["BAJAJ-AUTO", "BAJFINANCE"]
+
+
 def test_resolve_symbol_gives_none_for_an_ambiguous_name(world):
     from athena.agent.t_research import resolve_symbol
 

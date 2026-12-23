@@ -20,6 +20,7 @@ _WORDS = frozenset((  # a word in the name text means the message is not just a 
     "what", "whats", "what's", "is", "are", "the", "a", "an", "of", "for", "price", "prices", "quote", "ltp", "stock", "share", "shares",
     "current", "latest", "live", "last", "today", "todays", "and", "or", "vs", "versus", "its", "it", "with", "pe", "pb", "should", "i", "we",
     "buy", "sell", "hold", "compare", "tell", "me", "show", "give", "how", "much", "does", "do", "cost", "now", "please", "about", "on", "in",
+    "target", "fair", "intrinsic",  # a target or fair price is a valuation, not a quote
 ))
 _ASK = (
     r"(?:(?:what(?:'s|s| is| are)|tell me|show me|give me|get me)\s+)?(?:the\s+)?(?:(?:current|latest|live|last|today'?s)\s+)?"
@@ -47,7 +48,7 @@ def match(message: str) -> str | None:
         name = found.group("n").strip()
         tokens = name.split()
         if (1 <= len(tokens) <= _NAME_TOKENS and len(name) <= _NAME_CHARS and all(_TOKEN.fullmatch(token) for token in tokens)
-                and not any(token.lower() in _WORDS for token in tokens)):
+                and not any(token.lower() in _WORDS or token.isdigit() for token in tokens)):  # a bare number is a year: not a name
             return name
         return None  # the question shape was right and the name was not: no other shape fits either
     return None

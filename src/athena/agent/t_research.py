@@ -32,6 +32,7 @@ SEARCH_LIMIT = 10
 SEARCH_TEXT_MAX = 80
 EXCHANGE = "NSE"  # the universe is built from the NSE master lists and price files
 QUOTE_MAX = 20
+EXACT_PATHS = ("exact", "renamed")  # how ``resolve_symbol`` was settled: a ticker, an ISIN, a unique exact name or a listed rename
 SCREEN_SYMBOLS_MAX = 50
 SCREEN_LIMIT_MAX = 100
 QUOTE_FIELDS = ("symbol", "name", "kind", "sector", "close", "data_as_of", "ret_1d", "ret_1m", "ret_1y", "from_52w_high", "from_52w_low")
@@ -337,20 +338,22 @@ def resolve_symbol(text: str) -> str | None:
     with _warehouse() as warehouse:
         universe = warehouse.universe()
     try:
-        found = _resolver(universe).resolve(text.strip())
+        found = _resolver(universe, confirm_related=False).resolve(text.strip())  # relatives do not make an exact name unsure
     except UnknownInstrument:
         return None
-    return None if isinstance(found, Ambiguity) else found.identifier
+    if isinstance(found, Ambiguity) or found.resolution_path not in EXACT_PATHS:  # a fuzzy match is never a settled one
+        return None
+    return found.identifier
 
 
-def _resolver(universe: list[dict]) -> Any:
+def _resolver(universe: list[dict], confirm_related: bool = True) -> Any:
     from athena.resolver import InstrumentIndex, InstrumentResolver, _Entry, normalize_name
 
     entries = [
         _Entry("etf" if row["kind"] == "etf" else "equity", row["symbol"], row["name"] or "", row["isin"] or "", normalize_name(row["name"] or "") or row["symbol"].lower())
         for row in universe
     ]
-    return InstrumentResolver(InstrumentIndex(entries), confirm_related=True)
+    return InstrumentResolver(InstrumentIndex(entries), confirm_related=confirm_related)
 
 
 def _quote(args: dict) -> dict:
