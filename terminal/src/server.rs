@@ -1265,6 +1265,56 @@ async fn models_check_get(State(state): State<AppState>) -> Json<serde_json::Val
     Json(state.models_check.status())
 }
 
+/// The answer to a refused or unavailable Connections operation. `bad` is the status for the helper's own refusal (502 for a read, 400 for something the person asked to be done). An operation that
+/// `changes` something (a sign-in window, a pending sign-in) whose request was sent and not answered says `may_have_run`; the three reasons that mean nothing was sent do not.
+fn connections_fault(fault: crate::models::Fault, bad: StatusCode, changes: bool) -> Response {
+    use crate::models::Fault;
+    match fault {
+        Fault::Refused { error, hint } => (bad, Json(serde_json::json!({"error": error, "hint": hint}))).into_response(),
+        Fault::Store { error, hint } => models_store_fault(error, hint),
+        Fault::Unavailable(reason) => {
+            let may_have_run = changes && !matches!(reason, "queue_full" | "held" | "helper_failed");
+            (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error": "the connections could not be reached now", "reason": reason, "may_have_run": may_have_run}))).into_response()
+        }
+    }
+}
+
+/// Each provider and coding agent with its state, the models usable now and the notes. Nothing of a key or a token is in it.
+async fn connections_get(State(state): State<AppState>) -> Response {
+    match state.models.ask(HelperOp::ConnectionsStatus, Vec::new()).await {
+        Ok(data) => Json(data).into_response(),
+        Err(fault) => connections_fault(fault, StatusCode::BAD_GATEWAY, false),
+    }
+}
+
+/// The brokers and the names of the settings each needs, with whether each is set (never a value).
+async fn broker_guide_get(State(state): State<AppState>) -> Response {
+    match state.models.ask(HelperOp::BrokerGuide, Vec::new()).await {
+        Ok(data) => Json(data).into_response(),
+        Err(fault) => connections_fault(fault, StatusCode::BAD_GATEWAY, false),
+    }
+}
+
+/// Open a coding agent's own sign-in in its own window. The name is checked here against the fixed list before anything else; one window per agent per 30 s.
+async fn agent_login_post(State(state): State<AppState>, Path(name): Path<String>) -> Response {
+    if !crate::models::agent_ok(&name) {
+        return chat_error(StatusCode::BAD_REQUEST, "unknown agent");
+    }
+    if !state.models.login_gate().try_start(&name, std::time::Instant::now()) {
+        return chat_error(StatusCode::TOO_MANY_REQUESTS, "a sign-in window was opened for this agent less than 30 seconds ago");
+    }
+    match state.models.ask(HelperOp::AgentLogin, vec![name.clone()]).await {
+        Ok(data) => Json(data).into_response(),
+        Err(fault) => {
+            // the helper said no and opened nothing: the window is given back, so the person can try again after doing what it said
+            if matches!(fault, crate::models::Fault::Refused { .. }) {
+                state.models.login_gate().forget(&name);
+            }
+            connections_fault(fault, StatusCode::BAD_REQUEST, true)
+        }
+    }
+}
+
 async fn api_setup(State(state): State<AppState>) -> Response {
     match state.models.ask(HelperOp::SetupStatus, Vec::new()).await {
         Ok(data) => Json(data).into_response(),
@@ -1449,6 +1499,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/models/keys/:provider", axum::routing::put(models_key_put).delete(models_key_delete).layer(axum::extract::DefaultBodyLimit::max(KEY_BODY_MAX)))
         .route("/api/models/settings", axum::routing::put(models_settings_put).layer(axum::extract::DefaultBodyLimit::max(SETTINGS_BODY_MAX)))
         .route("/api/models/check", get(models_check_get).post(models_check_post).layer(axum::extract::DefaultBodyLimit::max(SETTINGS_BODY_MAX)))
+        .route("/api/connections", get(connections_get))
+        .route("/api/brokers/guide", get(broker_guide_get))
+        .route("/api/models/agents/:name/login", axum::routing::post(agent_login_post).layer(axum::extract::DefaultBodyLimit::max(1024)))
         .route("/api/setup", get(api_setup))
         .route("/api/jobs/table", get(jobs_table).put(jobs_table_put))
         .route("/api/jobs/:name", axum::routing::put(jobs_put).layer(axum::extract::DefaultBodyLimit::max(SETTINGS_BODY_MAX)))
@@ -2831,6 +2884,9 @@ for line in sys.stdin:
         ("/api/models/keys/:provider", "/api/models/keys/openai", false),
         ("/api/models/settings", "/api/models/settings", false),
         ("/api/models/check", "/api/models/check", false),
+        ("/api/connections", "/api/connections", false),
+        ("/api/brokers/guide", "/api/brokers/guide", false),
+        ("/api/models/agents/:name/login", "/api/models/agents/codex/login", false),
         ("/api/setup", "/api/setup", false),
         ("/api/jobs/table", "/api/jobs/table", false),
         ("/api/jobs/:name", "/api/jobs/prices", false),
@@ -3456,6 +3512,121 @@ for line in sys.stdin:
             assert_eq!(r.status(), 403, "{method} {path}");
         }
         assert_eq!(asked.lock().unwrap().len(), 0);
+        stop.cancel();
+    }
+
+    // ---- Connections: the status, the broker guide and a coding agent's sign-in ----
+
+    fn connection_ops(op: HelperOp) -> HelperResult {
+        envelope(match op {
+            HelperOp::ConnectionsStatus => r#"{"ok":true,"data":{"providers":[{"name":"openrouter","state":"needs_key"}],"agents":[],"others":[],"notes":[],"warning":"w","chat_model":null,"settings_problem":null}}"#,
+            HelperOp::BrokerGuide => r#"{"ok":true,"data":{"configured":null,"mode":"paper","brokers":[],"steps":["1. x"]}}"#,
+            _ => r#"{"ok":true,"data":{"agent":"claude-code","started":true,"next":"Finish signing in in the window that opened, then press Check."}}"#,
+        })
+    }
+
+    const CONNECTION_ROUTES: [(Method, &str); 3] = [
+        (Method::GET, "/api/connections"),
+        (Method::GET, "/api/brokers/guide"),
+        (Method::POST, "/api/models/agents/claude-code/login"),
+    ];
+
+    #[tokio::test]
+    async fn connection_routes_need_the_launch_token() {
+        let (port, _state, stop, asked) = start_models(connection_ops).await;
+        let plain = reqwest::Client::new();
+        for (method, path) in CONNECTION_ROUTES {
+            let none = plain.request(method.clone(), format!("http://127.0.0.1:{port}{path}")).send().await.unwrap();
+            assert_eq!(none.status(), 403, "{method} {path}");
+            assert_eq!(none.json::<serde_json::Value>().await.unwrap()["code"], "token", "{method} {path}");
+            let wrong = plain.request(method.clone(), format!("http://127.0.0.1:{port}{path}")).header(TOKEN_HEADER, "f".repeat(64)).send().await.unwrap();
+            assert_eq!(wrong.status(), 403, "{method} {path}");
+            let foreign = client().request(method.clone(), format!("http://127.0.0.1:{port}{path}")).header("Origin", "http://evil.test").send().await.unwrap();
+            assert_eq!(foreign.status(), 403, "{method} {path}");
+        }
+        assert_eq!(asked.lock().unwrap().len(), 0, "the helper was not asked");
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_for_an_unknown_agent_never_reaches_the_helper() {
+        let (port, _state, stop, asked) = start_models(connection_ops).await;
+        for name in ["claude", "--help", "a;b", "Claude-Code", "claude-code%20", "claude-code%2F..", "x".repeat(300).as_str()] {
+            let r = page_request(port, Method::POST, &format!("/api/models/agents/{name}/login")).send().await.unwrap();
+            assert_eq!(r.status(), 400, "{name}");
+            let text = r.text().await.unwrap();
+            assert!(serde_json::from_str::<serde_json::Value>(&text).unwrap()["error"].is_string(), "{text}");
+            assert!(!text.contains("xxxx"), "the name is not echoed: {text}");
+        }
+        assert_eq!(asked.lock().unwrap().len(), 0, "refused before the helper");
+        // a name the helper has not been asked about leaves the window of the real agent alone
+        let r = page_request(port, Method::POST, "/api/models/agents/claude-code/login").send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_second_sign_in_within_thirty_seconds_is_429() {
+        let (port, _state, stop, asked) = start_models(connection_ops).await;
+        let first = page_request(port, Method::POST, "/api/models/agents/claude-code/login").send().await.unwrap();
+        assert_eq!(first.status(), 200);
+        assert_eq!(first.json::<serde_json::Value>().await.unwrap()["started"], true);
+        let second = page_request(port, Method::POST, "/api/models/agents/claude-code/login").send().await.unwrap();
+        assert_eq!(second.status(), 429);
+        assert_eq!(second.json::<serde_json::Value>().await.unwrap(), serde_json::json!({"error": "a sign-in window was opened for this agent less than 30 seconds ago"}));
+        assert_eq!(*asked.lock().unwrap(), vec![(HelperOp::AgentLogin, vec!["claude-code".to_string()])], "the helper was asked once");
+        // another agent has its own window (the helper decides whether it can sign in)
+        let other = page_request(port, Method::POST, "/api/models/agents/codex/login").send().await.unwrap();
+        assert_eq!(other.status(), 200);
+        assert_eq!(asked.lock().unwrap().len(), 2);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_the_helper_refused_is_a_400_with_its_words_and_may_be_tried_again() {
+        let (port, _state, stop, asked) = start_models(|_| envelope(r#"{"ok":false,"error":"claude was not found","hint":"Install Claude Code"}"#)).await;
+        for _ in 0..2 {
+            let r = page_request(port, Method::POST, "/api/models/agents/claude-code/login").send().await.unwrap();
+            assert_eq!(r.status(), 400);
+            assert_eq!(r.json::<serde_json::Value>().await.unwrap(), serde_json::json!({"error": "claude was not found", "hint": "Install Claude Code"}));
+        }
+        assert_eq!(asked.lock().unwrap().len(), 2, "nothing was opened, so the window was given back");
+        stop.cancel();
+        // a request that was sent and not answered may have opened the window: it stays held, and the answer says so
+        let (port, _state, stop, asked) = start_models(|_| HelperResult::Expired { job: 1 }).await;
+        let r = page_request(port, Method::POST, "/api/models/agents/claude-code/login").send().await.unwrap();
+        assert_eq!(r.status(), 503);
+        assert_eq!(r.json::<serde_json::Value>().await.unwrap()["may_have_run"], true);
+        assert_eq!(page_request(port, Method::POST, "/api/models/agents/claude-code/login").send().await.unwrap().status(), 429);
+        assert_eq!(asked.lock().unwrap().len(), 1);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn the_connections_route_returns_the_helper_data() {
+        let (port, _state, stop, asked) = start_models(connection_ops).await;
+        let r = page_request(port, Method::GET, "/api/connections").send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        let v = r.json::<serde_json::Value>().await.unwrap();
+        assert_eq!((v["providers"][0]["state"].as_str(), v["warning"].as_str(), v["chat_model"].is_null()), (Some("needs_key"), Some("w"), true));
+        let r = page_request(port, Method::GET, "/api/brokers/guide").send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.json::<serde_json::Value>().await.unwrap(), serde_json::json!({"configured": null, "mode": "paper", "brokers": [], "steps": ["1. x"]}));
+        assert_eq!(*asked.lock().unwrap(), vec![(HelperOp::ConnectionsStatus, vec![]), (HelperOp::BrokerGuide, vec![])]);
+        stop.cancel();
+
+        // a busy helper is a 503 that names why; the helper's own refusal is a 502 with its words
+        let (port, _state, stop, _asked) = start_models(|_| HelperResult::Refused(crate::bounded::Refusal::QueueFull { capacity: 8 })).await;
+        for path in ["/api/connections", "/api/brokers/guide"] {
+            let r = page_request(port, Method::GET, path).send().await.unwrap();
+            assert_eq!(r.status(), 503, "{path}");
+            assert_eq!(r.json::<serde_json::Value>().await.unwrap()["reason"], "queue_full", "{path}");
+        }
+        stop.cancel();
+        let (port, _state, stop, _asked) = start_models(|_| envelope(r#"{"ok":false,"error":"no tools","hint":"see docs"}"#)).await;
+        let r = page_request(port, Method::GET, "/api/connections").send().await.unwrap();
+        assert_eq!(r.status(), 502);
+        assert_eq!(r.json::<serde_json::Value>().await.unwrap(), serde_json::json!({"error": "no tools", "hint": "see docs"}));
         stop.cancel();
     }
 
