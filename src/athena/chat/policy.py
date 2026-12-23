@@ -38,6 +38,7 @@ RULES: dict[str, Rule] = {
     "valuation": _RUN,
     "research": _RUN,
     "screen": _RUN,
+    "quote": _RUN,
     "search": _RUN,
     "verdict": Rule(Policy.RUN, confirm_if="fresh"),
     "jobs_on": _CONFIRM,  # each of these changes what the data jobs do, or starts one (network use; some call a model)

@@ -543,3 +543,117 @@ def test_the_command_prints_exactly_one_json_object(world, monkeypatch, capsys):
     assert cli.main(["verdict", "NOTASTOCK"]) == 1
     failed = json.loads(capsys.readouterr().out)
     assert failed["ok"] is False and failed["hint"] == "athena search NOTASTOCK"
+
+
+# ---- quote, screen filters and resolve_symbol ------------------------------------------------------
+
+
+def _market(world: World) -> None:
+    world.screen = [
+        {"symbol": "SBIN", "name": "State Bank of India", "kind": "stock", "sector": "Financials", "close": 812.5, "data_as_of": date(2026, 11, 30),
+         "ret_1d": 0.5, "ret_1m": 2.0, "ret_1y": 20.0, "from_52w_high": -3.0, "from_52w_low": 40.0, "pe": 9.0},
+        {"symbol": "TCS", "name": "Tata Consultancy Services", "kind": "stock", "sector": "IT", "close": 3900.0, "data_as_of": date(2026, 11, 30),
+         "ret_1d": -0.2, "ret_1m": 1.0, "ret_1y": 35.0, "from_52w_high": -8.0, "from_52w_low": 25.0, "pe": 28.0},
+        {"symbol": "INFY", "name": "Infosys", "kind": "stock", "sector": "IT", "close": 1500.0, "data_as_of": date(2026, 11, 29),
+         "ret_1d": 0.1, "ret_1m": -1.0, "ret_1y": None, "from_52w_high": -12.0, "from_52w_low": 18.0, "pe": 24.0},
+        {"symbol": "NIFTYBEES", "name": "Nifty BeES", "kind": "etf", "sector": None, "close": 270.0, "data_as_of": date(2026, 11, 30),
+         "ret_1d": 0.3, "ret_1m": 1.5, "ret_1y": 12.0, "from_52w_high": -1.0, "from_52w_low": 15.0, "pe": None},
+    ]
+
+
+def test_quote_gives_the_close_and_its_day_for_one_symbol(world):
+    _market(world)
+    got = tools.call("quote", {"symbols": ["sbin"]})
+    assert got["ok"] is True
+    data = got["data"]
+    assert data["price_note"] == "last stored daily close from the warehouse, not a live price"
+    assert data["not_found"] == []
+    (row,) = data["rows"]
+    assert tuple(row) == ("symbol", "name", "kind", "sector", "close", "data_as_of", "ret_1d", "ret_1m", "ret_1y", "from_52w_high", "from_52w_low")
+    assert row["symbol"] == "SBIN" and row["close"] == 812.5 and row["data_as_of"] == "2026-11-30"
+    assert "disclaimer" not in got and "disclaimer" not in data
+    assert all(read_only for _, read_only in world.opened)
+
+
+def test_quote_lists_symbols_it_does_not_know(world):
+    _market(world)
+    got = tools.call("quote", {"symbols": ["SBIN", "NOPE", "TCS"]})
+    assert got["ok"] is True
+    assert got["data"]["not_found"] == ["NOPE"]
+    assert [row["symbol"] for row in got["data"]["rows"]] == ["SBIN", "TCS"]
+
+
+def test_quote_with_no_known_symbol_fails_with_a_search_hint(world):
+    _market(world)
+    got = tools.call("quote", {"symbols": ["NOPE"]})
+    assert got["ok"] is False
+    assert got["error"] == "unknown symbol: NOPE"
+    assert "athena search" in got["hint"]
+
+
+def test_quote_refuses_more_than_twenty_symbols(world):
+    _market(world)
+    got = tools.call("quote", {"symbols": [f"AB{n}" for n in range(21)]})
+    assert got["ok"] is False and "20" in got["error"]
+    assert world.opened == []
+    assert tools.call("quote", {"symbols": []})["ok"] is False
+
+
+def test_quote_without_a_warehouse_says_no_data_yet(world):
+    market.DEFAULT_PATH.unlink()
+    got = tools.call("quote", {"symbols": ["SBIN"]})
+    assert got["ok"] is False and got["error"].startswith("no data yet")
+    assert got["hint"] == "python -m athena.warehouse.build"
+
+
+def test_screen_filters_by_symbols(world):
+    _market(world)
+    got = tools.call("screen", {"symbols": ["tcs", "SBIN", "NOPE"]})
+    assert got["ok"] is True
+    assert [row["symbol"] for row in got["data"]] == ["SBIN", "TCS"]  # the warehouse order is kept
+    assert tools.call("screen", {"symbols": [f"AB{n}" for n in range(51)]})["ok"] is False
+
+
+def test_screen_sorts_and_limits(world):
+    _market(world)
+    got = tools.call("screen", {"sort": "ret_1y", "limit": 2})
+    assert [row["symbol"] for row in got["data"]] == ["TCS", "SBIN"]
+    ascending = tools.call("screen", {"sort": "ret_1y", "descending": False})
+    assert [row["symbol"] for row in ascending["data"]] == ["NIFTYBEES", "SBIN", "TCS", "INFY"]  # a row with no figure goes last either way
+    assert tools.call("screen", {"limit": 0})["ok"] is False
+    assert tools.call("screen", {"limit": 101})["ok"] is False
+
+
+def test_screen_refuses_an_unknown_sort_column(world):
+    _market(world)
+    assert tools.call("screen", {"sort": "name"})["ok"] is False
+    assert tools.call("screen", {"sort": "nonsense"})["ok"] is False
+
+
+def test_screen_without_filters_is_unchanged(world):
+    _market(world)
+    assert tools.call("screen", {})["data"] == world.screen
+    assert tools.call("screen", {"descending": True})["data"] == world.screen
+
+
+def test_resolve_symbol_takes_an_exact_ticker(world):
+    from athena.agent.t_research import resolve_symbol
+
+    assert resolve_symbol("sbin") == "SBIN"
+    assert resolve_symbol("NOTHING AT ALL") is None
+
+
+def test_resolve_symbol_takes_a_unique_name(world):
+    from athena.agent.t_research import resolve_symbol
+
+    assert resolve_symbol("State Bank of India") == "SBIN"
+
+
+def test_resolve_symbol_gives_none_for_an_ambiguous_name(world):
+    from athena.agent.t_research import resolve_symbol
+
+    world.universe = [
+        {"symbol": "TATAPOWER", "kind": "stock", "name": "Tata Power Company", "isin": "INE245A01021"},
+        {"symbol": "TATASTEEL", "kind": "stock", "name": "Tata Steel", "isin": "INE081A01020"},
+    ]
+    assert resolve_symbol("Tata") is None

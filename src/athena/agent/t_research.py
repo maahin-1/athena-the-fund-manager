@@ -25,11 +25,18 @@ from athena.fundamentals import store as fundamentals_store
 from athena.reference import store as reference_store
 from athena.valuation import page as valuation_page
 from athena.warehouse import warehouse as market
+from athena.warehouse.screen import SCREEN_COLUMNS
 
 BASES = ("consolidated", "standalone")
 SEARCH_LIMIT = 10
 SEARCH_TEXT_MAX = 80
 EXCHANGE = "NSE"  # the universe is built from the NSE master lists and price files
+QUOTE_MAX = 20
+SCREEN_SYMBOLS_MAX = 50
+SCREEN_LIMIT_MAX = 100
+QUOTE_FIELDS = ("symbol", "name", "kind", "sector", "close", "data_as_of", "ret_1d", "ret_1m", "ret_1y", "from_52w_high", "from_52w_low")
+PRICE_NOTE = "last stored daily close from the warehouse, not a live price"
+SCREEN_SORT_COLUMNS = tuple(name for name, sql_type in SCREEN_COLUMNS.items() if sql_type in ("DOUBLE", "INTEGER"))  # the numeric screen columns
 
 FUNDAMENTALS_FILL = "python -m athena.fundamentals.ingest"
 REFERENCE_FILL = "python -m athena.reference load"
@@ -268,10 +275,93 @@ def _kinds(args: dict) -> list[str] | None:
     return list(kinds)
 
 
+def _symbol_list(args: dict, maximum: int, what: str, required: bool) -> list[str]:
+    """The ``symbols`` argument as clean, distinct tickers in the order given; at most ``maximum`` of them."""
+    raw = args.get("symbols")
+    if raw is None:
+        raw = []
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError(f"symbols must be a list of tickers, got {raw!r}")
+    symbols = list(dict.fromkeys(clean_symbol(item) for item in raw))
+    if required and not symbols:
+        raise ValueError(f"give at least one symbol to {what}")
+    if len(symbols) > maximum:
+        raise ValueError(f"{what} takes at most {maximum} symbols, got {len(symbols)}")
+    return symbols
+
+
 def _screen(args: dict) -> dict:
     kinds = _kinds(args)
+    symbols = _symbol_list(args, SCREEN_SYMBOLS_MAX, "screen", required=False)
+    sort = args.get("sort")
+    if sort is not None and sort not in SCREEN_SORT_COLUMNS:
+        raise ValueError(f"sort must be one of {', '.join(SCREEN_SORT_COLUMNS)}, got {sort!r}")
+    descending = args.get("descending")
+    if descending is None:
+        descending = True
+    if not isinstance(descending, bool):
+        raise ValueError(f"descending must be true or false, got {descending!r}")
+    limit = args.get("limit")
+    if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= SCREEN_LIMIT_MAX):
+        raise ValueError(f"limit must be a whole number from 1 to {SCREEN_LIMIT_MAX}, got {limit!r}")
     with _warehouse() as warehouse:
-        return ok(warehouse.screen_rows(kinds))
+        rows = warehouse.screen_rows(kinds)
+    if symbols:
+        wanted = set(symbols)
+        rows = [row for row in rows if row.get("symbol") in wanted]
+    if sort is not None:
+        def number(row: dict) -> float | None:
+            value = row.get(sort)
+            return None if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value else float(value)
+
+        have = [row for row in rows if number(row) is not None]
+        missing = [row for row in rows if number(row) is None]  # a row with no figure goes last whichever way it is sorted
+        have.sort(key=number, reverse=descending)
+        rows = have + missing
+    if limit is not None:
+        rows = rows[:limit]
+    return ok(rows)
+
+
+def resolve_symbol(text: str) -> str | None:
+    """The one ticker a ticker, ISIN or name stands for in the stored universe, or None when it is unknown or could be several.
+
+    No model is asked and nothing is guessed. A warehouse that is missing raises, as every tool that reads it does.
+    """
+    from athena.resolver import Ambiguity
+
+    if not isinstance(text, str) or not text.strip():
+        return None
+    with _warehouse() as warehouse:
+        universe = warehouse.universe()
+    try:
+        found = _resolver(universe).resolve(text.strip())
+    except UnknownInstrument:
+        return None
+    return None if isinstance(found, Ambiguity) else found.identifier
+
+
+def _resolver(universe: list[dict]) -> Any:
+    from athena.resolver import InstrumentIndex, InstrumentResolver, _Entry, normalize_name
+
+    entries = [
+        _Entry("etf" if row["kind"] == "etf" else "equity", row["symbol"], row["name"] or "", row["isin"] or "", normalize_name(row["name"] or "") or row["symbol"].lower())
+        for row in universe
+    ]
+    return InstrumentResolver(InstrumentIndex(entries), confirm_related=True)
+
+
+def _quote(args: dict) -> dict:
+    symbols = _symbol_list(args, QUOTE_MAX, "quote", required=True)
+    with _warehouse() as warehouse:
+        rows = {row.get("symbol"): row for row in warehouse.screen_rows()}
+    found = [{field: _iso(rows[symbol].get(field)) for field in QUOTE_FIELDS} for symbol in symbols if symbol in rows]
+    missing = [symbol for symbol in symbols if symbol not in rows]
+    if not found:
+        return fail(f"unknown symbol: {', '.join(missing)}", _search_hint(missing[0]))
+    return ok({"rows": found, "not_found": missing, "price_note": PRICE_NOTE})
 
 
 def _search_text(args: dict) -> str:
@@ -293,18 +383,13 @@ def _search(args: dict) -> dict:
     same lists, and gives the resolver no model, so a vague query lists candidates and is
     never settled by a guess.
     """
-    from athena.resolver import Ambiguity, InstrumentIndex, InstrumentResolver, _Entry, normalize_name
+    from athena.resolver import Ambiguity
 
     text = _search_text(args)
     with _warehouse() as warehouse:
         universe = warehouse.universe()
-    entries = [
-        _Entry("etf" if row["kind"] == "etf" else "equity", row["symbol"], row["name"] or "", row["isin"] or "", normalize_name(row["name"] or "") or row["symbol"].lower())
-        for row in universe
-    ]
-    resolver = InstrumentResolver(InstrumentIndex(entries), confirm_related=True)
     try:
-        found = resolver.resolve(text, list_relatives=True)
+        found = _resolver(universe).resolve(text, list_relatives=True)
     except UnknownInstrument:
         return ok([])
     candidates = found.candidates if isinstance(found, Ambiguity) else [found]  # an Ambiguity lists them; a Resolution is one
@@ -374,9 +459,24 @@ register(
 register(
     Tool(
         name="screen",
-        summary="The stored screen rows for every stock, or only the given kinds (stock, etf, ...)",
-        params=(Param("kinds", str, "only these kinds, for example stock etf", required=False, many=True),),
+        summary="The stored screen rows for every stock, or only the given kinds (stock, etf, ...) or symbols, optionally sorted by a column and limited",
+        params=(
+            Param("kinds", str, "only these kinds, for example stock etf", required=False, many=True),
+            Param("symbols", str, f"only these tickers (at most {SCREEN_SYMBOLS_MAX})", required=False, many=True),
+            Param("sort", str, "order the rows by this numeric column; rows without a figure come last", required=False, choices=SCREEN_SORT_COLUMNS),
+            Param("descending", bool, "largest first when sorting (the default)", required=False, default=True),
+            Param("limit", int, f"keep only the first rows, 1 to {SCREEN_LIMIT_MAX}", required=False),
+        ),
         run=_guarded(_screen),
+        read_only=True,
+    )
+)
+register(
+    Tool(
+        name="quote",
+        summary=f"The last stored daily close, its day and recent returns for 1 to {QUOTE_MAX} tickers; not a live price",
+        params=(Param("symbols", str, f"tickers, for example SBIN TCS (1 to {QUOTE_MAX})", many=True),),
+        run=_guarded(_quote),
         read_only=True,
     )
 )

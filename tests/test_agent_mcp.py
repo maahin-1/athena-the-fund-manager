@@ -171,6 +171,18 @@ def test_mcp_backtest_schema_has_a_symbols_array_and_date_strings():
     assert props["curves"]["type"] == "boolean" and "years" not in props and "symbol" not in props
 
 
+def test_mcp_quote_and_screen_schemas():
+    by_name = {tool.name: tool.input_schema for tool in _session(lambda client: client.list_tools()).tools}
+    quote = by_name["quote"]
+    assert list(quote["properties"]) == ["symbols"] and quote["required"] == ["symbols"]
+    assert quote["properties"]["symbols"]["type"] == "array"
+    props = by_name["screen"]["properties"]
+    assert list(props) == ["kinds", "symbols", "sort", "descending", "limit"] and "required" not in by_name["screen"]
+    assert "ret_1y" in props["sort"]["enum"] and "name" not in props["sort"]["enum"]
+    assert props["descending"]["type"] == "boolean" and props["descending"]["default"] is True
+    assert props["limit"]["type"] == "integer"
+
+
 def test_a_many_parameter_with_choices_keeps_them_on_the_items(monkeypatch):
     params = (tools.Param("picks", str, "some of these", many=True, choices=("a", "b")), tools.Param("limit", float, "how many", required=False))
     monkeypatch.setitem(tools.REGISTRY, "demo_many", _fake("demo_many", lambda a: envelope.ok(a), params))
