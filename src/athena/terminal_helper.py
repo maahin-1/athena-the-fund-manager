@@ -98,6 +98,23 @@ JOBS_OPERATIONS = ("jobs_view", "jobs_set", "jobs_run")
 CHAT_OPERATIONS = ("chat_history", "chat_clear", "chat_settings_get", "chat_settings_set", "models_settings_save", "setup_status")
 
 
+# --- OpenRouter OAuth PKCE (imported on first use) ---
+def oauth_openrouter_start(argv: Sequence[str]) -> int:
+    from athena import terminal_models
+
+    return terminal_models.oauth_start(argv)
+
+
+def oauth_openrouter_finish(argv: Sequence[str]) -> int:
+    from athena import terminal_models
+
+    return terminal_models.oauth_finish(argv)
+
+
+OAUTH_OPERATIONS = ("oauth_openrouter_start", "oauth_openrouter_finish")
+# --- end OpenRouter OAuth PKCE ---
+
+
 def operations() -> dict[str, Callable[[Sequence[str]], int]]:
     from athena.flow import board
     from athena.fundamentals import page
@@ -106,6 +123,7 @@ def operations() -> dict[str, Callable[[Sequence[str]], int]]:
 
     return {"page": page.main, "valuation": valuation.main, "chart_bars": chart_bars.main, "flow_board": board.main, "portfolio": portfolio,
             "models_status": models_status, "models_key_set": models_key_set, "models_key_delete": models_key_delete,
+            **{name: globals()[name] for name in OAUTH_OPERATIONS},
             **{name: _chat(name) for name in CHAT_OPERATIONS}, **{name: _jobs(name) for name in JOBS_OPERATIONS},
             **{name: _connections(name) for name in CONNECTIONS_OPERATIONS}}
 

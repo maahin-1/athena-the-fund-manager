@@ -189,6 +189,21 @@ def test_listing_the_operations_does_not_load_the_model_settings_module():
     assert done.stdout.strip().splitlines()[-1] == "False"
 
 
+def test_oauth_operations_never_echo_their_arguments(keys, capsys, monkeypatch, tmp_path):
+    from athena.llm import oauth
+
+    monkeypatch.setattr(oauth, "PENDING_PATH", tmp_path / "pending.json")
+    reply, written = run(capsys, terminal_models.oauth_start, "http://evil.test:1")
+    assert reply["ok"] is False and "evil" not in written
+    reply, written = run(capsys, terminal_models.oauth_start)
+    assert reply["ok"] is False
+    reply, written = run(capsys, terminal_models.oauth_finish, "STATE-SECRET", "CODE-SECRET")
+    assert reply["ok"] is False and "SECRET" not in written
+    reply, written = run(capsys, terminal_models.oauth_finish, "only-one")
+    assert reply["ok"] is False and "only-one" not in written
+    assert not keys.exists()
+
+
 def test_a_failing_key_operation_reaches_the_server_only_as_its_class_name():
     def boom(argv):
         raise ValueError(f"bad value {argv[1]}")
