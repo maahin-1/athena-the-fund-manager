@@ -4,7 +4,7 @@ The family follows the model id, not the provider that serves it: ``nvidia:opena
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Literal
 
 UNKNOWN = "unknown"
@@ -101,7 +101,7 @@ def family_of(source: str) -> str:
         return _AGENTS[provider]
     if vendor:
         return _VENDORS[vendor]
-    return next((family for prefix, family in _MODEL_NAMES if model.startswith(prefix)), UNKNOWN)
+    return next((family for prefix, family in _MODEL_NAMES if _name_of(model).startswith(prefix)), UNKNOWN)
 
 
 def line_of(source: str) -> str:
@@ -119,11 +119,11 @@ def describe(source: str) -> ModelBadge:
     """The badge for a source string: provider, model, family, company, line and route (``agent`` for a coding agent)."""
     provider, model, _ = _parse(source)
     family = family_of(source)
-    route: Literal["api", "agent", "unknown"] = "agent" if provider in _AGENTS else ("api" if family != UNKNOWN or provider else "unknown")
+    route: Literal["api", "agent", "unknown"] = "agent" if provider in _AGENTS else ("api" if provider else "unknown")
     return ModelBadge(source=source, provider=provider, model=model, family=family, family_name=FAMILY_NAMES[family],
                       line=line_of(source), route=route)
 
 
 def badge_dict(badge: ModelBadge) -> dict[str, str]:
     """The badge as a plain dict of strings."""
-    return {name: str(getattr(badge, name)) for name in ModelBadge.__dataclass_fields__}
+    return {key: str(value) for key, value in asdict(badge).items()}

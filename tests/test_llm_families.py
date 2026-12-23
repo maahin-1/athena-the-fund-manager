@@ -29,6 +29,8 @@ def test_every_model_of_every_tier_has_a_known_family(provider, model):
         ("openrouter:anthropic/claude-sonnet-4.5", "anthropic"),
         ("openrouter:meta-llama/llama-3.3-70b-instruct:free", "meta"),
         ("nvidia:nvidia/llama-3.1-nemotron-70b-instruct", "nvidia"),
+        ("openrouter:foo/llama-3.3-70b", "meta"),  # an unlisted vendor: the model name decides
+        ("nvidia:acme/gpt-4o", "openai"),
     ],
 )
 def test_family_of_a_source(source, family):
@@ -54,6 +56,10 @@ def test_describe_an_openrouter_source():
 def test_describe_a_coding_agent_source():
     badge = describe("claude-code:default")
     assert (badge.route, badge.family, badge.line, badge.provider) == ("agent", "anthropic", "Claude", "claude-code")
+
+
+def test_a_bare_model_id_has_no_route():
+    assert describe("gpt-5.4-mini").route == "unknown"
 
 
 def test_describe_a_cached_source_unwraps_it():
