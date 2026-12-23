@@ -81,6 +81,16 @@ def test_clear_removes_the_day_files_and_pending(root):
     assert history.clear(root / "never-made") == 0
 
 
+def test_clear_removes_the_tool_cache(root):
+    from athena.chat import toolcache
+
+    history.append(entry(), root)
+    (root / toolcache.FILE_NAME).write_text('{"entries": []}', encoding="utf-8")
+
+    assert history.clear(root) == 2
+    assert not (root / toolcache.FILE_NAME).exists()
+
+
 def test_a_pending_card_is_taken_once_and_expires(root):
     history.save_pending(card(), root)
     history.save_pending(card("aaaaaaaaaaaaaaaa", kind="paper_order", secret="token-1"), root)

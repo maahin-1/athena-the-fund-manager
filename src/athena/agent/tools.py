@@ -82,6 +82,7 @@ class Tool:
     run: Callable[[dict], dict]
     read_only: bool
     calls_model: bool = False
+    cache_sources: tuple[str, ...] = ()  # the stores a read of this tool depends on (the chat's tool cache); empty means never cached
 
     @property
     def cli_path(self) -> list[str]:

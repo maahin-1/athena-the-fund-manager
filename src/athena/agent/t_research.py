@@ -416,6 +416,7 @@ register(
         params=(_SYMBOL, _BASIS),
         run=_guarded(_fundamentals),
         read_only=True,
+        cache_sources=("fundamentals", "warehouse"),
     )
 )
 register(
@@ -425,6 +426,7 @@ register(
         params=(_SYMBOL, _BASIS),
         run=_guarded(_valuation),
         read_only=True,
+        cache_sources=("fundamentals", "reference", "warehouse"),
     )
 )
 register(
@@ -444,6 +446,7 @@ register(
         params=(_SYMBOL,),
         run=_guarded(lambda args: rated(_research(args))),
         read_only=True,
+        cache_sources=("fundamentals", "reference", "warehouse"),
     )
 )
 register(
@@ -469,6 +472,7 @@ register(
         ),
         run=_guarded(_screen),
         read_only=True,
+        cache_sources=("warehouse",),
     )
 )
 register(
@@ -478,6 +482,7 @@ register(
         params=(Param("symbols", str, f"tickers, for example SBIN TCS (1 to {QUOTE_MAX})", many=True),),
         run=_guarded(_quote),
         read_only=True,
+        cache_sources=("warehouse",),
     )
 )
 register(
@@ -487,5 +492,6 @@ register(
         params=(Param("text", str, f"what to look for, at most {SEARCH_TEXT_MAX} characters"),),
         run=_guarded(_search),
         read_only=True,
+        cache_sources=("warehouse",),
     )
 )

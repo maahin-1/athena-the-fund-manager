@@ -19,6 +19,7 @@ from typing import Any, Literal
 
 from athena.agent.tools import redact
 from athena.brokers.lock import exclusive
+from athena.chat import toolcache
 from athena.llm.envfile import PROJECT_ROOT
 
 CHAT_DIR = PROJECT_ROOT / ".athena" / "chat"
@@ -214,9 +215,10 @@ def today(root: Path = CHAT_DIR, now: datetime | None = None) -> tuple[list[Entr
 
 
 def clear(root: Path = CHAT_DIR) -> int:
-    """Delete the day files and the pending cards; how many files that was. The settings stay."""
+    """Delete the day files, the pending cards and the tool cache; how many files that was. The settings stay."""
     with _locked(root):
-        found = [path for path in _files(root) if path.name == PENDING_PATH.name or _DAY_FILE.fullmatch(path.name)]
+        found = [path for path in _files(root)
+                 if path.name in (PENDING_PATH.name, toolcache.FILE_NAME) or _DAY_FILE.fullmatch(path.name)]
         for path in found:
             _remove(path)
     return len(found)
