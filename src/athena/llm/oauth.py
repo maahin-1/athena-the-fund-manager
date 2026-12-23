@@ -43,7 +43,8 @@ CALLBACK_PATH = "/oauth/openrouter/callback/"
 KEY_NAME = "OPENROUTER_API_KEY"
 
 _BASE = re.compile(r"(?:127\.0\.0\.1|localhost):([1-9]\d{0,4})")
-_CODE = re.compile(r"[A-Za-z0-9._~\-]{1,512}")  # URL-safe characters only, at most 512 of them
+_CODE = re.compile(r"[A-Za-z0-9._~\-]{1,256}")  # the terminal's ``oauth_code_ok``: 1 to 256 of A-Za-z0-9 . _ ~ -
+STATE_RE = re.compile(r"[0-9a-f]{64}")  # the terminal's ``oauth_state_ok``: 64 lowercase hex characters
 BASE_RULE = "http://127.0.0.1:<port> or http://localhost:<port>"
 Poster = Callable[[str, bytes, float], bytes]
 
@@ -56,12 +57,26 @@ def _b64url(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
 
+def _clear_stale_claims(path: Path, now: float) -> None:
+    """Delete ``<pending>.claimed-*`` files older than the flow's life: what a kill between the rename and the delete leaves."""
+    try:
+        for leftover in path.parent.glob(f"{path.name}.claimed-*"):
+            try:
+                if now - leftover.stat().st_mtime > TTL_SECONDS:
+                    leftover.unlink(missing_ok=True)
+            except OSError:
+                continue
+    except OSError:
+        return
+
+
 def start(callback_base: str, *, path: Path = PENDING_PATH, now: Callable[[], float] = time.time) -> str:
     """Begin a sign-in: the OpenRouter URL to open. A new start replaces any flow still pending."""
     match = _BASE.fullmatch(callback_base.removeprefix("http://")) if callback_base.startswith("http://") else None
     if match is None or int(match.group(1)) > 65535:
         raise ValueError(f"the callback base must be {BASE_RULE}")
-    state, verifier = secrets.token_urlsafe(24), secrets.token_urlsafe(48)
+    _clear_stale_claims(Path(path), now())
+    state, verifier = secrets.token_hex(32), secrets.token_urlsafe(48)  # the state is 64 lowercase hex, the shape the terminal's callback route accepts
     store.write_private(Path(path), {"state": state, "verifier": verifier, "created": now()})
     query = urlencode(
         {

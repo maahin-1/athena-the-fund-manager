@@ -12,9 +12,11 @@ check), ``ready`` (checked, not switched on or not chosen), ``connected`` (check
 from __future__ import annotations
 
 import contextlib
+import os
+import shutil
+import stat
 import subprocess
 import sys
-import tempfile
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -58,7 +60,7 @@ CREATE_NEW_CONSOLE = 0x00000010
 # `claude auth login` exists. The sign-in is the vendor's own: Athena never reads a token.
 LOGIN_ARGS: dict[str, tuple[str, ...]] = {"claude-code": ("auth", "login")}
 LOGIN_GAP_SECONDS = 30.0
-LOGIN_DIR_NAME = "athena-login"  # one scratch folder under the temp folder for every sign-in, reused
+LOGIN_DIR_NAME = "login"  # one scratch folder under <per-user folder>/athena for every sign-in, reused
 NO_SIGN_IN = "this agent cannot be signed in from here"
 POPEN: Callable[..., Any] = subprocess.Popen  # seam: the only thing that starts a login (tests replace it)
 CLOCK: Callable[[], float] = time.monotonic  # seam: the clock the 30 second limit reads
@@ -186,11 +188,46 @@ def broker_guide() -> dict[str, Any]:
     return {"configured": configured, "mode": mode, "brokers": brokers, "steps": list(BROKER_STEPS)}
 
 
+def _per_user_base() -> Path:
+    """The folder of this user's own files: LOCALAPPDATA on Windows, ``~/.cache`` elsewhere. Never the shared temp folder."""
+    if sys.platform == "win32":
+        return Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+    return Path.home() / ".cache"
+
+
+LOGIN_BASE: Callable[[], Path] = _per_user_base  # seam: tests point it at a temporary folder
+
+
+def _reparse_point(path: Path) -> bool:
+    info = os.lstat(path)
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400)  # a symlink, or a Windows junction
+
+
+def _login_dir() -> Path:
+    """The one reused scratch folder ``<per-user folder>/athena/login``, created if missing and emptied. Raises ``OSError`` for a
+    folder that is a link or junction, or (where the OS says) belongs to someone else. Nothing is ever read from it."""
+    base = Path(LOGIN_BASE()) / "athena"
+    scratch = base / LOGIN_DIR_NAME
+    scratch.mkdir(parents=True, exist_ok=True)
+    for folder in (base, scratch):
+        if _reparse_point(folder) or not folder.is_dir():
+            raise OSError("not a plain folder")
+        if hasattr(os, "getuid") and os.lstat(folder).st_uid != os.getuid():
+            raise OSError("not owned by this user")
+    for child in scratch.iterdir():  # whatever an earlier window left is removed, links removed as links
+        if child.is_dir() and not _reparse_point(child):
+            shutil.rmtree(child, ignore_errors=True)
+        else:
+            child.unlink(missing_ok=True)
+    return scratch
+
+
 def agent_login(name: str, *, platform: str = sys.platform) -> dict[str, Any]:
     """Open the agent's own sign-in in a new, visible console window. An envelope.
 
     The command line is fixed (the program found on PATH plus ``LOGIN_ARGS``): no text from a caller is in it, no shell
-    runs it, and the child gets the reduced environment (no API key) and an empty scratch directory. The window is
+    runs it, and the child gets the reduced environment (no API key) and an empty scratch folder in the user's own
+    directory (``_login_dir``), not the shared temp folder. The window is
     visible on purpose, so the person sees and finishes the vendor's login; Athena never reads what it stores. At most
     one start per agent in ``LOGIN_GAP_SECONDS``.
     """
@@ -212,8 +249,10 @@ def agent_login(name: str, *, platform: str = sys.platform) -> dict[str, Any]:
     except ValueError as exc:
         return fail(str(exc), INSTALL.get(name, ""))
     try:
-        scratch = Path(tempfile.gettempdir()) / LOGIN_DIR_NAME
-        scratch.mkdir(exist_ok=True)
+        scratch = _login_dir()
+    except OSError:
+        return fail("the sign-in folder is not safe to use")
+    try:
         POPEN(argv, cwd=str(scratch), env=reduced_environment(),
               creationflags=CREATE_NEW_CONSOLE, close_fds=True)  # not waited for
     except OSError as exc:

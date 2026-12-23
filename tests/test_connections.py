@@ -34,6 +34,7 @@ def seams(tmp_path, monkeypatch):
 
     monkeypatch.setattr(connections, "POPEN", unfaked_start)
     monkeypatch.setattr(connections, "_LAST_LAUNCH", {})
+    monkeypatch.setattr(connections, "LOGIN_BASE", lambda: tmp_path / "userdir")
     return tmp_path
 
 
@@ -160,11 +161,11 @@ def test_sign_in_is_refused_for_agents_it_cannot_use(monkeypatch, name):
     assert popen.calls == []
 
 
-def test_every_sign_in_shares_one_scratch_folder(monkeypatch, tmp_path):
+def test_every_sign_in_shares_one_scratch_folder_in_the_users_own_directory(monkeypatch, tmp_path):
     import tempfile
     from pathlib import Path
 
-    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path / "shared-temp"))  # must not be used
     popen = installed(monkeypatch)
     now = [1000.0]
     monkeypatch.setattr(connections, "CLOCK", lambda: now[0])
@@ -172,8 +173,32 @@ def test_every_sign_in_shares_one_scratch_folder(monkeypatch, tmp_path):
     now[0] += 31
     assert connections.agent_login("claude-code", platform="win32")["ok"] is True
     cwds = {Path(kwargs["cwd"]) for _, kwargs in popen.calls}
-    assert cwds == {tmp_path / "athena-login"} and (tmp_path / "athena-login").is_dir()
-    assert sorted(path.name for path in tmp_path.iterdir() if path.name.startswith("athena-login")) == ["athena-login"]
+    scratch = tmp_path / "userdir" / "athena" / "login"
+    assert cwds == {scratch} and scratch.is_dir() and not (tmp_path / "shared-temp").exists()
+
+
+def test_the_scratch_folder_is_emptied_before_each_sign_in(monkeypatch, tmp_path):
+    popen = installed(monkeypatch)
+    scratch = tmp_path / "userdir" / "athena" / "login"
+    (scratch / "old-dir").mkdir(parents=True)
+    (scratch / "old-dir" / "x.txt").write_text("left over", encoding="utf-8")
+    (scratch / "y.txt").write_text("left over", encoding="utf-8")
+    assert connections.agent_login("claude-code", platform="win32")["ok"] is True
+    assert list(scratch.iterdir()) == [] and len(popen.calls) == 1
+
+
+def test_a_scratch_folder_that_is_a_link_is_refused(monkeypatch, tmp_path):
+    popen = installed(monkeypatch)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (tmp_path / "userdir" / "athena").mkdir(parents=True)
+    link = tmp_path / "userdir" / "athena" / "login"
+    try:
+        link.symlink_to(elsewhere, target_is_directory=True)
+    except OSError:
+        pytest.skip("this account may not create links")  # the test only skips where the OS forbids making the link
+    result = connections.agent_login("claude-code", platform="win32")
+    assert result == {"ok": False, "error": "the sign-in folder is not safe to use", "hint": ""} and popen.calls == []
 
 
 def test_the_limits_path_does_not_depend_on_the_working_directory():

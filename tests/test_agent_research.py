@@ -616,6 +616,14 @@ def test_screen_filters_by_symbols(world):
     assert tools.call("screen", {"symbols": [f"AB{n}" for n in range(51)]})["ok"] is False
 
 
+def test_screen_with_symbols_and_a_sort_keeps_not_found_as_tickers_only(world):
+    _market(world)
+    got = tools.call("screen", {"symbols": ["SBIN", "TCS", "INFY", "NOPE"], "sort": "ret_1y"})
+    assert got["ok"] is True
+    assert got["data"]["not_found"] == ["NOPE"]  # only the unknown tickers, as strings
+    assert [row["symbol"] for row in got["data"]["rows"]] == ["TCS", "SBIN", "INFY"]  # INFY has no ret_1y figure: still shown, last
+
+
 def test_screen_sorts_and_limits(world):
     _market(world)
     got = tools.call("screen", {"sort": "ret_1y", "limit": 2})

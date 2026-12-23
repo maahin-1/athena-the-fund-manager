@@ -321,9 +321,9 @@ def _screen(args: dict) -> dict:
             return None if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value else float(value)
 
         have = [row for row in rows if number(row) is not None]
-        missing = [row for row in rows if number(row) is None]  # a row with no figure goes last whichever way it is sorted
+        unfigured = [row for row in rows if number(row) is None]  # a row with no figure goes last whichever way it is sorted
         have.sort(key=number, reverse=descending)
-        rows = have + missing
+        rows = have + unfigured
     if limit is not None:
         rows = rows[:limit]
     return ok({"rows": rows, "not_found": missing} if symbols else rows)  # a filter by ticker also says which tickers are unknown

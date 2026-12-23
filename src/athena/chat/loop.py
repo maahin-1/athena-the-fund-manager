@@ -38,6 +38,7 @@ EMPTY = "The model gave an empty answer."
 TOKEN_KEPT = "token kept for the confirm card"
 FAST_SAY = "looked up directly"
 SCREEN_TOO_LONG = "the whole market is too long to show; call screen with symbols, or with sort and limit, or call quote"
+SCREEN_SORT_ROWS = 25  # a sorted screen with no limit shows the model at most this many top rows
 _LINE_CHARS = 500
 _NAME_CHARS = 60
 _SAVE_LINE_CHARS = 30_000  # a card that saves a strategy shows it whole (a tree is at most 20,000 bytes), not cut at a line's usual length
@@ -305,19 +306,27 @@ def _research_for_the_model(result: dict) -> dict:
     return {**result, "data": parts}
 
 
-def _fit_rows(result: dict, rows: list, extra: dict) -> dict:
+def _fit_rows(result: dict, rows: list, extra: dict, total: int | None = None) -> dict:
     """``result`` with as many of ``rows`` as fit in what the model is shown, and how many that is of how many there are, so that
     a cut list is never taken for the whole answer."""
-    total = len(rows)
-    shown = total
-    while True:
+    total = len(rows) if total is None else total
+
+    def build(shown: int) -> dict:
         data = {**extra, "rows": rows[:shown], "rows_total": total, "rows_shown": shown}
         if shown < total:
             data["left_out"] = "more rows than fit; ask again with fewer symbols or a smaller limit for the rest"
-        fitted = {**result, "data": data}
-        if shown <= 1 or len(dumps(fitted)) <= protocol.RESULT_CHARS:
-            return fitted
-        shown -= 1
+        return {**result, "data": data}
+
+    low, high = 1, len(rows)  # the most rows that fit, by halving: a handful of serialisations whatever the row count
+    if high <= low or len(dumps(build(high))) <= protocol.RESULT_CHARS:
+        return build(max(high, 1) if rows else 0)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if len(dumps(build(middle))) <= protocol.RESULT_CHARS:
+            low = middle
+        else:
+            high = middle - 1
+    return build(low)
 
 
 def _compact(row: object, columns: tuple[str, ...]) -> object:
@@ -341,6 +350,14 @@ def _screen_for_the_model(result: dict, args: dict | None = None) -> dict:
         return {**result, "data": {"rows": count, "left_out": SCREEN_TOO_LONG}}
     columns = (*t_research.QUOTE_FIELDS, *([args["sort"]] if isinstance(args.get("sort"), str) and args["sort"] not in t_research.QUOTE_FIELDS else []))
     extra = {key: value for key, value in data.items() if key != "rows"} if isinstance(data, dict) else {}
+    first = next((row for row in rows if isinstance(row, dict)), {})
+    left = [name for name in first if name not in columns]
+    if left:  # said, so that the model does not take a missing pe or market cap for a missing figure
+        extra["columns_left_out"] = left
+        extra["columns_note"] = "these columns were not shown; the screen tool has no columns argument, so ask for them with the fundamentals or research tool"
+    if not any(args.get(name) for name in ("symbols", "limit")):  # a sort of the whole market: its top rows, not all of them
+        rows = rows[:SCREEN_SORT_ROWS]
+        return _fit_rows(result, [_compact(row, columns) for row in rows], extra, total=count)
     return _fit_rows(result, [_compact(row, columns) for row in rows], extra)
 
 

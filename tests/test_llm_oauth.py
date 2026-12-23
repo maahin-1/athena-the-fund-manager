@@ -132,7 +132,7 @@ def test_a_state_with_a_lone_surrogate_is_a_refusal_not_a_crash(paths):
     assert calls == [] and not keys.exists() and pend.exists()  # the waiting flow is left alone
 
 
-@pytest.mark.parametrize("code", ["", "x" * 513, "a b", "a/b", "a\nb", "a\ud800b", "caf\u00e9", "a;b"])
+@pytest.mark.parametrize("code", ["", "x" * 257, "a b", "a/b", "a\nb", "a\ud800b", "caf\u00e9", "a;b"])
 def test_a_code_that_is_too_long_or_not_url_safe_is_refused_before_the_flow_is_used(paths, code):
     pend, keys = paths
     state, clock, post, calls = _flow(paths)
@@ -144,7 +144,7 @@ def test_a_code_that_is_too_long_or_not_url_safe_is_refused_before_the_flow_is_u
 def test_a_code_of_the_longest_url_safe_form_is_accepted(paths):
     pend, keys = paths
     state, clock, post, calls = _flow(paths)
-    oauth.finish(state, "aZ09._~-" * 64, path=pend, keys_path=keys, now=clock, post=post)
+    oauth.finish(state, "aZ09._~-" * 32, path=pend, keys_path=keys, now=clock, post=post)
     assert len(calls) == 1
 
 
@@ -182,6 +182,55 @@ def test_two_finishes_at_once_use_the_flow_once(paths, monkeypatch):
         thread.join(timeout=10)
     assert sorted(outcomes) == ["refused", "used"] and len(calls) == 1
     assert not pend.exists() and not list(pend.parent.glob("pending.json.claimed-*"))
+
+
+def test_the_state_is_64_lowercase_hex(paths):
+    import re
+
+    for _ in range(20):
+        oauth.start(BASE, path=paths[0])
+        assert re.fullmatch(r"^[0-9a-f]{64}$", pending(paths[0])["state"])
+    assert oauth.STATE_RE.pattern == "[0-9a-f]{64}"
+
+
+def _rust_function(source: str, name: str) -> str:
+    start = source.index(f"pub fn {name}(")
+    return source[start:source.index("\n}\n", start)]
+
+
+def test_the_state_and_code_shapes_match_what_the_terminal_server_accepts():
+    import re
+    from pathlib import Path
+
+    source = (Path(__file__).resolve().parents[1] / "terminal" / "src" / "server.rs").read_text(encoding="utf-8")
+    state = _rust_function(source, "oauth_state_ok")
+    length = re.search(r"state\.len\(\)\s*==\s*(\d+)", state)
+    assert length, "oauth_state_ok no longer checks an exact length: update this test and oauth.STATE_RE together"
+    assert "is_ascii_digit" in state and "b'a'..=b'f'" in state and "b'A'" not in state, "the state charset changed in server.rs"
+    assert oauth.STATE_RE.pattern == f"[0-9a-f]{{{length.group(1)}}}"
+
+    code = _rust_function(source, "oauth_code_ok")
+    span = re.search(r"\((\d+)\.\.=(\d+)\)\.contains\(&code\.len\(\)\)", code)
+    assert span, "oauth_code_ok no longer checks a length range: update this test and oauth._CODE together"
+    assert "is_ascii_alphanumeric" in code
+    extra = re.search(r"matches!\(b,\s*([^)]*)\)", code)
+    assert extra, "oauth_code_ok no longer lists its extra characters"
+    marks = re.findall(r"b'(.)'", extra.group(1))
+    assert sorted(marks) == sorted([".", "_", "~", "-"]), marks
+    assert oauth._CODE.pattern == f"[A-Za-z0-9._~\\-]{{{span.group(1)},{span.group(2)}}}"
+
+
+def test_a_stale_claimed_file_is_cleaned_when_a_new_sign_in_starts(paths):
+    import time
+
+    pend, _ = paths
+    old = pend.with_name(pend.name + ".claimed-dead")
+    fresh = pend.with_name(pend.name + ".claimed-live")
+    old.write_text("{}", encoding="utf-8")
+    fresh.write_text("{}", encoding="utf-8")
+    os.utime(old, (time.time() - oauth.TTL_SECONDS - 60,) * 2)
+    oauth.start(BASE, path=pend)
+    assert not old.exists() and fresh.exists()
 
 
 def test_the_start_error_names_both_loopback_hosts(paths):

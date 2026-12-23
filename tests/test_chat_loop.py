@@ -827,11 +827,45 @@ def test_a_filtered_screen_of_full_width_rows_reaches_the_model_as_a_compact_tab
     prompt = llm.sent[1][1]
     assert loop.SCREEN_TOO_LONG not in prompt and "WIDE0000" in prompt
     assert '\\"rows_total\\": 10' in prompt and "rows_shown" in prompt
-    assert "market_cap_cr" in prompt and "debt_to_equity" not in prompt  # the quote columns and the sort column, not all 37
     assert "(an earlier failure" not in prompt and "cut: the rest" not in prompt
     shown = json.loads(json.loads(prompt.split("\n")[-2])["text"])["data"]
+    assert all("market_cap_cr" in row and "debt_to_equity" not in row for row in shown["rows"])  # the quote columns and the sort column, not all 37
+    assert "debt_to_equity" in shown["columns_left_out"]
     assert shown["rows_shown"] == len(shown["rows"]) >= 5 and shown["rows_total"] == 10
     assert [row["symbol"] for row in shown["rows"]] == [f"WIDE{n:04d}" for n in range(shown["rows_shown"])]
+
+
+def test_a_sorted_screen_of_2500_full_width_rows_is_shaped_with_few_serialisations(chat, monkeypatch):
+    import time
+
+    wide = _wide_market(2500)
+    real = loop.dumps
+    calls = []
+
+    def counting(result):
+        calls.append(1)
+        return real(result)
+
+    monkeypatch.setattr(loop, "dumps", counting)
+    llm = FakeLLM(say("screen", sort="ret_1y"), reply("done"))
+    started = time.monotonic()
+
+    chat.send("the best", llm, FakeCall(screen=wide))
+
+    shown = json.loads(json.loads(llm.sent[1][1].split("\n")[-2])["text"])["data"]
+    assert shown["rows_total"] == 2500 and 1 <= shown["rows_shown"] == len(shown["rows"]) <= loop.SCREEN_SORT_ROWS
+    assert len(calls) < 40  # halving, not one pass per row
+    assert time.monotonic() - started < 5  # generous: the count above is the real check
+
+
+def test_a_compact_screen_says_which_columns_were_left_out(chat):
+    llm = FakeLLM(say("screen", sort="market_cap_cr", limit=10), reply("done"))
+
+    chat.send("the ten biggest", llm, FakeCall(screen=_wide_market(10)))
+
+    shown = json.loads(json.loads(llm.sent[1][1].split("\n")[-2])["text"])["data"]
+    assert "pe" in shown["columns_left_out"] and "market_cap_cr" not in shown["columns_left_out"]
+    assert "no columns argument" in shown["columns_note"]
 
 
 def test_five_named_symbols_of_full_width_rows_all_reach_the_model(chat):
