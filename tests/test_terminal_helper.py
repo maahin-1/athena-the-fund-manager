@@ -53,6 +53,8 @@ def test_the_real_operations_are_the_commands_the_server_ran():
 
     chat = {name: ops[name] for name in terminal_helper.CHAT_OPERATIONS}
     jobs_ops = {name: ops[name] for name in terminal_helper.JOBS_OPERATIONS}
+    assert {name: ops[name].__name__ for name in terminal_helper.OAUTH_OPERATIONS} == {"oauth_openrouter_start": "oauth_openrouter_start", "oauth_openrouter_finish": "oauth_openrouter_finish"}
+    ops = {name: op for name, op in ops.items() if name not in terminal_helper.OAUTH_OPERATIONS}
     assert ops == {"page": page.main, "valuation": valuation.main, "chart_bars": chart_bars.main, "flow_board": board.main, "portfolio": terminal_helper.portfolio,
                    "models_status": terminal_helper.models_status, "models_key_set": terminal_helper.models_key_set, "models_key_delete": terminal_helper.models_key_delete, **chat, **jobs_ops}
     assert set(jobs_ops) == {"jobs_view", "jobs_set", "jobs_run"} and all(op.__name__ == name for name, op in jobs_ops.items())

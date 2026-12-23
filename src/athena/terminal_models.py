@@ -55,6 +55,35 @@ def key_set(argv: Sequence[str]) -> int:
     return _print(ok({"provider": provider, "key": "set"}))
 
 
+def oauth_start(argv: Sequence[str]) -> int:
+    """``[callback base]``: begin the OpenRouter sign-in and answer with the URL to open. The argument is never echoed."""
+    from athena.llm import oauth
+
+    if len(argv) != 1:
+        return _print(fail("expected the callback base", "http://127.0.0.1:<port>"))
+    try:
+        url = oauth.start(argv[0], path=oauth.PENDING_PATH)
+    except ValueError:  # its message names the rule, not the value
+        return _print(fail("the callback base is not accepted", "http://127.0.0.1:<port>"))
+    except OSError as error:
+        return _store_fault(f"the sign-in could not be saved: {type(error).__name__}", "check that .athena can be written")
+    return _print(ok({"url": url}))
+
+
+def oauth_finish(argv: Sequence[str]) -> int:
+    """``[state, code]``: finish the sign-in and store the key. No answer repeats an argument or the key."""
+    from athena.llm import oauth
+
+    if len(argv) != 2:
+        return _print(fail("expected the state and the code", "start the sign-in again"))
+    try:
+        oauth.finish(argv[0], argv[1], path=oauth.PENDING_PATH, keys_path=KEYS_PATH)
+    except oauth.OAuthError as error:  # fixed text
+        return _print(fail(str(error), "start the sign-in again"))
+    tools.reset_secret_cache()
+    return _print(ok({"provider": "openrouter", "key": "set"}))
+
+
 def key_delete(argv: Sequence[str]) -> int:
     """``[provider]``: forget the stored key, and say whether the environment settings still set one."""
     if len(argv) != 1 or argv[0] not in PROVIDER_KEYS:

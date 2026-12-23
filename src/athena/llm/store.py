@@ -68,6 +68,9 @@ def _write_object(path: Path, data: Mapping[str, Any]) -> None:
         Path(temporary).unlink(missing_ok=True)  # already gone when the replace succeeded
 
 
+write_private = _write_object  # the public name for modules that keep their own owner-only file
+
+
 def _parse_settings(data: Mapping[str, Any]) -> ModelSettings | None:
     """The settings in ``data``, or None when a value has the wrong type."""
     enabled, order = data.get("enabled", {}), data.get("order", [])
