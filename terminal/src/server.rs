@@ -1174,6 +1174,11 @@ async fn chat_settings_put(State(state): State<AppState>, body: Bytes) -> Respon
         Some(Some(free)) => args.push(format!("allow_free_private={}", word(free))),
         Some(None) => return chat_error(StatusCode::BAD_REQUEST, "allow_free_private must be true or false"),
     }
+    match flag("always_use_model") {
+        None => {}
+        Some(Some(always)) => args.push(format!("always_use_model={}", word(always))),
+        Some(None) => return chat_error(StatusCode::BAD_REQUEST, "always_use_model must be true or false"),
+    }
     match state.models.ask(HelperOp::ChatSettingsSet, args).await {
         Ok(data) => Json(data).into_response(),
         Err(fault) => chat_fault(fault, StatusCode::BAD_REQUEST),
@@ -3733,6 +3738,18 @@ for line in sys.stdin:
                 (HelperOp::ChatSettingsSet, vec!["broker_tools=false".to_string()]),
             ]
         );
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn chat_settings_put_sends_always_use_model_as_a_word() {
+        let (port, _state, stop, asked) = start_chat(None, None, chat_ops).await;
+        let r = page_request(port, Method::PUT, "/api/chat/settings").json(&serde_json::json!({"broker_tools": false, "always_use_model": true})).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        for bad in [serde_json::json!({"broker_tools": false, "always_use_model": "true"}), serde_json::json!({"broker_tools": false, "always_use_model": 1})] {
+            assert_eq!(page_request(port, Method::PUT, "/api/chat/settings").json(&bad).send().await.unwrap().status(), 400, "{bad}");
+        }
+        assert_eq!(*asked.lock().unwrap(), vec![(HelperOp::ChatSettingsSet, vec!["broker_tools=false".to_string(), "always_use_model=true".to_string()])], "a bad value never reaches the helper");
         stop.cancel();
     }
 
