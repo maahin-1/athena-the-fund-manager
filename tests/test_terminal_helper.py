@@ -53,8 +53,11 @@ def test_the_real_operations_are_the_commands_the_server_ran():
 
     chat = {name: ops[name] for name in terminal_helper.CHAT_OPERATIONS}
     jobs_ops = {name: ops[name] for name in terminal_helper.JOBS_OPERATIONS}
+    connection_ops = {name: ops[name] for name in terminal_helper.CONNECTIONS_OPERATIONS}
     assert ops == {"page": page.main, "valuation": valuation.main, "chart_bars": chart_bars.main, "flow_board": board.main, "portfolio": terminal_helper.portfolio,
-                   "models_status": terminal_helper.models_status, "models_key_set": terminal_helper.models_key_set, "models_key_delete": terminal_helper.models_key_delete, **chat, **jobs_ops}
+                   "models_status": terminal_helper.models_status, "models_key_set": terminal_helper.models_key_set, "models_key_delete": terminal_helper.models_key_delete, **chat, **jobs_ops,
+                   **connection_ops}
+    assert set(connection_ops) == {"connections_status", "broker_guide", "agent_login"} and all(op.__name__ == name for name, op in connection_ops.items())
     assert set(jobs_ops) == {"jobs_view", "jobs_set", "jobs_run"} and all(op.__name__ == name for name, op in jobs_ops.items())
     assert set(chat) == {"chat_history", "chat_clear", "chat_settings_get", "chat_settings_set", "models_settings_save", "setup_status"}
 
