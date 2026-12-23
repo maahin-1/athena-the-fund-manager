@@ -77,6 +77,23 @@ def _jobs(name: str) -> Callable[[Sequence[str]], int]:
     return run
 
 
+# --- Connections (Task 7): provider and agent status, the broker guide ---
+CONNECTIONS_OPERATIONS = ("connections_status", "broker_guide")
+
+
+def _connections(name: str) -> Callable[[Sequence[str]], int]:
+    """A Connections operation, imported when it is first called."""
+    def run(argv: Sequence[str]) -> int:
+        from athena import connections
+
+        return getattr(connections, "broker_guide_op" if name == "broker_guide" else name)(argv)
+
+    run.__name__ = name
+    return run
+
+
+# --- end Connections ---
+
 JOBS_OPERATIONS = ("jobs_view", "jobs_set", "jobs_run")
 CHAT_OPERATIONS = ("chat_history", "chat_clear", "chat_settings_get", "chat_settings_set", "models_settings_save", "setup_status")
 
@@ -89,7 +106,8 @@ def operations() -> dict[str, Callable[[Sequence[str]], int]]:
 
     return {"page": page.main, "valuation": valuation.main, "chart_bars": chart_bars.main, "flow_board": board.main, "portfolio": portfolio,
             "models_status": models_status, "models_key_set": models_key_set, "models_key_delete": models_key_delete,
-            **{name: _chat(name) for name in CHAT_OPERATIONS}, **{name: _jobs(name) for name in JOBS_OPERATIONS}}
+            **{name: _chat(name) for name in CHAT_OPERATIONS}, **{name: _jobs(name) for name in JOBS_OPERATIONS},
+            **{name: _connections(name) for name in CONNECTIONS_OPERATIONS}}
 
 
 def handle(ops: dict[str, Callable[[Sequence[str]], int]], request: dict[str, Any]) -> dict[str, Any]:
