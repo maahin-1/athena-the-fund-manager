@@ -168,7 +168,7 @@ def _earlier_failures(entries: Sequence[Entry], asked: int | None) -> tuple[set[
         if entry.role == "user":
             last_tool_failed = False
         elif entry.role == "tool":
-            last_tool_failed = entry.ok is False
+            last_tool_failed = entry.ok is False and not entry.refused  # a refusal is not a passing fault: calling again would be refused again
             if last_tool_failed:
                 failures.add(n)
         elif entry.role == "assistant" and last_tool_failed:

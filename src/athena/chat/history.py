@@ -50,6 +50,7 @@ class Entry:
     card: dict | None = None
     disclaimer: bool = False
     private: bool = False  # it holds, or may repeat, what a broker tool returned: not sent once broker tools are off
+    refused: bool = False  # a tool entry the chat refused to run (not offered, unknown arguments): its text stays, it is no passing failure
 
 
 @dataclass(frozen=True)
@@ -142,7 +143,7 @@ def _entry(line: str) -> Entry:
         isinstance(entry.at, str) and isinstance(entry.text, str) and entry.role in ROLES
         and isinstance(entry.tool, str | None) and isinstance(entry.args, dict | None)
         and isinstance(entry.ok, bool | None) and isinstance(entry.card, dict | None) and isinstance(entry.disclaimer, bool)
-        and isinstance(entry.private, bool)
+        and isinstance(entry.private, bool) and isinstance(entry.refused, bool)
     ):
         raise ValueError("not an entry")
     return entry

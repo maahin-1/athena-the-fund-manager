@@ -309,8 +309,11 @@ def _screen(args: dict) -> dict:
         raise ValueError(f"limit must be a whole number from 1 to {SCREEN_LIMIT_MAX}, got {limit!r}")
     with _warehouse() as warehouse:
         rows = warehouse.screen_rows(kinds)
+    missing: list[str] = []
     if symbols:
         wanted = set(symbols)
+        known = {row.get("symbol") for row in rows}
+        missing = [symbol for symbol in symbols if symbol not in known]  # said, as ``quote`` does, not dropped
         rows = [row for row in rows if row.get("symbol") in wanted]
     if sort is not None:
         def number(row: dict) -> float | None:
@@ -323,7 +326,7 @@ def _screen(args: dict) -> dict:
         rows = have + missing
     if limit is not None:
         rows = rows[:limit]
-    return ok(rows)
+    return ok({"rows": rows, "not_found": missing} if symbols else rows)  # a filter by ticker also says which tickers are unknown
 
 
 def resolve_symbol(text: str) -> str | None:

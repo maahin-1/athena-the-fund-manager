@@ -138,6 +138,19 @@ def test_an_earlier_failure_is_sent_as_stale():
     assert protocol.STALE_FAILURE in built and "ORIGINAL-ERROR-TEXT" not in built
 
 
+def test_an_earlier_refusal_is_sent_whole_not_as_a_stale_retry():
+    built = build_user([
+        entry("user", "show my orders"),
+        entry("tool", "trade_book is not available in the chat: REFUSED-TEXT", tool="trade_book", ok=False, refused=True),
+        entry("assistant", "I cannot."),
+        entry("user", "try again"),
+    ])
+
+    turns = [json.loads(line) for line in built.splitlines() if line.startswith("{")]
+    assert "REFUSED-TEXT" in built and protocol.STALE_FAILURE not in built
+    assert all("note" not in turn for turn in turns)
+
+
 def test_a_failure_in_this_turn_is_sent_whole():
     built = build_user([entry("user", "price of tcs"), entry("tool", "no data yet: ORIGINAL-ERROR-TEXT", tool="quote", ok=False)])
 

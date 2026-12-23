@@ -296,6 +296,23 @@ def test_a_hidden_or_unknown_tool_is_refused_and_counted(chat):
     assert "unknown argument" in llm.sent[-1][1]
 
 
+def test_a_refusal_is_kept_marked_and_not_sent_again_as_a_stale_failure(chat):
+    chat.send("orders?", FakeLLM(say("no_such_tool"), reply("I cannot.")))
+
+    refused = [e for e in chat.entries() if e.role == "tool"]
+    assert len(refused) == 1 and refused[0].ok is False and refused[0].refused is True
+    llm = FakeLLM(reply("ok"))
+    chat.send("try again", llm)
+    assert protocol.STALE_FAILURE not in llm.sent[0][1] and "not available in the chat" in llm.sent[0][1]
+
+
+def test_a_failed_tool_is_not_marked_as_a_refusal(chat):
+    chat.send("q", FakeLLM(say("quote", symbols=["SBIN"]), reply("done")), FakeCall(quote={"ok": False, "error": "no data yet", "hint": ""}))
+
+    (entry,) = [e for e in chat.entries() if e.role == "tool"]
+    assert entry.ok is False and entry.refused is False
+
+
 def test_broker_tools_are_refused_when_switched_off(chat):
     llm, call = FakeLLM(say("brokers_portfolio"), say("trade_kill"), reply("ok")), FakeCall()
 
@@ -786,3 +803,74 @@ def test_a_filtered_screen_reaches_the_model_whole(chat):
 
     prompt = llm.sent[1][1]
     assert "ROWSYM0000" in prompt and "ROWSYM0004" in prompt and loop.SCREEN_TOO_LONG not in prompt
+
+
+def _wide_market(count):
+    """Rows as wide as the real screen: every column of SCREEN_COLUMNS, about a thousand characters of JSON each."""
+    from athena.warehouse.screen import SCREEN_COLUMNS
+
+    value = {"VARCHAR": lambda name, n: f"{name}-{n:04d}-text", "DATE": lambda name, n: "2026-12-23", "DOUBLE": lambda name, n: 123.456789 + n,
+             "INTEGER": lambda name, n: n}
+    rows = [{name: value[kind](name, n) for name, kind in SCREEN_COLUMNS.items()} for n in range(count)]
+    for n, row in enumerate(rows):
+        row["symbol"] = f"WIDE{n:04d}"
+    return {"ok": True, "data": rows, "as_of": "x"}
+
+
+def test_a_filtered_screen_of_full_width_rows_reaches_the_model_as_a_compact_table(chat):
+    llm = FakeLLM(say("screen", sort="market_cap_cr", limit=10), reply("done"))
+    wide = _wide_market(10)
+    assert len(json.dumps(wide)) > 2 * protocol.RESULT_CHARS  # the real width: the whole answer does not fit
+
+    chat.send("the ten biggest", llm, FakeCall(screen=wide))
+
+    prompt = llm.sent[1][1]
+    assert loop.SCREEN_TOO_LONG not in prompt and "WIDE0000" in prompt
+    assert '\\"rows_total\\": 10' in prompt and "rows_shown" in prompt
+    assert "market_cap_cr" in prompt and "debt_to_equity" not in prompt  # the quote columns and the sort column, not all 37
+    assert "(an earlier failure" not in prompt and "cut: the rest" not in prompt
+    shown = json.loads(json.loads(prompt.split("\n")[-2])["text"])["data"]
+    assert shown["rows_shown"] == len(shown["rows"]) >= 5 and shown["rows_total"] == 10
+    assert [row["symbol"] for row in shown["rows"]] == [f"WIDE{n:04d}" for n in range(shown["rows_shown"])]
+
+
+def test_five_named_symbols_of_full_width_rows_all_reach_the_model(chat):
+    llm = FakeLLM(say("screen", symbols=[f"WIDE{n:04d}" for n in range(5)]), reply("done"))
+
+    chat.send("these five", llm, FakeCall(screen=_wide_market(5)))
+
+    prompt = llm.sent[1][1]
+    assert loop.SCREEN_TOO_LONG not in prompt and "WIDE0004" in prompt and '\\"rows_shown\\": 5' in prompt
+
+
+def test_a_whole_market_screen_of_full_width_rows_is_still_a_count_and_a_hint(chat):
+    llm = FakeLLM(say("screen"), reply("done"))
+
+    chat.send("everything", llm, FakeCall(screen=_wide_market(10)))
+
+    prompt = llm.sent[1][1]
+    assert loop.SCREEN_TOO_LONG in prompt and "WIDE0000" not in prompt
+
+
+def test_a_quote_of_twenty_symbols_shows_how_many_rows_the_model_sees(chat):
+    from athena.agent import t_research
+
+    row = {"symbol": "X", "name": "Some Long Company Name Limited", "kind": "stock", "sector": "Information Technology", "close": 1234.5678912,
+           "data_as_of": "2026-12-23", "ret_1d": 0.012345678, "ret_1m": 0.023456789, "ret_1y": 0.345678912, "from_52w_high": -0.123456789, "from_52w_low": 0.456789123}
+    rows = [{**row, "symbol": f"Q{n:03d}"} for n in range(t_research.QUOTE_MAX)]
+    quote = {"ok": True, "data": {"rows": rows, "not_found": [], "price_note": "last stored daily close"}, "as_of": "x"}
+    llm = FakeLLM(say("quote", symbols=[r["symbol"] for r in rows]), reply("done"))
+
+    chat.send("all twenty", llm, FakeCall(quote=quote))
+
+    shown = json.loads(json.loads(llm.sent[1][1].split("\n")[-2])["text"])["data"]
+    assert shown["rows_total"] == 20 and shown["rows_shown"] == len(shown["rows"]) >= 12 and shown["not_found"] == []
+
+
+def test_a_short_quote_is_shown_as_it_is(chat):
+    quote = {"ok": True, "data": {"rows": [{"symbol": "SBIN", "close": 812.5}], "not_found": []}, "as_of": "x"}
+    llm = FakeLLM(say("quote", symbols=["SBIN"]), reply("done"))
+
+    chat.send("price", llm, FakeCall(quote=quote))
+
+    assert "rows_shown" not in llm.sent[1][1]

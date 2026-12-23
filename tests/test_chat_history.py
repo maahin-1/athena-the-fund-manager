@@ -34,7 +34,7 @@ def written(root):
 
 def test_entries_round_trip_by_india_day(root):
     late = datetime(2026, 12, 20, 23, 30, tzinfo=timezone.utc)  # 05:00 the next morning in India
-    first = entry("first", at=late, args={"symbol": "SBIN"}, tool="research", ok=True, disclaimer=True)
+    first = entry("first", at=late, args={"symbol": "SBIN"}, tool="research", ok=True, disclaimer=True, refused=True)
     second = entry("second", role="card", at=late, card={"id": "a", "lines": ["x"]})
     history.append(first, root)
     history.append(second, root)

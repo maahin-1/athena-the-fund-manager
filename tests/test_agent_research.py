@@ -610,7 +610,9 @@ def test_screen_filters_by_symbols(world):
     _market(world)
     got = tools.call("screen", {"symbols": ["tcs", "SBIN", "NOPE"]})
     assert got["ok"] is True
-    assert [row["symbol"] for row in got["data"]] == ["SBIN", "TCS"]  # the warehouse order is kept
+    assert [row["symbol"] for row in got["data"]["rows"]] == ["SBIN", "TCS"]  # the warehouse order is kept
+    assert got["data"]["not_found"] == ["NOPE"]  # an unknown ticker is said, as quote says it
+    assert tools.call("screen", {"symbols": ["SBIN"]})["data"]["not_found"] == []
     assert tools.call("screen", {"symbols": [f"AB{n}" for n in range(51)]})["ok"] is False
 
 

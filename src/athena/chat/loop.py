@@ -171,7 +171,7 @@ class _Turn:
         data = status.get("data") if status.get("ok") is True else None
         return isinstance(data, dict) and data.get("mode") == t_trade.PAPER_MODE
 
-    def record(self, name: str, args: dict, result: dict, secret: str | None = None) -> None:
+    def record(self, name: str, args: dict, result: dict, secret: str | None = None, refused: bool = False) -> None:
         """Keep a tool's answer for the model and the page, without ``secret`` wherever it turns up."""
         rated = bool(result.get("disclaimer"))
         if rated:  # first, so that a long result that is cut for the model keeps it
@@ -185,11 +185,13 @@ class _Turn:
         elif name == "backtest":
             result = _backtest_for_the_model(result)
         elif name == "screen":
-            result = _screen_for_the_model(result)
+            result = _screen_for_the_model(result, args)
+        elif name == "quote":
+            result = _quote_for_the_model(result)
         text = dumps(result)
         if secret:
             text = text.replace(secret, TOKEN_KEPT)
-        self.add("tool", text, tool=name[:_NAME_CHARS], args=args or None, ok=result.get("ok") is True, disclaimer=rated)
+        self.add("tool", text, tool=name[:_NAME_CHARS], args=args or None, ok=result.get("ok") is True, disclaimer=rated, refused=refused)
 
     def preview(self, args: dict, result: dict, steps_left: int) -> TurnResult | None:
         """``trade_preview``: the token leaves the answer here. In paper mode an order that passed becomes a card."""
@@ -234,7 +236,7 @@ class _Turn:
             self.step(used + self.steps, name, step.say)
             refused = self.refusal(name, args)
             if refused is not None:
-                self.record(name, args, refused)
+                self.record(name, args, refused, refused=True)
             elif policy.needs_confirm(name, args):
                 described = [schema.describe(tools.REGISTRY[name])]
                 title, limit = _TITLES.get(name, f"Run {name}?"), _LINE_CHARS
@@ -303,15 +305,52 @@ def _research_for_the_model(result: dict) -> dict:
     return {**result, "data": parts}
 
 
-def _screen_for_the_model(result: dict) -> dict:
-    """A screen answer that fits is shown whole. One that does not (the whole market) is a row count and a hint, since a cut list
-    of rows would look like the whole answer."""
+def _fit_rows(result: dict, rows: list, extra: dict) -> dict:
+    """``result`` with as many of ``rows`` as fit in what the model is shown, and how many that is of how many there are, so that
+    a cut list is never taken for the whole answer."""
+    total = len(rows)
+    shown = total
+    while True:
+        data = {**extra, "rows": rows[:shown], "rows_total": total, "rows_shown": shown}
+        if shown < total:
+            data["left_out"] = "more rows than fit; ask again with fewer symbols or a smaller limit for the rest"
+        fitted = {**result, "data": data}
+        if shown <= 1 or len(dumps(fitted)) <= protocol.RESULT_CHARS:
+            return fitted
+        shown -= 1
+
+
+def _compact(row: object, columns: tuple[str, ...]) -> object:
+    """A table row cut to ``columns`` with its figures rounded; anything that is not a row as it is."""
+    if not isinstance(row, dict):
+        return row
+    return {name: round(row[name], 4) if isinstance(row[name], float) else row[name] for name in columns if name in row}
+
+
+def _screen_for_the_model(result: dict, args: dict | None = None) -> dict:
+    """A screen answer that fits is shown whole. One that does not and was asked for (symbols, a sort or a limit) is a compact
+    table: the quote columns and the sort column, as many rows as fit, and how many there are. A whole-market call, which
+    is the only one that is never short enough, is a row count and a hint."""
+    args = args or {}
     data = result.get("data")
     if result.get("ok") is not True or len(dumps(result)) <= protocol.RESULT_CHARS:
         return result
     rows = data if isinstance(data, list) else data.get("rows") if isinstance(data, dict) else None
     count = len(rows) if isinstance(rows, list) else 0
-    return {**result, "data": {"rows": count, "left_out": SCREEN_TOO_LONG}}
+    if not any(args.get(name) for name in ("symbols", "sort", "limit")) or not isinstance(rows, list):
+        return {**result, "data": {"rows": count, "left_out": SCREEN_TOO_LONG}}
+    columns = (*t_research.QUOTE_FIELDS, *([args["sort"]] if isinstance(args.get("sort"), str) and args["sort"] not in t_research.QUOTE_FIELDS else []))
+    extra = {key: value for key, value in data.items() if key != "rows"} if isinstance(data, dict) else {}
+    return _fit_rows(result, [_compact(row, columns) for row in rows], extra)
+
+
+def _quote_for_the_model(result: dict) -> dict:
+    """A quote of many symbols that does not fit is the same compact table, with how many rows are shown."""
+    data = result.get("data")
+    if result.get("ok") is not True or not isinstance(data, dict) or not isinstance(data.get("rows"), list) or len(dumps(result)) <= protocol.RESULT_CHARS:
+        return result
+    extra = {key: value for key, value in data.items() if key != "rows"}
+    return _fit_rows(result, [_compact(row, t_research.QUOTE_FIELDS) for row in data["rows"]], extra)
 
 
 def _backtest_for_the_model(result: dict) -> dict:
@@ -400,7 +439,7 @@ def run_confirmed(action_id: str, decision: Literal["run", "dismiss"], *, llm: C
         if refused is None and not policy.needs_confirm(name, card.args):  # a card exists because a click was needed
             refused = fail(f"{name} does not need a card, so it is not run from one", "ask again")
     if refused is not None:
-        turn.record(name, card.args, refused)
+        turn.record(name, card.args, refused, refused=True)
         return turn.done(str(refused["error"]), "error")
     left = max(0, min(card.steps_left, protocol.MAX_STEPS))
     used = protocol.MAX_STEPS - left
