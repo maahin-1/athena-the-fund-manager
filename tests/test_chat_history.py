@@ -159,6 +159,17 @@ def test_chat_settings_default_to_broker_tools_off(root):
         assert settings == ChatSettings() and "settings.json" in problem and bad not in problem
 
 
+def test_always_use_model_defaults_off_and_round_trips(root):
+    path = root / "settings.json"
+    assert ChatSettings().always_use_model is False and history.load_chat_settings(path)[0].always_use_model is False
+    history.save_chat_settings(ChatSettings(always_use_model=True), path)
+    assert history.load_chat_settings(path) == (ChatSettings(False, False, True), "")
+    path.write_text(json.dumps({"broker_tools": True}), encoding="utf-8")  # a file from before the setting existed
+    assert history.load_chat_settings(path) == (ChatSettings(True, False, False), "")
+    path.write_text(json.dumps({"always_use_model": "yes"}), encoding="utf-8")
+    assert history.load_chat_settings(path)[0] == ChatSettings() and "wrong type" in history.load_chat_settings(path)[1]
+
+
 def test_tests_cannot_write_the_owners_chat_folder():
     assert history.today(now=NOW) == ([], "")
     assert history.load_chat_settings() == (ChatSettings(), "")

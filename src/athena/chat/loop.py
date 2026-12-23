@@ -15,9 +15,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
-from athena.agent import paths, schema, t_backtest, t_trade, tools
+from athena.agent import paths, schema, t_backtest, t_research, t_trade, tools
 from athena.agent.envelope import dumps, fail
-from athena.chat import history, policy, protocol
+from athena.chat import fast, history, policy, protocol
 from athena.chat.history import CHAT_DIR, ChatSettings, Entry, Pending
 from athena.chat.toolcache import ToolCache, cached_call
 from athena.contracts import AthenaError
@@ -36,6 +36,7 @@ STEP_LIMIT = f"I stopped at the step limit ({protocol.MAX_STEPS} steps) before f
 NO_CARD = "That card is no longer waiting: it has run, was dismissed or has expired. Ask again."
 EMPTY = "The model gave an empty answer."
 TOKEN_KEPT = "token kept for the confirm card"
+FAST_SAY = "looked up directly"
 SCREEN_TOO_LONG = "the whole market is too long to show; call screen with symbols, or with sort and limit, or call quote"
 _LINE_CHARS = 500
 _NAME_CHARS = 60
@@ -72,6 +73,8 @@ class TurnResult:
     disclaimer: bool
     steps: int  # model calls made in this turn
     stopped: str | None  # why it ended early: "steps", "ceiling", "no_model", "error" or "expired"
+    route: Literal["model", "fast"] = "model"  # "fast": answered from one quote call, no model
+    source: str = ""  # which model answered (the client's ``last_source``); empty when none did
 
 
 class _NoModel(AthenaError):
@@ -123,6 +126,7 @@ class _Turn:
         # a rating anywhere in what the model is shown can be repeated, so the reply carries the notice
         self.disclaimer = any(entry.disclaimer for entry in self.entries)
         self.steps = 0
+        self.route: Literal["model", "fast"] = "model"
         self.notes: list[str] = []  # said under whatever reply ends the turn
 
     def add(self, role: str, text: str, **fields: object) -> None:
@@ -139,7 +143,11 @@ class _Turn:
     def done(self, reply: str, stopped: str | None = None) -> TurnResult:
         text = "\n\n".join([tools.redact(reply).strip() or EMPTY, *self.notes])
         self.add("assistant", text, disclaimer=self.disclaimer)
-        return TurnResult(text, None, self.disclaimer, self.steps, stopped)
+        return TurnResult(text, None, self.disclaimer, self.steps, stopped, self.route, self.source())
+
+    def source(self) -> str:
+        """Which model answered this turn; empty when no model was called."""
+        return str(getattr(self.llm, "last_source", "")) if self.steps > 0 and self.route == "model" else ""
 
     def ask(self, kind: Literal["tool", "paper_order"], tool: str, args: dict, title: str, lines: list[str], steps_left: int,
             secret: str | None = None, limit: int = _LINE_CHARS) -> TurnResult:
@@ -147,7 +155,7 @@ class _Turn:
         card = Card(secrets.token_hex(8), kind, tool, title, [tools.redact(line)[:limit] for line in lines])
         history.save_pending(Pending(card.id, kind, tool, args, steps_left, self.now().isoformat(), secret), self.root)
         self.add("card", card.title, tool=tool, args=args, card=asdict(card), disclaimer=self.disclaimer)
-        return TurnResult(None, card, self.disclaimer, self.steps, None)
+        return TurnResult(None, card, self.disclaimer, self.steps, None, self.route, self.source())
 
     def refusal(self, name: str, args: dict) -> dict | None:
         """Why the chat will not run this call; None when it may."""
@@ -353,10 +361,19 @@ def _argument_lines(args: dict) -> list[str]:
 
 
 def run_message(text: str, *, llm: ChatClient, call: Callable[[str, dict], dict] = tools.call, settings: ChatSettings,
-                root: Path = CHAT_DIR, emit: Emit, now: Callable[[], datetime], cache: ToolCache | None = None) -> TurnResult:
-    """One message from the user."""
+                root: Path = CHAT_DIR, emit: Emit, now: Callable[[], datetime], cache: ToolCache | None = None,
+                fast_path: bool = False, resolve: Callable[[str], str | None] = t_research.resolve_symbol) -> TurnResult:
+    """One message from the user. With ``fast_path``, a plain price question is answered from one ``quote`` call and no model
+    (it never builds the model); anything else goes through the loop."""
     turn = _Turn(llm, call, settings, root, emit, now, cache)
     turn.add("user", tools.redact(text.strip())[:protocol.MESSAGE_CHARS])
+    if fast_path:
+        answer = fast.try_fast(text, resolve=resolve, call=call, cache=cache)
+        if answer is not None:
+            turn.route = "fast"
+            turn.record("quote", {"symbols": [answer.symbol]}, answer.result)
+            turn.step(0, "quote", FAST_SAY)
+            return turn.done(answer.reply)
     return turn.run(protocol.MAX_STEPS)
 
 

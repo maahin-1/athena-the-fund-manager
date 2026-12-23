@@ -84,12 +84,24 @@ def test_clear_deletes_the_days_and_says_how_many(capsys, tmp_path):
 
 
 def test_chat_settings_are_read_and_written_by_name(capsys):
-    assert run(terminal_chat.chat_settings_get, capsys=capsys)["data"] == {"broker_tools": False, "allow_free_private": False, "problem": ""}
-    assert run(terminal_chat.chat_settings_set, "broker_tools=true", capsys=capsys)["data"] == {"broker_tools": True, "allow_free_private": False}
+    assert run(terminal_chat.chat_settings_get, capsys=capsys)["data"] == {"broker_tools": False, "allow_free_private": False, "always_use_model": False, "problem": ""}
+    assert run(terminal_chat.chat_settings_set, "broker_tools=true", capsys=capsys)["data"] == {"broker_tools": True, "allow_free_private": False, "always_use_model": False}
     assert run(terminal_chat.chat_settings_set, "broker_tools=true", "allow_free_private=true", capsys=capsys)["data"]["allow_free_private"] is True
-    assert run(terminal_chat.chat_settings_set, "broker_tools=false", capsys=capsys)["data"] == {"broker_tools": False, "allow_free_private": True}
+    assert run(terminal_chat.chat_settings_set, "broker_tools=false", capsys=capsys)["data"] == {"broker_tools": False, "allow_free_private": True, "always_use_model": False}
     for bad in (["broker_tools=yes"], [], ["allow_free_private=true"], ["broker_tools=true", "broker_tools=false"], ["x=true"], ["broker_tools"]):
         assert run(terminal_chat.chat_settings_set, *bad, capsys=capsys)["ok"] is False, bad
+
+
+def test_chat_settings_set_accepts_always_use_model(capsys):
+    on = run(terminal_chat.chat_settings_set, "broker_tools=false", "always_use_model=true", capsys=capsys)
+    assert on["data"] == {"broker_tools": False, "allow_free_private": False, "always_use_model": True}
+    kept = run(terminal_chat.chat_settings_set, "broker_tools=true", capsys=capsys)["data"]  # not named: stays as it was
+    assert kept["always_use_model"] is True
+    before = terminal_chat.SETTINGS_PATH.read_bytes()
+    for bad in (["broker_tools=true", "always_use_model=yes"], ["broker_tools=true", "always_use_model=true", "always_use_model=false"]):
+        assert run(terminal_chat.chat_settings_set, *bad, capsys=capsys)["ok"] is False, bad
+    assert terminal_chat.SETTINGS_PATH.read_bytes() == before  # a refused request leaves the file as it was
+    assert run(terminal_chat.chat_settings_get, capsys=capsys)["data"]["always_use_model"] is True
 
 
 def saved(tmp_path):

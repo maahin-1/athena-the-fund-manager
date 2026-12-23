@@ -69,6 +69,7 @@ class Pending:
 class ChatSettings:
     broker_tools: bool = False
     allow_free_private: bool = False
+    always_use_model: bool = False  # off: a plain price question is answered from one quote call with no model
 
 
 # --- the files. Everything that touches the disk goes through these, so the tests can fence off the owner's folder ---
