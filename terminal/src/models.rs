@@ -47,13 +47,45 @@ pub fn agent_ok(name: &str) -> bool {
     matches!(name, "claude-code" | "codex" | "gemini-cli")
 }
 
+/// How long after one sign-in window was opened for a coding agent another may be.
+pub const LOGIN_GAP: Duration = Duration::from_secs(30);
+
+/// At most one sign-in window per agent per `LOGIN_GAP`: a page that presses the button in a loop must not fill the screen with consoles. Python has the same limit; this one answers before the helper is asked.
+#[derive(Default)]
+pub struct LoginGate {
+    last: Mutex<std::collections::HashMap<String, Instant>>,
+}
+
+impl LoginGate {
+    /// True, and the window begins, when no start for `agent` is younger than `LOGIN_GAP`.
+    pub fn try_start(&self, agent: &str, now: Instant) -> bool {
+        let mut last = self.last.lock().unwrap();
+        if last.get(agent).is_some_and(|began| now.saturating_duration_since(*began) < LOGIN_GAP) {
+            return false;
+        }
+        last.insert(agent.to_string(), now);
+        true
+    }
+
+    /// The window of a start the helper refused (nothing was opened) is given back, so the person can try again after fixing what it said.
+    pub fn forget(&self, agent: &str) {
+        self.last.lock().unwrap().remove(agent);
+    }
+}
+
 pub struct ModelsAdmin {
     source: SettingsSource,
+    login: LoginGate,
 }
 
 impl ModelsAdmin {
     pub fn new(source: SettingsSource) -> Arc<Self> {
-        Arc::new(ModelsAdmin { source })
+        Arc::new(ModelsAdmin { source, login: LoginGate::default() })
+    }
+
+    /// The sign-in windows opened through this server.
+    pub fn login_gate(&self) -> &LoginGate {
+        &self.login
     }
 
     pub fn standard(helpers: Arc<Helpers>) -> Arc<Self> {
@@ -278,6 +310,24 @@ for line in sys.stdin:
         for bad in ["", "Claude-Code", "claude", "--help", "claude-code ", "a;b"] {
             assert!(!agent_ok(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn the_login_gate_allows_one_start_per_agent_per_thirty_seconds() {
+        let gate = LoginGate::default();
+        let t0 = Instant::now();
+        assert!(gate.try_start("claude-code", t0));
+        assert!(!gate.try_start("claude-code", t0), "the same instant");
+        assert!(!gate.try_start("claude-code", t0 + Duration::from_secs(29)));
+        assert!(gate.try_start("codex", t0 + Duration::from_secs(1)), "another agent has its own window");
+        assert!(!gate.try_start("codex", t0 + Duration::from_secs(30)), "the window of codex began at 1 s");
+        assert!(gate.try_start("claude-code", t0 + Duration::from_secs(30)), "30 s after the start it may be opened again");
+        assert!(!gate.try_start("claude-code", t0 + Duration::from_secs(59)), "and that start began a new window");
+        // a start that was refused by the helper (nothing opened) gives its window back
+        gate.forget("codex");
+        assert!(gate.try_start("codex", t0 + Duration::from_secs(31)));
+        // a clock that reads earlier than the recorded start (it cannot) holds the window, it does not open it
+        assert!(!gate.try_start("codex", t0));
     }
 
     #[tokio::test]
