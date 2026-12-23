@@ -17,6 +17,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import Any
 
 from athena.agent.envelope import dumps, fail, ok
@@ -29,11 +30,12 @@ from athena.contracts import AthenaError
 from athena.llm import store
 from athena.llm.agent_client import AGENTS, find_agent, launch_argv, reduced_environment, run_process
 from athena.llm.envfile import DEFAULT_ENV_FILE as ENV_FILE
+from athena.llm.envfile import PROJECT_ROOT
 from athena.llm.families import badge_dict, describe
 from athena.llm.router import PROVIDERS, TIERS, build_router, provider_order
 from athena.llm.store import CHECKS_PATH, KEYS_PATH, SETTINGS_PATH, ModelSettings, check_passed, key_status, load_settings
 
-LIMITS_PATH = safety.LIMITS_PATH  # seam: the owner's broker limits, read only
+LIMITS_PATH = PROJECT_ROOT / safety.LIMITS_PATH  # seam: the owner's broker limits, read only; anchored, not relative to the working directory
 ENVIRON: dict[str, str] | None = None  # seam: None reads the process environment
 AGENT_RUNNER = run_process  # seam: the only thing that starts an agent (for --version)
 
@@ -52,10 +54,12 @@ KEY_HINTS: dict[str, str] = {
     "nvidia": "Create a key at build.nvidia.com (open a model and choose Get API Key).",
 }
 CREATE_NEW_CONSOLE = 0x00000010
-# Checked 24 Dec 2026 with `claude --help` of 2.1.196: it lists the command `auth` ("Manage authentication"); the
-# subcommand `login` was not run or listed by that one help call. The sign-in is the vendor's own: Athena never reads a token.
+# Checked 24 Dec 2026 with Claude Code 2.1.196: `claude auth --help` lists the subcommands login, logout and status, so
+# `claude auth login` exists. The sign-in is the vendor's own: Athena never reads a token.
 LOGIN_ARGS: dict[str, tuple[str, ...]] = {"claude-code": ("auth", "login")}
 LOGIN_GAP_SECONDS = 30.0
+LOGIN_DIR_NAME = "athena-login"  # one scratch folder under the temp folder for every sign-in, reused
+NO_SIGN_IN = "this agent cannot be signed in from here"
 POPEN: Callable[..., Any] = subprocess.Popen  # seam: the only thing that starts a login (tests replace it)
 CLOCK: Callable[[], float] = time.monotonic  # seam: the clock the 30 second limit reads
 _LAST_LAUNCH: dict[str, float] = {}
@@ -91,11 +95,18 @@ def _provider_models(name: str) -> list[dict[str, str]]:
     return list(seen.values())
 
 
-def _providers(settings: ModelSettings) -> list[dict[str, Any]]:
-    keys = key_status(ENV_FILE, ENVIRON, KEYS_PATH)
+def _key_states() -> tuple[dict[str, bool], str | None]:
+    """Which keys are set and, when the key store or settings file cannot be read, a fixed note (and no key counted as set)."""
+    try:
+        return key_status(ENV_FILE, ENVIRON, KEYS_PATH), None
+    except (ValueError, OSError):  # one damaged file must not fail the whole page; its text may hold a key, so it is not repeated
+        return {}, "a key or settings file cannot be read, so no provider is shown as connected"
+
+
+def _providers(settings: ModelSettings, keys: dict[str, bool]) -> list[dict[str, Any]]:
     rows = []
     for name in provider_order(settings.order):
-        if not keys[PROVIDERS[name].key_name]:
+        if not keys.get(PROVIDERS[name].key_name):
             state = "needs_key"
         elif settings.enabled.get(name, True):
             state = "connected"
@@ -137,7 +148,7 @@ def _chat_model() -> dict[str, str] | None:
                               checks_path=CHECKS_PATH, agent_runner=AGENT_RUNNER, private=chat.broker_tools,
                               allow_free_private=chat.allow_free_private)
         names = router.client_for("chat").names
-    except AthenaError:
+    except (AthenaError, ValueError, OSError):  # a damaged keys or settings file: no model to show, not a failed page
         return None
     return badge_dict(describe(names[0])) if names else None
 
@@ -145,14 +156,15 @@ def _chat_model() -> dict[str, str] | None:
 def status() -> dict[str, Any]:
     """Providers, agents, other tools, notes, the subscription warning and the chat model. No key value is in it."""
     settings = load_settings(SETTINGS_PATH) or ModelSettings({}, (), None, False)
+    keys, keys_problem = _key_states()
     return {
-        "providers": _providers(settings),
+        "providers": _providers(settings, {} if keys_problem else keys),
         "agents": [_agent_row(name, settings) for name in AGENTS],
         "others": [dict(row) for row in OTHERS],
         "notes": list(NOTES),
         "warning": SUBSCRIPTION_WARNING,
         "chat_model": _chat_model(),
-        "settings_problem": settings.problem or None,
+        "settings_problem": settings.problem or keys_problem or None,
     }
 
 
@@ -184,7 +196,7 @@ def agent_login(name: str, *, platform: str = sys.platform) -> dict[str, Any]:
     """
     spec = AGENTS.get(name) if isinstance(name, str) else None
     if spec is None or not spec.supported or name not in LOGIN_ARGS:
-        return fail(f"cannot sign in to {name!r} from here" if isinstance(name, str) else "no agent named")
+        return fail(NO_SIGN_IN)  # fixed text: whatever the caller sent is not repeated
     args = LOGIN_ARGS[name]
     path = find_agent(name)
     if path is None:
@@ -200,7 +212,9 @@ def agent_login(name: str, *, platform: str = sys.platform) -> dict[str, Any]:
     except ValueError as exc:
         return fail(str(exc), INSTALL.get(name, ""))
     try:
-        POPEN(argv, cwd=tempfile.mkdtemp(prefix="athena-login-"), env=reduced_environment(),
+        scratch = Path(tempfile.gettempdir()) / LOGIN_DIR_NAME
+        scratch.mkdir(exist_ok=True)
+        POPEN(argv, cwd=str(scratch), env=reduced_environment(),
               creationflags=CREATE_NEW_CONSOLE, close_fds=True)  # not waited for
     except OSError as exc:
         return fail(f"could not start {spec.command} ({type(exc).__name__})")

@@ -152,12 +152,58 @@ def test_sign_in_starts_the_fixed_argv_in_a_new_console(monkeypatch):
     assert kwargs["env"].get("PATH") == os.environ.get("PATH")
 
 
-@pytest.mark.parametrize("name", ["codex", "gemini-cli", "antigravity", "claude-code;calc"])
+@pytest.mark.parametrize("name", ["codex", "gemini-cli", "antigravity", "claude-code;calc", "SECRET-NAME-TEXT", 5, None])
 def test_sign_in_is_refused_for_agents_it_cannot_use(monkeypatch, name):
     popen = installed(monkeypatch)
     result = connections.agent_login(name, platform="win32")
-    assert result["ok"] is False and result["error"]
+    assert result == {"ok": False, "error": "this agent cannot be signed in from here", "hint": ""}  # fixed text, the caller's is not echoed
     assert popen.calls == []
+
+
+def test_every_sign_in_shares_one_scratch_folder(monkeypatch, tmp_path):
+    import tempfile
+    from pathlib import Path
+
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+    popen = installed(monkeypatch)
+    now = [1000.0]
+    monkeypatch.setattr(connections, "CLOCK", lambda: now[0])
+    assert connections.agent_login("claude-code", platform="win32")["ok"] is True
+    now[0] += 31
+    assert connections.agent_login("claude-code", platform="win32")["ok"] is True
+    cwds = {Path(kwargs["cwd"]) for _, kwargs in popen.calls}
+    assert cwds == {tmp_path / "athena-login"} and (tmp_path / "athena-login").is_dir()
+    assert sorted(path.name for path in tmp_path.iterdir() if path.name.startswith("athena-login")) == ["athena-login"]
+
+
+def test_the_limits_path_does_not_depend_on_the_working_directory():
+    import importlib
+
+    from athena.llm.envfile import PROJECT_ROOT
+
+    fresh = importlib.reload(connections)
+    try:
+        assert fresh.LIMITS_PATH.is_absolute() and fresh.LIMITS_PATH == PROJECT_ROOT / ".athena" / "broker.json"
+    finally:
+        importlib.reload(connections)
+
+
+def test_one_damaged_key_file_does_not_fail_the_status(monkeypatch):
+    def broken(*args, **kwargs):
+        raise ValueError("keys.json holds SECRETSECRETSECRET")
+
+    monkeypatch.setattr(connections, "key_status", broken)
+    data = connections.status()
+    assert [row["state"] for row in data["providers"]] == ["needs_key"] * len(data["providers"])
+    assert data["settings_problem"] and "SECRET" not in dumps(data)
+    monkeypatch.setattr(connections, "build_router", lambda **kwargs: (_ for _ in ()).throw(OSError("unreadable")))
+    assert connections.status()["chat_model"] is None
+
+
+def test_a_damaged_keys_file_on_disk_leaves_the_rest_of_the_status(seams):
+    (seams / "keys.json").write_text("{not json SECRETSECRETSECRET", encoding="utf-8")
+    data = connections.status()
+    assert data["agents"] and data["chat_model"] is None and "SECRET" not in dumps(data)
 
 
 def test_sign_in_without_the_cli_says_what_to_install(monkeypatch):
