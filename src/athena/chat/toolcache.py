@@ -10,15 +10,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from athena.agent import tools
 from athena.chat import policy
+from athena.chat.history import TOOL_CACHE_FILE as FILE_NAME  # the name lives with the files that ``history.clear`` deletes
 from athena.ops.filelock import locked, write_json_atomic
 
-FILE_NAME = "tool-cache.json"
 MAX_ENTRIES = 64
 MAX_AGE_SECONDS = 6 * 3600
 MAX_ENTRY_CHARS = 200_000
@@ -48,7 +49,8 @@ SOURCES: dict[str, Callable[[], Path]] = {"warehouse": _warehouse, "fundamentals
 
 
 def source_stamp(names: Sequence[str]) -> list[list] | None:
-    """``[[name, mtime_ns, size], ...]`` for the named stores; None when any is unknown or missing."""
+    """``[[name, mtime_ns, size, wal], ...]`` for the named stores; None when any is unknown or missing. ``wal`` is the
+    ``[mtime_ns, size]`` of the DuckDB ``<path>.wal`` sidecar (a write not yet in the file), or None when there is none."""
     stamp: list[list] = []
     for name in names:
         where = SOURCES.get(name)
@@ -58,8 +60,35 @@ def source_stamp(names: Sequence[str]) -> list[list] | None:
             info = where().stat()
         except OSError:
             return None
-        stamp.append([name, info.st_mtime_ns, info.st_size])
+        try:
+            side = where().with_name(where().name + ".wal").stat()
+            wal: list[int] | None = [side.st_mtime_ns, side.st_size]
+        except OSError:
+            wal = None
+        stamp.append([name, info.st_mtime_ns, info.st_size, wal])
     return stamp
+
+
+def _finite(value: object) -> object:
+    """``value`` with NaN and infinity as None, since JSON has no such numbers (a screen row carries them)."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {key: _finite(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_finite(item) for item in value]
+    return value
+
+
+def storable(name: str, result: dict) -> bool:
+    """Whether a result may be kept: it is ``ok`` and, for ``research``, every part answered (a part that failed may be a
+    passing fault, so it is not kept for hours and the retry runs for real)."""
+    if result.get("ok") is not True:
+        return False
+    data = result.get("data")
+    if name == "research" and isinstance(data, dict):
+        return not any(isinstance(part, dict) and "error" in part for part in data.values())
+    return True
 
 
 def cacheable(name: str) -> bool:
@@ -123,12 +152,13 @@ class ToolCache:
 
     def put(self, name: str, args: dict, result: dict, stamp: list[list]) -> None:
         try:
-            if not cacheable(name) or result.get("ok") is not True:
+            if not cacheable(name) or not storable(name, result):
                 return
-            if len(json.dumps(result, default=str, allow_nan=False)) > MAX_ENTRY_CHARS:
+            text = json.dumps(_finite(result), default=str, allow_nan=False)
+            if len(text) > MAX_ENTRY_CHARS:
                 return
             key = _key(name, args)
-            record = {"key": key, "tool": name, "stamp": stamp, "at": self.now(), "result": json.loads(json.dumps(result, default=str, allow_nan=False))}
+            record = {"key": key, "tool": name, "stamp": stamp, "at": self.now(), "result": json.loads(text)}
             with locked(self.path):
                 entries = [e for e in self._load() if e["key"] != key]
                 self._save([*entries, record])
@@ -146,6 +176,6 @@ def cached_call(cache: ToolCache | None, call: Callable[[str, dict], dict], name
         return hit, True
     stamp = source_stamp(tools.REGISTRY[name].cache_sources)
     result = call(name, args)
-    if stamp is not None and result.get("ok") is True:
+    if stamp is not None and storable(name, result):
         cache.put(name, args, result, stamp)
     return result, False

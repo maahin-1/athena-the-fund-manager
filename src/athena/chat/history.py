@@ -19,12 +19,12 @@ from typing import Any, Literal
 
 from athena.agent.tools import redact
 from athena.brokers.lock import exclusive
-from athena.chat import toolcache
 from athena.llm.envfile import PROJECT_ROOT
 
 CHAT_DIR = PROJECT_ROOT / ".athena" / "chat"
 PENDING_PATH = CHAT_DIR / "pending.json"
 SETTINGS_PATH = CHAT_DIR / "settings.json"
+TOOL_CACHE_FILE = "tool-cache.json"  # the tool cache (``athena.chat.toolcache``) is kept in this folder; ``clear`` deletes it
 PENDING_TTL_SECONDS = 900
 INDIA = timezone(timedelta(hours=5, minutes=30))  # Asia/Kolkata has no summer time, and Windows has no zone database
 ROLES = ("user", "assistant", "tool", "card", "note")
@@ -219,7 +219,7 @@ def clear(root: Path = CHAT_DIR) -> int:
     """Delete the day files, the pending cards and the tool cache; how many files that was. The settings stay."""
     with _locked(root):
         found = [path for path in _files(root)
-                 if path.name in (PENDING_PATH.name, toolcache.FILE_NAME) or _DAY_FILE.fullmatch(path.name)]
+                 if path.name in (PENDING_PATH.name, TOOL_CACHE_FILE) or _DAY_FILE.fullmatch(path.name)]
         for path in found:
             _remove(path)
     return len(found)

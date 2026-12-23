@@ -204,6 +204,56 @@ def test_the_stamp_is_taken_before_the_call(cache, stores):
     assert hit is False  # what was stored carries the older stamp, so it is not served for the changed data
 
 
+def test_a_research_answer_with_a_failed_part_is_not_kept(cache):
+    broken = {"ok": True, "data": {"fundamentals": {"x": 1}, "valuation": {"error": "store busy"}, "verdict": {"y": 2}}, "as_of": "x"}
+    call = Call(broken)
+
+    cached_call(cache, call, "research", {"symbol": "SBIN"})
+    _, hit = cached_call(cache, call, "research", {"symbol": "SBIN"})
+
+    assert hit is False and len(call.made) == 2 and not cache.path.exists()
+
+
+def test_a_research_answer_with_every_part_is_kept(cache):
+    whole = {"ok": True, "data": {"fundamentals": {"x": 1}, "valuation": {"z": 3}, "verdict": {"y": 2}}, "as_of": "x"}
+    call = Call(whole)
+
+    cached_call(cache, call, "research", {"symbol": "SBIN"})
+    _, hit = cached_call(cache, call, "research", {"symbol": "SBIN"})
+
+    assert hit is True and len(call.made) == 1
+
+
+def test_a_result_with_nan_is_kept_with_none_in_its_place(cache):
+    row = {"symbol": "SBIN", "pe": float("nan"), "pb": float("inf"), "close": 1.5}
+    call = Call({"ok": True, "data": [row], "as_of": "x"})
+
+    cached_call(cache, call, "screen", {})
+    second, hit = cached_call(cache, call, "screen", {})
+
+    assert hit is True and len(call.made) == 1
+    assert second["data"] == [{"symbol": "SBIN", "pe": None, "pb": None, "close": 1.5}]
+
+
+def test_a_change_in_the_wal_sidecar_is_a_miss(cache, stores):
+    call = Call()
+    cached_call(cache, call, "quote", {"symbols": ["SBIN"]})
+    assert cached_call(cache, call, "quote", {"symbols": ["SBIN"]})[1] is True
+
+    stores["warehouse"].with_name("warehouse.db.wal").write_text("a write not yet in the file", encoding="utf-8")
+    _, hit = cached_call(cache, call, "quote", {"symbols": ["SBIN"]})
+
+    assert hit is False and len(call.made) == 2
+    assert source_stamp(["warehouse"])[0][3] is not None
+
+
+def test_history_no_longer_imports_the_tool_cache():
+    from athena.chat import history
+
+    assert history.TOOL_CACHE_FILE == toolcache.FILE_NAME == "tool-cache.json"
+    assert not hasattr(history, "toolcache")
+
+
 def test_the_cache_file_is_json_in_the_chat_folder(cache):
     cached_call(cache, Call(), "quote", {"symbols": ["SBIN"]})
 
