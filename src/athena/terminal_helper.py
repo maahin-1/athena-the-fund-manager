@@ -78,7 +78,7 @@ def _jobs(name: str) -> Callable[[Sequence[str]], int]:
 
 
 # --- Connections (Task 7): provider and agent status, the broker guide ---
-CONNECTIONS_OPERATIONS = ("connections_status", "broker_guide")
+CONNECTIONS_OPERATIONS = ("connections_status", "broker_guide", "agent_login")
 
 
 def _connections(name: str) -> Callable[[Sequence[str]], int]:
@@ -86,7 +86,7 @@ def _connections(name: str) -> Callable[[Sequence[str]], int]:
     def run(argv: Sequence[str]) -> int:
         from athena import connections
 
-        return getattr(connections, "broker_guide_op" if name == "broker_guide" else name)(argv)
+        return getattr(connections, {"broker_guide": "broker_guide_op", "agent_login": "agent_login_op"}.get(name, name))(argv)
 
     run.__name__ = name
     return run

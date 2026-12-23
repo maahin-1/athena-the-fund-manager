@@ -1,5 +1,6 @@
 """Connections status and the broker guide: seams on tmp_path, fake agents, a fake environment; no process, no network."""
 import json
+import sys
 
 import pytest
 
@@ -27,7 +28,31 @@ def seams(tmp_path, monkeypatch):
         raise AssertionError("a process was started")
 
     monkeypatch.setattr(connections, "AGENT_RUNNER", no_process)
+
+    def unfaked_start(*args, **kwargs):
+        pytest.fail("unfaked process start")
+
+    monkeypatch.setattr(connections, "POPEN", unfaked_start)
+    monkeypatch.setattr(connections, "_LAST_LAUNCH", {})
     return tmp_path
+
+
+class FakePopen:
+    """Records what the sign-in would start; nothing is started."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, argv, **kwargs):
+        self.calls.append((list(argv), kwargs))
+        return object()
+
+
+def installed(monkeypatch, path="C:/bin/claude.exe"):
+    monkeypatch.setattr(connections, "find_agent", lambda name, path_=None, _p=path: _p if name == "claude-code" else None)
+    popen = FakePopen()
+    monkeypatch.setattr(connections, "POPEN", popen)
+    return popen
 
 
 def put_key(name, value="nvapi-placeholder-value"):
@@ -96,12 +121,108 @@ def test_a_checked_switched_on_chosen_agent_is_connected(monkeypatch):
     assert row["models"][0]["model"] == "default" and row["models"][0]["line"] == "Claude"
 
 
-def test_can_sign_in_needs_a_known_login_command(monkeypatch):
-    assert agent(connections.status(), "claude-code")["can_sign_in"] is False  # LOGIN_ARGS is filled in Task 9
-    monkeypatch.setattr(connections, "LOGIN_ARGS", {"claude-code": ("auth", "login")})
+def test_can_sign_in_follows_login_args(monkeypatch):
     data = connections.status()
     assert agent(data, "claude-code")["can_sign_in"] is True
-    assert agent(data, "codex")["can_sign_in"] is False
+    assert agent(data, "codex")["can_sign_in"] is False and agent(data, "gemini-cli")["can_sign_in"] is False
+    monkeypatch.setattr(connections, "LOGIN_ARGS", {})
+    assert agent(connections.status(), "claude-code")["can_sign_in"] is False
+
+
+def test_sign_in_starts_the_fixed_argv_in_a_new_console(monkeypatch):
+    import os
+    from pathlib import Path
+
+    popen = installed(monkeypatch)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fake-key-value-not-real")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fake-other-value-not-real")
+    result = connections.agent_login("claude-code", platform="win32")
+    assert result["ok"] is True
+    assert result["data"] == {"agent": "claude-code", "started": True,
+                              "next": "Finish signing in in the window that opened, then press Check."}
+    (argv, kwargs), = popen.calls
+    assert argv == [str(Path("C:/bin/claude.exe")), "auth", "login"]
+    assert kwargs["creationflags"] == 0x10 == connections.CREATE_NEW_CONSOLE
+    assert kwargs.get("shell") is not True and kwargs["close_fds"] is True
+    root = Path(__file__).resolve().parents[1]
+    cwd = Path(kwargs["cwd"]).resolve()
+    assert root not in (cwd, *cwd.parents)
+    assert "OPENROUTER_API_KEY" not in kwargs["env"] and "ANTHROPIC_API_KEY" not in kwargs["env"]
+    assert all(not name.upper().endswith(("_KEY", "_TOKEN")) for name in kwargs["env"])
+    assert kwargs["env"].get("PATH") == os.environ.get("PATH")
+
+
+@pytest.mark.parametrize("name", ["codex", "gemini-cli", "antigravity", "claude-code;calc"])
+def test_sign_in_is_refused_for_agents_it_cannot_use(monkeypatch, name):
+    popen = installed(monkeypatch)
+    result = connections.agent_login(name, platform="win32")
+    assert result["ok"] is False and result["error"]
+    assert popen.calls == []
+
+
+def test_sign_in_without_the_cli_says_what_to_install(monkeypatch):
+    result = connections.agent_login("claude-code", platform="win32")  # find_agent is faked to None
+    assert result == {"ok": False, "error": "claude was not found", "hint": connections.INSTALL["claude-code"]}
+
+
+def test_sign_in_off_windows_gives_the_command_to_run(monkeypatch):
+    popen = installed(monkeypatch)
+    result = connections.agent_login("claude-code", platform="linux")
+    assert result == {"ok": False, "error": "open a terminal and run: claude auth login", "hint": ""}
+    assert popen.calls == []
+
+
+def test_a_cmd_shim_is_started_through_its_target(tmp_path, monkeypatch):
+    real = tmp_path / "node_modules" / "pkg" / "bin" / "claude.exe"
+    real.parent.mkdir(parents=True)
+    real.write_bytes(b"")
+    shim = tmp_path / "claude.cmd"
+    shim.write_text('@ECHO off\n"%dp0%\\node_modules\\pkg\\bin\\claude.exe"   %*\n', encoding="utf-8")
+    popen = installed(monkeypatch, str(shim))
+    assert connections.agent_login("claude-code", platform="win32")["ok"] is True
+    assert popen.calls[0][0] == [str(real), "auth", "login"]
+
+
+def test_a_cmd_file_that_is_not_a_shim_is_not_started(tmp_path, monkeypatch):
+    shim = tmp_path / "claude.cmd"
+    shim.write_text("@echo off\nsomething %*\n", encoding="utf-8")
+    popen = installed(monkeypatch, str(shim))
+    result = connections.agent_login("claude-code", platform="win32")
+    assert result["ok"] is False and "command prompt" in result["error"]
+    assert popen.calls == []
+
+
+def test_sign_in_starts_at_most_once_in_thirty_seconds(monkeypatch):
+    popen = installed(monkeypatch)
+    now = [1000.0]
+    monkeypatch.setattr(connections, "CLOCK", lambda: now[0])
+    assert connections.agent_login("claude-code", platform="win32")["ok"] is True
+    now[0] += 29
+    again = connections.agent_login("claude-code", platform="win32")
+    assert again["ok"] is False and "30 seconds" in again["error"] and len(popen.calls) == 1
+    now[0] += 2
+    assert connections.agent_login("claude-code", platform="win32")["ok"] is True and len(popen.calls) == 2
+
+
+def test_a_start_that_fails_is_reported_and_does_not_block_a_retry(monkeypatch):
+    installed(monkeypatch)
+
+    def broken(*args, **kwargs):
+        raise OSError("no")
+
+    monkeypatch.setattr(connections, "POPEN", broken)
+    result = connections.agent_login("claude-code", platform="win32")
+    assert result["ok"] is False and "could not start" in result["error"]
+    assert connections._LAST_LAUNCH == {}
+
+
+def test_the_agent_login_operation_prints_one_envelope(capsys, monkeypatch):
+    installed(monkeypatch)
+    assert connections.agent_login_op(["claude-code"]) == 0
+    out = capsys.readouterr().out
+    assert out.count("\n") == 1 and json.loads(out)["ok"] is (sys.platform == "win32")
+    assert connections.agent_login_op([]) == 0  # no name: refused, nothing started
+    assert json.loads(capsys.readouterr().out)["ok"] is False
 
 
 def test_antigravity_is_listed_as_not_supported_with_the_mcp_pointer():

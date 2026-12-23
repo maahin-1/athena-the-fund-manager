@@ -12,11 +12,14 @@ check), ``ready`` (checked, not switched on or not chosen), ``connected`` (check
 from __future__ import annotations
 
 import contextlib
+import subprocess
 import sys
-from collections.abc import Sequence
+import tempfile
+import time
+from collections.abc import Callable, Sequence
 from typing import Any
 
-from athena.agent.envelope import dumps, ok
+from athena.agent.envelope import dumps, fail, ok
 from athena.agent.t_status import SUBSCRIPTION_WARNING
 from athena.brokers import safety
 from athena.brokers.registry import BROKERS
@@ -24,7 +27,7 @@ from athena.chat.history import SETTINGS_PATH as CHAT_SETTINGS_PATH
 from athena.chat.history import load_chat_settings
 from athena.contracts import AthenaError
 from athena.llm import store
-from athena.llm.agent_client import AGENTS, find_agent, run_process
+from athena.llm.agent_client import AGENTS, find_agent, launch_argv, reduced_environment, run_process
 from athena.llm.envfile import DEFAULT_ENV_FILE as ENV_FILE
 from athena.llm.families import badge_dict, describe
 from athena.llm.router import PROVIDERS, TIERS, build_router, provider_order
@@ -48,7 +51,14 @@ KEY_HINTS: dict[str, str] = {
     "openai": "Create a key at platform.openai.com/api-keys. It is billed per use and is separate from a ChatGPT subscription.",
     "nvidia": "Create a key at build.nvidia.com (open a model and choose Get API Key).",
 }
-LOGIN_ARGS: dict[str, tuple[str, ...]] = {}  # filled in Task 9
+CREATE_NEW_CONSOLE = 0x00000010
+# Checked 24 Dec 2026 with `claude --help` of 2.1.196: it lists the command `auth` ("Manage authentication"); the
+# subcommand `login` was not run or listed by that one help call. The sign-in is the vendor's own: Athena never reads a token.
+LOGIN_ARGS: dict[str, tuple[str, ...]] = {"claude-code": ("auth", "login")}
+LOGIN_GAP_SECONDS = 30.0
+POPEN: Callable[..., Any] = subprocess.Popen  # seam: the only thing that starts a login (tests replace it)
+CLOCK: Callable[[], float] = time.monotonic  # seam: the clock the 30 second limit reads
+_LAST_LAUNCH: dict[str, float] = {}
 OTHERS: tuple[dict[str, str], ...] = (
     {
         "name": "antigravity",
@@ -162,6 +172,47 @@ def broker_guide() -> dict[str, Any]:
         for b in BROKERS
     ]
     return {"configured": configured, "mode": mode, "brokers": brokers, "steps": list(BROKER_STEPS)}
+
+
+def agent_login(name: str, *, platform: str = sys.platform) -> dict[str, Any]:
+    """Open the agent's own sign-in in a new, visible console window. An envelope.
+
+    The command line is fixed (the program found on PATH plus ``LOGIN_ARGS``): no text from a caller is in it, no shell
+    runs it, and the child gets the reduced environment (no API key) and an empty scratch directory. The window is
+    visible on purpose, so the person sees and finishes the vendor's login; Athena never reads what it stores. At most
+    one start per agent in ``LOGIN_GAP_SECONDS``.
+    """
+    spec = AGENTS.get(name) if isinstance(name, str) else None
+    if spec is None or not spec.supported or name not in LOGIN_ARGS:
+        return fail(f"cannot sign in to {name!r} from here" if isinstance(name, str) else "no agent named")
+    args = LOGIN_ARGS[name]
+    path = find_agent(name)
+    if path is None:
+        return fail(f"{spec.command} was not found", INSTALL.get(name, ""))
+    if platform != "win32":
+        return fail(f"open a terminal and run: {spec.command} {' '.join(args)}", "")
+    now = CLOCK()
+    last = _LAST_LAUNCH.get(name)
+    if last is not None and 0 <= now - last < LOGIN_GAP_SECONDS:
+        return fail(f"a sign-in was started less than {LOGIN_GAP_SECONDS:g} seconds ago; finish it in the window that opened")
+    try:
+        argv = launch_argv(path) + list(args)
+    except ValueError as exc:
+        return fail(str(exc), INSTALL.get(name, ""))
+    try:
+        POPEN(argv, cwd=tempfile.mkdtemp(prefix="athena-login-"), env=reduced_environment(),
+              creationflags=CREATE_NEW_CONSOLE, close_fds=True)  # not waited for
+    except OSError as exc:
+        return fail(f"could not start {spec.command} ({type(exc).__name__})")
+    _LAST_LAUNCH[name] = now
+    return ok({"agent": name, "started": True, "next": "Finish signing in in the window that opened, then press Check."})
+
+
+def agent_login_op(argv: Sequence[str]) -> int:
+    with contextlib.redirect_stdout(sys.stderr):
+        result = agent_login(argv[0] if argv else "", platform=sys.platform)
+    print(dumps(result))
+    return 0
 
 
 def _print(load: Any) -> int:
