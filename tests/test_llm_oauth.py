@@ -20,6 +20,17 @@ BASE = "http://127.0.0.1:8123"
 FAKE_KEY = "sk-or-v1-FAKEKEY1234567890"
 
 
+REAL_POST = oauth._post  # the redirect test needs the real poster; every other test gets one that fails when called
+
+
+@pytest.fixture(autouse=True)
+def no_real_openrouter_call(monkeypatch):
+    def unfaked(*args, **kwargs):
+        pytest.fail("unfaked OpenRouter call")
+
+    monkeypatch.setattr(oauth, "_post", unfaked)
+
+
 def b64url(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
 
@@ -113,6 +124,71 @@ def test_a_wrong_state_posts_nothing_and_stores_nothing(paths):
     assert calls == [] and not keys.exists()
 
 
+def test_a_state_with_a_lone_surrogate_is_a_refusal_not_a_crash(paths):
+    pend, keys = paths
+    _, clock, post, calls = _flow(paths)
+    with pytest.raises(oauth.OAuthError):
+        oauth.finish("bad\ud800state", "c", path=pend, keys_path=keys, now=clock, post=post)
+    assert calls == [] and not keys.exists() and pend.exists()  # the waiting flow is left alone
+
+
+@pytest.mark.parametrize("code", ["", "x" * 513, "a b", "a/b", "a\nb", "a\ud800b", "caf\u00e9", "a;b"])
+def test_a_code_that_is_too_long_or_not_url_safe_is_refused_before_the_flow_is_used(paths, code):
+    pend, keys = paths
+    state, clock, post, calls = _flow(paths)
+    with pytest.raises(oauth.OAuthError) as caught:
+        oauth.finish(state, code, path=pend, keys_path=keys, now=clock, post=post)
+    assert str(caught.value) == "the sign-in code is not valid" and calls == [] and pend.exists()
+
+
+def test_a_code_of_the_longest_url_safe_form_is_accepted(paths):
+    pend, keys = paths
+    state, clock, post, calls = _flow(paths)
+    oauth.finish(state, "aZ09._~-" * 64, path=pend, keys_path=keys, now=clock, post=post)
+    assert len(calls) == 1
+
+
+def test_two_finishes_at_once_use_the_flow_once(paths, monkeypatch):
+    import threading
+
+    pend, keys = paths
+    state, clock, post, calls = _flow(paths)
+    gate = threading.Barrier(2)
+    real_read = oauth._read_pending
+
+    def meet_after_reading(path):
+        found = real_read(path)
+        if path == pend:  # both threads have read the waiting flow before either has claimed it
+            try:
+                gate.wait(timeout=5)
+            except threading.BrokenBarrierError:
+                pass
+        return found
+
+    monkeypatch.setattr(oauth, "_read_pending", meet_after_reading)
+    outcomes: list[str] = []
+
+    def attempt():
+        try:
+            oauth.finish(state, "c", path=pend, keys_path=keys, now=clock, post=post)
+            outcomes.append("used")
+        except oauth.OAuthError:
+            outcomes.append("refused")
+
+    threads = [threading.Thread(target=attempt) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert sorted(outcomes) == ["refused", "used"] and len(calls) == 1
+    assert not pend.exists() and not list(pend.parent.glob("pending.json.claimed-*"))
+
+
+def test_the_start_error_names_both_loopback_hosts(paths):
+    with pytest.raises(ValueError, match=r"http://127\.0\.0\.1:<port> or http://localhost:<port>"):
+        oauth.start("http://evil.test:1", path=paths[0])
+
+
 def test_a_flow_older_than_ten_minutes_is_refused(paths):
     pend, keys = paths
     state, clock, post, calls = _flow(paths)
@@ -190,6 +266,7 @@ def test_the_real_poster_refuses_redirects(monkeypatch):
         seen["handlers"] = handlers
         return Opener()
 
+    monkeypatch.setattr(oauth, "_post", REAL_POST)
     monkeypatch.setattr(urllib.request, "build_opener", build)
     with pytest.raises(Exception):
         oauth._post(oauth.EXCHANGE_URL, b"{}", 1)

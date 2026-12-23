@@ -18,6 +18,7 @@ import base64
 import hashlib
 import hmac
 import json
+import os
 import re
 import secrets
 import time
@@ -42,6 +43,8 @@ CALLBACK_PATH = "/oauth/openrouter/callback/"
 KEY_NAME = "OPENROUTER_API_KEY"
 
 _BASE = re.compile(r"(?:127\.0\.0\.1|localhost):([1-9]\d{0,4})")
+_CODE = re.compile(r"[A-Za-z0-9._~\-]{1,512}")  # URL-safe characters only, at most 512 of them
+BASE_RULE = "http://127.0.0.1:<port> or http://localhost:<port>"
 Poster = Callable[[str, bytes, float], bytes]
 
 
@@ -57,7 +60,7 @@ def start(callback_base: str, *, path: Path = PENDING_PATH, now: Callable[[], fl
     """Begin a sign-in: the OpenRouter URL to open. A new start replaces any flow still pending."""
     match = _BASE.fullmatch(callback_base.removeprefix("http://")) if callback_base.startswith("http://") else None
     if match is None or int(match.group(1)) > 65535:
-        raise ValueError("the callback base must be http://127.0.0.1:<port>")
+        raise ValueError(f"the callback base must be {BASE_RULE}")
     state, verifier = secrets.token_urlsafe(24), secrets.token_urlsafe(48)
     store.write_private(Path(path), {"state": state, "verifier": verifier, "created": now()})
     query = urlencode(
@@ -70,8 +73,8 @@ def start(callback_base: str, *, path: Path = PENDING_PATH, now: Callable[[], fl
     return f"{AUTH_URL}?{query}"
 
 
-def _take_pending(path: Path, state: str, now: float) -> str:
-    """The verifier of the pending flow for ``state``. The flow is removed before it is used, so it works once."""
+def _read_pending(path: Path) -> tuple[str, str, float]:
+    """``(state, verifier, created)`` from a pending file; fixed text when there is none or it is not one."""
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
         saved, verifier, created = data["state"], data["verifier"], float(data["created"])
@@ -79,9 +82,31 @@ def _take_pending(path: Path, state: str, now: float) -> str:
             raise TypeError
     except (OSError, ValueError, KeyError, TypeError):
         raise OAuthError("no sign-in is waiting; start it again") from None
-    if not hmac.compare_digest(saved.encode("utf-8"), state.encode("utf-8")):
+    return saved, verifier, created
+
+
+def _same(saved: str, state: str) -> bool:
+    """Whether the two states are equal; a lone surrogate in either is just a different state, never an exception."""
+    return hmac.compare_digest(saved.encode("utf-8", "surrogatepass"), state.encode("utf-8", "surrogatepass"))
+
+
+def _take_pending(path: Path, state: str, now: float) -> str:
+    """The verifier of the pending flow for ``state``. The flow is claimed with one rename before it is used, so that of two
+    finishes at once only one gets it, and it works once."""
+    saved, _, _ = _read_pending(path)
+    if not _same(saved, state):  # a request with the wrong state leaves the waiting flow alone
         raise OAuthError("this sign-in does not match the one that was started")
-    Path(path).unlink(missing_ok=True)
+    claimed = Path(path).with_name(f"{Path(path).name}.claimed-{secrets.token_hex(8)}")
+    try:
+        os.replace(path, claimed)
+    except OSError:
+        raise OAuthError("no sign-in is waiting; start it again") from None  # another finish got it first
+    try:
+        saved, verifier, created = _read_pending(claimed)
+    finally:
+        claimed.unlink(missing_ok=True)
+    if not _same(saved, state):
+        raise OAuthError("this sign-in does not match the one that was started")
     if not 0 <= now - created <= TTL_SECONDS:
         raise OAuthError("the sign-in took too long; start it again")
     return verifier
@@ -113,6 +138,8 @@ def finish(
     post: Poster | None = None,
 ) -> None:
     """Exchange ``code`` and store the key. Raises ``OAuthError`` with fixed text; a flow is used once, failed or not."""
+    if not isinstance(code, str) or not _CODE.fullmatch(code):  # checked first: a malformed request does not use up the flow
+        raise OAuthError("the sign-in code is not valid")
     verifier = _take_pending(path, state, now())
     body = json.dumps({"code": code, "code_verifier": verifier, "code_challenge_method": "S256"}).encode("utf-8")
     try:

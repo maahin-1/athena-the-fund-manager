@@ -60,11 +60,11 @@ def oauth_start(argv: Sequence[str]) -> int:
     from athena.llm import oauth
 
     if len(argv) != 1:
-        return _print(fail("expected the callback base", "http://127.0.0.1:<port>"))
+        return _print(fail("expected the callback base", oauth.BASE_RULE))
     try:
         url = oauth.start(argv[0], path=oauth.PENDING_PATH)
     except ValueError:  # its message names the rule, not the value
-        return _print(fail("the callback base is not accepted", "http://127.0.0.1:<port>"))
+        return _print(fail("the callback base is not accepted", oauth.BASE_RULE))
     except OSError as error:
         return _store_fault(f"the sign-in could not be saved: {type(error).__name__}", "check that .athena can be written")
     return _print(ok({"url": url}))
