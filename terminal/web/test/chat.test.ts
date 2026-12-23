@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { CHAT_FOOTER, liveCardId, messageToSend, noticeFor, readHistory, readJob, stepText, type ChatEntry, type JobStatus } from '../src/chat';
+import { badgeText, CHAT_FOOTER, liveCardId, messageToSend, noticeFor, readBadge, readHistory, readJob, stepText, type ChatEntry, type JobStatus } from '../src/chat';
 import { VERDICT_NOTICE } from '../src/disclaimer';
 import { CHAT_OFFERED_KEY, deserialize, offerChat, PRESET_NAMES, PRESETS, serialize } from '../src/layout';
 
@@ -24,6 +24,47 @@ describe('readJob', () => {
     expect(stepText(at({ n: 2, tool: 'research', say: 'reading' }))).toBe('working: step 2 of 8, research');
     expect(stepText(at({ n: 1, tool: null, say: '' }))).toBe('working: step 1 of 8');
     expect(stepText(at(null))).toBe('working');
+  });
+});
+
+const BADGE = { source: 'openrouter:nvidia/nemotron-3-ultra-550b-a55b:free', provider: 'openrouter', model: 'nvidia/nemotron-3-ultra-550b-a55b:free', family: 'nvidia', family_name: 'NVIDIA', line: 'Nemotron', route: 'api' };
+const AGENT_BADGE = { source: 'claude-code:default', provider: 'claude-code', model: 'default', family: 'anthropic', family_name: 'Anthropic', line: 'Claude', route: 'agent' };
+
+describe('the job route and the model badge', () => {
+  it('readJob reads route and a model badge', () => {
+    const fast = readJob(job({ state: 'done', route: 'fast', model: null }))!;
+    expect(fast.route).toBe('fast');
+    expect(fast.model).toBeNull();
+    const viaModel = readJob(job({ state: 'done', route: 'model', model: BADGE }))!;
+    expect(viaModel.route).toBe('model');
+    expect(viaModel.model).toEqual({ source: BADGE.source, provider: 'openrouter', model: BADGE.model, family: 'nvidia', familyName: 'NVIDIA', line: 'Nemotron', route: 'api' });
+    expect(readJob(job({ state: 'done', route: 'weird' }))!.route).toBe('model'); // an unknown route is the model's
+    expect(readJob(job())!.route).toBe('model'); // a status with no route (an older server)
+    expect(readBadge(AGENT_BADGE)?.route).toBe('agent');
+    expect(readBadge({ ...BADGE, route: 'unknown' })?.route).toBe('unknown');
+  });
+
+  it('readJob drops a badge of the wrong shape', () => {
+    for (const bad of [5, 'x', [], { ...BADGE, route: 'elsewhere' }, { ...BADGE, line: 4 }, { ...BADGE, family_name: undefined }, { ...BADGE, provider: null }, { ...BADGE, source: '' }]) {
+      expect(readBadge(bad), JSON.stringify(bad)).toBeNull();
+      const j = readJob(job({ state: 'done', reply: 'kept', model: bad }))!;
+      expect(j.model).toBeNull();
+      expect(j.reply).toBe('kept'); // the job itself is still read
+    }
+    const extra = readBadge({ ...BADGE, key: 'SECRET', token: 'T' })!;
+    expect(Object.keys(extra).sort()).toEqual(['family', 'familyName', 'line', 'model', 'provider', 'route', 'source']); // a planted field is not carried
+  });
+
+  it('badgeText for api, agent, fast, none and next', () => {
+    expect(badgeText(readBadge(BADGE), {})).toBe('Nemotron · NVIDIA · API key (openrouter)');
+    expect(badgeText(readBadge(AGENT_BADGE), {})).toBe('Claude · Anthropic · coding agent (claude-code)');
+    expect(badgeText(readBadge(BADGE), { next: true })).toBe('next: Nemotron · NVIDIA · API key (openrouter)');
+    expect(badgeText(null, {})).toBe('no model set up');
+    expect(badgeText(null, { next: true })).toBe('no model set up'); // nothing is next
+    expect(badgeText(null, { route: 'fast' })).toBe('answered directly · no model');
+    expect(badgeText(readBadge(BADGE), { route: 'fast' })).toBe('answered directly · no model'); // a fast answer used no model, whatever the badge says
+    expect(badgeText(readBadge(BADGE), { route: 'model' })).toBe('Nemotron · NVIDIA · API key (openrouter)');
+    expect(badgeText(readBadge({ ...BADGE, route: 'unknown' }), {})).toBe('Nemotron · NVIDIA (openrouter)');
   });
 });
 
