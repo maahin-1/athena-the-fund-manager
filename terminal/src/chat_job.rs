@@ -82,7 +82,7 @@ pub struct ClearHold {
 impl ClearHold {
     pub fn cleared(self) {
         let mut t = self.jobs.state.lock().unwrap();
-        *t = Turn { id: t.id, clearing: true, phase: Phase::Idle, since: Instant::now(), seconds: 0, step: Value::Null, reply: Value::Null, card: Value::Null, disclaimer: false, steps: 0, error: None };
+        *t = Turn { id: t.id, clearing: true, phase: Phase::Idle, since: Instant::now(), seconds: 0, step: Value::Null, reply: Value::Null, card: Value::Null, disclaimer: false, steps: 0, route: "model", model: Value::Null, error: None };
     }
 }
 
@@ -112,6 +112,10 @@ struct Turn {
     card: Value,
     disclaimer: bool,
     steps: u64,
+    /// `"model"` or `"fast"`: how the last answer was made.
+    route: &'static str,
+    /// The model badge of the last answer, or Null.
+    model: Value,
     error: Option<String>,
 }
 
@@ -121,6 +125,8 @@ struct Answer {
     card: Value,
     disclaimer: bool,
     steps: u64,
+    route: &'static str,
+    model: Value,
 }
 
 pub struct ChatJobs {
@@ -136,7 +142,7 @@ impl ChatJobs {
 
     /// As `new`, with another limit (the tests' short one).
     pub fn with_limit(launch: Launcher, limit: Duration) -> Arc<Self> {
-        let idle = Turn { id: 0, clearing: false, phase: Phase::Idle, since: Instant::now(), seconds: 0, step: Value::Null, reply: Value::Null, card: Value::Null, disclaimer: false, steps: 0, error: None };
+        let idle = Turn { id: 0, clearing: false, phase: Phase::Idle, since: Instant::now(), seconds: 0, step: Value::Null, reply: Value::Null, card: Value::Null, disclaimer: false, steps: 0, route: "model", model: Value::Null, error: None };
         Arc::new(ChatJobs { state: Mutex::new(idle), launch, limit })
     }
 
@@ -173,7 +179,7 @@ impl ChatJobs {
             Phase::Done => ("done", t.seconds),
             Phase::Failed => ("failed", t.seconds),
         };
-        json!({"id": t.id, "state": state, "seconds": seconds, "step": t.step, "reply": t.reply, "card": t.card, "disclaimer": t.disclaimer, "steps": t.steps, "error": t.error})
+        json!({"id": t.id, "state": state, "seconds": seconds, "step": t.step, "reply": t.reply, "card": t.card, "disclaimer": t.disclaimer, "steps": t.steps, "route": t.route, "model": t.model, "error": t.error})
     }
 
     /// Start a turn unless one is running.
@@ -190,7 +196,7 @@ impl ChatJobs {
                 return Err(StartError::Clearing);
             }
             let id = t.id + 1;
-            *t = Turn { id, clearing: false, phase: Phase::Running, since: Instant::now(), seconds: 0, step: Value::Null, reply: Value::Null, card: Value::Null, disclaimer: false, steps: 0, error: None };
+            *t = Turn { id, clearing: false, phase: Phase::Running, since: Instant::now(), seconds: 0, step: Value::Null, reply: Value::Null, card: Value::Null, disclaimer: false, steps: 0, route: "model", model: Value::Null, error: None };
             id
         };
         let me = self.clone();
@@ -230,6 +236,7 @@ impl ChatJobs {
         match outcome {
             Ok(Ok(answer)) => {
                 (t.phase, t.reply, t.card, t.disclaimer, t.steps) = (Phase::Done, answer.reply, answer.card, answer.disclaimer, answer.steps);
+                (t.route, t.model) = (answer.route, answer.model);
             }
             Ok(Err(text)) | Err(text) => (t.phase, t.error) = (Phase::Failed, Some(text)),
         }
@@ -299,7 +306,20 @@ fn read_done(v: &Value) -> Option<Answer> {
             json!({"id": short(&c["id"], 64)?, "kind": short(&c["kind"], 32)?, "title": short(&c["title"], MAX_CARD_TEXT)?, "lines": lines})
         }
     };
-    Some(Answer { reply, card, disclaimer: v["disclaimer"].as_bool()?, steps: v["steps"].as_u64()? })
+    let route = if v["route"].as_str() == Some("fast") { "fast" } else { "model" };
+    Some(Answer { reply, card, disclaimer: v["disclaimer"].as_bool()?, steps: v["steps"].as_u64()?, route, model: read_model(&v["model"]) })
+}
+
+/// The model badge, copied field by field and cut to its lengths; any other shape (a missing field, a route that is not known, a non-object) is Null, and the answer is still accepted.
+fn read_model(v: &Value) -> Value {
+    let read = || -> Option<Value> {
+        let route = match v["route"].as_str()? {
+            r @ ("api" | "agent" | "unknown") => r,
+            _ => return None,
+        };
+        Some(json!({"source": short(&v["source"], 120)?, "provider": short(&v["provider"], 40)?, "model": short(&v["model"], 100)?, "family": short(&v["family"], 32)?, "family_name": short(&v["family_name"], 40)?, "line": short(&v["line"], 40)?, "route": route}))
+    };
+    read().unwrap_or(Value::Null)
 }
 
 #[cfg(test)]
@@ -385,6 +405,50 @@ print(json.dumps({"event": "done", "reply": None, "card": card, "disclaimer": Fa
         let s = settled(&j).await;
         assert_eq!(s["card"], json!({"id": "0123456789abcdef", "kind": "tool", "title": "Run a backtest?", "lines": ["a", "b"]}));
         assert!(!s.to_string().contains("SECRET"), "{s}");
+    }
+
+    #[tokio::test]
+    async fn a_done_line_carries_the_route_and_only_the_known_model_fields() {
+        let Some(launch) = running(
+            r#"
+import json, sys
+sys.stdin.read()
+model = {"source": "nvidia", "provider": "nvidia", "model": "llama-3", "family": "meta", "family_name": "Meta Llama", "line": "Llama 3", "route": "api", "key": "SECRETKEY"}
+print(json.dumps({"event": "done", "reply": "hi", "card": None, "disclaimer": False, "steps": 1, "route": "fast", "model": model}), flush=True)
+"#,
+        ) else { return };
+        let j = ChatJobs::new(launch);
+        j.start(message("hi")).unwrap();
+        let s = settled(&j).await;
+        assert_eq!(s["state"], "done");
+        assert_eq!(s["route"], "fast");
+        assert_eq!(s["model"], json!({"source": "nvidia", "provider": "nvidia", "model": "llama-3", "family": "meta", "family_name": "Meta Llama", "line": "Llama 3", "route": "api"}));
+        assert!(!s.to_string().contains("SECRETKEY"), "{s}");
+    }
+
+    #[tokio::test]
+    async fn a_model_badge_of_the_wrong_shape_becomes_null() {
+        let Some(launch) = running("import json, sys\nsys.stdin.read()\nprint(json.dumps({'event': 'done', 'reply': 'kept', 'card': None, 'disclaimer': False, 'steps': 1, 'route': 'weird', 'model': 5}))") else { return };
+        let j = ChatJobs::new(launch);
+        j.start(message("hi")).unwrap();
+        let s = settled(&j).await;
+        assert_eq!((s["state"].as_str(), s["reply"].as_str(), s["route"].as_str()), (Some("done"), Some("kept"), Some("model")), "the reply is kept and an unknown route is the model's");
+        assert_eq!(s["model"], Value::Null);
+    }
+
+    #[test]
+    fn a_model_badge_is_cut_to_its_lengths_and_an_unknown_route_or_missing_field_is_refused() {
+        let mut badge = json!({"source": "s".repeat(500), "provider": "p".repeat(500), "model": "m".repeat(500), "family": "f".repeat(500), "family_name": "n".repeat(500), "line": "l".repeat(500), "route": "agent"});
+        let done = |model: Value| json!({"event": "done", "reply": null, "card": null, "disclaimer": false, "steps": 0, "model": model});
+        let m = read_done(&done(badge.clone())).unwrap().model;
+        let lens: Vec<usize> = ["source", "provider", "model", "family", "family_name", "line"].iter().map(|k| m[*k].as_str().unwrap().len()).collect();
+        assert_eq!(lens, [120, 40, 100, 32, 40, 40]);
+        badge["route"] = json!("elsewhere");
+        assert_eq!(read_done(&done(badge.clone())).unwrap().model, Value::Null);
+        badge["route"] = json!("unknown");
+        badge.as_object_mut().unwrap().remove("line");
+        assert_eq!(read_done(&done(badge)).unwrap().model, Value::Null);
+        assert_eq!(read_done(&json!({"event": "done", "reply": null, "card": null, "disclaimer": false, "steps": 0})).unwrap().route, "model", "a done line without a route is the model's");
     }
 
     #[tokio::test]
