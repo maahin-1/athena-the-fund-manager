@@ -812,6 +812,31 @@ abbr.fact { text-decoration: underline dotted; cursor: help; }
 .set-warning-text { color: var(--label); }
 .set-agent { border-top: 1px solid var(--border); padding-top: 4px; }
 .set-reason, .set-hint, .set-check-result { flex-basis: 100%; }
+/* connections area of the chat column */
+.conn { display: flex; flex-direction: column; gap: 8px; }
+.conn-top { justify-content: flex-end; }
+.conn-provider, .conn-agent, .conn-unsup { border-top: 1px solid var(--border); padding-top: 4px; display: flex; flex-direction: column; gap: 4px; }
+.conn-head { justify-content: space-between; }
+.conn-state { color: var(--fg-dim); text-align: right; overflow-wrap: anywhere; }
+.conn-state.up { color: var(--up); }
+.conn-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.conn-actions:empty { display: none; }
+.conn-key { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
+.conn-key-input { flex: 1; min-width: 80px; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 3px; padding: 2px 4px; font: inherit; }
+.conn-hint, .conn-install, .conn-reason, .conn-connect-note, .conn-agent-note, .conn-check-result, .conn-warning, .conn-problem { overflow-wrap: anywhere; }
+.conn-warning { color: var(--label); }
+.conn-models { margin: 0; padding-left: 16px; overflow-wrap: anywhere; }
+/* broker guide (Connections view and the Portfolio empty state) */
+.broker-guide { display: flex; flex-direction: column; gap: 6px; }
+.bg-broker { border-top: 1px solid var(--border); padding-top: 4px; display: flex; flex-direction: column; gap: 3px; align-items: flex-start; }
+.bg-broker.bg-configured { border-left: 2px solid var(--accent); padding-left: 4px; }
+.bg-head, .bg-setting { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; }
+.bg-setting-name { font-family: Consolas, monospace; overflow-wrap: anywhere; }
+.bg-pill { border: 1px solid var(--border); border-radius: 8px; padding: 0 6px; font-size: 10px; color: var(--fg-dim); }
+.bg-pill.bg-set { color: var(--up); }
+.bg-pill.bg-unset, .bg-pill.bg-warn { color: var(--label); }
+.bg-mode, .bg-step, .bg-notes, .bg-copied { overflow-wrap: anywhere; }
+.bg-actions { gap: 6px; }
 /* first-run screen and help text */
 .firstrun { position: fixed; inset: 0; z-index: 1000; display: flex; align-items: center; justify-content: center; background: rgba(0, 0, 0, 0.6); padding: 12px; }
 .firstrun-card { background: var(--bg-panel); color: var(--fg); border: 1px solid var(--border); border-radius: 6px; max-width: 560px; max-height: 100%; width: 100%; overflow-y: auto; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; }
