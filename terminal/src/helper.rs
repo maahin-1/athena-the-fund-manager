@@ -151,6 +151,10 @@ pub enum HelperOp {
     BrokerGuide,
     /// A coding agent's own sign-in, opened in a window of its own.
     AgentLogin,
+    /// Begin the OpenRouter sign-in: makes the pending flow and answers with the address to open.
+    OauthStart,
+    /// Finish it: exchange the code and store the key. The code works once.
+    OauthFinish,
 }
 
 impl HelperOp {
@@ -167,6 +171,8 @@ impl HelperOp {
             HelperOp::JobsSet | HelperOp::JobsRun => false,
             // a sign-in window that may have opened is not opened a second time by a retry
             HelperOp::AgentLogin => false,
+            // a start replaces the pending flow, and a finish spends a one-time code: a repeat of either could undo or lose what the first did
+            HelperOp::OauthStart | HelperOp::OauthFinish => false,
         }
     }
 
@@ -193,6 +199,8 @@ impl HelperOp {
             HelperOp::ConnectionsStatus => "connections_status",
             HelperOp::BrokerGuide => "broker_guide",
             HelperOp::AgentLogin => "agent_login",
+            HelperOp::OauthStart => "oauth_openrouter_start",
+            HelperOp::OauthFinish => "oauth_openrouter_finish",
         }
     }
 }
@@ -476,5 +484,15 @@ for line in sys.stdin:
         // a sign-in that may have started is reported as such and never run a second time
         assert_eq!(HelperResult::Failed("no_answer").next(HelperOp::AgentLogin.idempotent()), Next::Stop(Why::MayHaveRun));
         assert_eq!(HelperResult::Failed("no_answer").next(HelperOp::ConnectionsStatus.idempotent()), Next::RunCommand);
+    }
+
+    #[test]
+    fn the_oauth_operations_are_named_as_python_names_them_and_are_never_repeated() {
+        // a start replaces the pending flow and a finish uses the code once: a retry of either could undo or spend what the first did
+        for op in [HelperOp::OauthStart, HelperOp::OauthFinish] {
+            assert_eq!(op.idempotent(), false, "{op:?}");
+            assert_eq!(HelperResult::Failed("no_answer").next(op.idempotent()), Next::Stop(Why::MayHaveRun), "{op:?}");
+        }
+        assert_eq!([HelperOp::OauthStart, HelperOp::OauthFinish].map(HelperOp::kind), ["oauth_openrouter_start", "oauth_openrouter_finish"]);
     }
 }

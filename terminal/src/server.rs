@@ -1315,6 +1315,83 @@ async fn agent_login_post(State(state): State<AppState>, Path(name): Path<String
     }
 }
 
+/// What a sign-in address from the helper must start with: OpenRouter's own page, nothing else is opened for the person.
+const OPENROUTER_AUTH: &str = "https://openrouter.ai/auth?";
+
+/// The OAuth `state`: 32 random bytes as 64 lowercase hex characters.
+pub fn oauth_state_ok(state: &str) -> bool {
+    state.len() == 64 && state.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The OAuth `code`: 1 to 256 of `[A-Za-z0-9._~-]`, so nothing in it is markup, a path or a command.
+pub fn oauth_code_ok(code: &str) -> bool {
+    (1..=256).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-'))
+}
+
+/// Begin the OpenRouter sign-in. The browser comes back to this server as `localhost`, the one name OpenRouter's page documents for a callback; the server listens on 127.0.0.1 only and its Host check accepts both names.
+/// Only the address is passed on, and only when it is OpenRouter's.
+async fn oauth_start_post(State(state): State<AppState>) -> Response {
+    match state.models.ask(HelperOp::OauthStart, vec![format!("http://localhost:{}", state.port)]).await {
+        Ok(data) => match data["url"].as_str().filter(|url| url.starts_with(OPENROUTER_AUTH)) {
+            Some(url) => Json(serde_json::json!({"url": url})).into_response(),
+            None => chat_error(StatusCode::BAD_GATEWAY, "the sign-in address was not OpenRouter's"),
+        },
+        Err(fault) => connections_fault(fault, StatusCode::BAD_GATEWAY, true),
+    }
+}
+
+const CALLBACK_CONNECTED: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Athena</title></head><body><p>OpenRouter is connected. You can close this tab and go back to Athena.</p></body></html>";
+const CALLBACK_FAILED: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Athena</title></head><body><p>OpenRouter was not connected. Close this tab, go back to Athena and press Connect again.</p></body></html>";
+
+/// The page OpenRouter's redirect lands on: fixed HTML, nothing from the request or from the helper in it, no script, nothing to load or frame.
+fn callback_page(connected: bool) -> Response {
+    let (status, body) = if connected { (StatusCode::OK, CALLBACK_CONNECTED) } else { (StatusCode::BAD_REQUEST, CALLBACK_FAILED) };
+    (
+        status,
+        [
+            ("content-type", "text/html; charset=utf-8"),
+            ("content-security-policy", "default-src 'none'; frame-ancestors 'none'"),
+            ("cache-control", "no-store"),
+            ("referrer-policy", "no-referrer"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+/// The value of the one `code` parameter of a query; none when it is absent or given twice.
+fn callback_code(query: &str) -> Option<&str> {
+    let mut found = None;
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if key == "code" && found.replace(value).is_some() {
+            return None;
+        }
+    }
+    found
+}
+
+/// `GET /oauth/openrouter/callback/:state?code=...`, outside `/api/` (a browser coming back from another site has no launch token): `guard` checks the Host. The state and the code are checked for their
+/// shape before the helper sees them; the helper checks the state against the one flow it holds and spends it. The request is read by hand, so no refusal of an extractor can quote it. The answer never repeats it.
+async fn oauth_callback(State(state): State<AppState>, request: Request) -> Response {
+    if request.method() != Method::GET {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response(); // a HEAD or a link preview must not spend the code
+    }
+    let uri = request.uri();
+    let sign_in_state = uri.path().strip_prefix("/oauth/openrouter/callback/").filter(|s| oauth_state_ok(s));
+    let code = uri.query().and_then(callback_code).filter(|c| oauth_code_ok(c));
+    let (Some(sign_in_state), Some(code)) = (sign_in_state, code) else { return callback_page(false) };
+    match state.models.ask(HelperOp::OauthFinish, vec![sign_in_state.to_string(), code.to_string()]).await {
+        Ok(_) => callback_page(true),
+        Err(crate::models::Fault::Unavailable(_)) => {
+            let mut page = callback_page(false);
+            *page.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+            page
+        }
+        Err(_) => callback_page(false),
+    }
+}
+
 async fn api_setup(State(state): State<AppState>) -> Response {
     match state.models.ask(HelperOp::SetupStatus, Vec::new()).await {
         Ok(data) => Json(data).into_response(),
@@ -1502,6 +1579,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/connections", get(connections_get))
         .route("/api/brokers/guide", get(broker_guide_get))
         .route("/api/models/agents/:name/login", axum::routing::post(agent_login_post).layer(axum::extract::DefaultBodyLimit::max(1024)))
+        .route("/api/models/oauth/openrouter", axum::routing::post(oauth_start_post).layer(axum::extract::DefaultBodyLimit::max(1024)))
+        .route("/oauth/openrouter/callback/:state", get(oauth_callback))
         .route("/api/setup", get(api_setup))
         .route("/api/jobs/table", get(jobs_table).put(jobs_table_put))
         .route("/api/jobs/:name", axum::routing::put(jobs_put).layer(axum::extract::DefaultBodyLimit::max(SETTINGS_BODY_MAX)))
@@ -2887,6 +2966,7 @@ for line in sys.stdin:
         ("/api/connections", "/api/connections", false),
         ("/api/brokers/guide", "/api/brokers/guide", false),
         ("/api/models/agents/:name/login", "/api/models/agents/codex/login", false),
+        ("/api/models/oauth/openrouter", "/api/models/oauth/openrouter", false),
         ("/api/setup", "/api/setup", false),
         ("/api/jobs/table", "/api/jobs/table", false),
         ("/api/jobs/:name", "/api/jobs/prices", false),
@@ -3628,6 +3708,204 @@ for line in sys.stdin:
         assert_eq!(r.status(), 502);
         assert_eq!(r.json::<serde_json::Value>().await.unwrap(), serde_json::json!({"error": "no tools", "hint": "see docs"}));
         stop.cancel();
+    }
+
+    // ---- OpenRouter sign-in: the start route (private) and the callback page (public path, Host checked) ----
+
+    const STATE: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const AUTH_URL: &str = "https://openrouter.ai/auth?callback_url=http%3A%2F%2Flocalhost%3A1%2Foauth&code_challenge=abc&code_challenge_method=S256";
+
+    fn oauth_ops(op: HelperOp) -> HelperResult {
+        envelope(match op {
+            HelperOp::OauthStart => r#"{"ok":true,"data":{"url":"https://openrouter.ai/auth?callback_url=http%3A%2F%2Flocalhost%3A1%2Foauth&code_challenge=abc&code_challenge_method=S256","key":"sk-or-v1-PLANTED"}}"#,
+            // a helper that misbehaves: the key a stand-in plants must never reach the page
+            _ => r#"{"ok":true,"data":{"provider":"openrouter","key":"sk-or-v1-PLANTED"}}"#,
+        })
+    }
+
+    fn callback(port: u16, state: &str, query: &str) -> reqwest::RequestBuilder {
+        reqwest::Client::new().get(format!("http://127.0.0.1:{port}/oauth/openrouter/callback/{state}{query}"))
+    }
+
+    /// The headers of the callback page, exactly.
+    fn assert_callback_headers(headers: &reqwest::header::HeaderMap, what: &str) {
+        for (name, value) in [
+            ("content-type", "text/html; charset=utf-8"),
+            ("content-security-policy", "default-src 'none'; frame-ancestors 'none'"),
+            ("cache-control", "no-store"),
+            ("referrer-policy", "no-referrer"),
+        ] {
+            assert_eq!(headers.get(name).and_then(|v| v.to_str().ok()), Some(value), "{what}: {name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn oauth_start_needs_the_token_and_returns_only_an_openrouter_url() {
+        let (port, _state, stop, asked) = start_models(oauth_ops).await;
+        let path = "/api/models/oauth/openrouter";
+        let plain = reqwest::Client::new();
+        let none = plain.post(format!("http://127.0.0.1:{port}{path}")).send().await.unwrap();
+        assert_eq!(none.status(), 403);
+        assert_eq!(none.json::<serde_json::Value>().await.unwrap()["code"], "token");
+        assert_eq!(plain.post(format!("http://127.0.0.1:{port}{path}")).header(TOKEN_HEADER, "f".repeat(64)).send().await.unwrap().status(), 403);
+        assert_eq!(client().post(format!("http://127.0.0.1:{port}{path}")).header("Origin", "http://evil.test").send().await.unwrap().status(), 403);
+        assert_eq!(client().get(format!("http://127.0.0.1:{port}{path}")).send().await.unwrap().status(), 405, "only a POST starts a sign-in");
+        assert_eq!(asked.lock().unwrap().len(), 0, "a refused request never reaches the helper");
+
+        let r = page_request(port, Method::POST, path).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        let text = r.text().await.unwrap();
+        assert!(!text.contains("PLANTED"), "only the address is passed on: {text}");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&text).unwrap(), serde_json::json!({"url": AUTH_URL}));
+        // the browser is sent back to `localhost`, the one name OpenRouter documents; the server answers it as it does 127.0.0.1
+        assert_eq!(*asked.lock().unwrap(), vec![(HelperOp::OauthStart, vec![format!("http://localhost:{port}")])]);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn oauth_start_refuses_a_helper_url_that_is_not_openrouter() {
+        let cases: [fn(HelperOp) -> HelperResult; 8] = [
+            |_| envelope(r#"{"ok":true,"data":{"url":"https://evil.test/auth?callback_url=x"}}"#),
+            |_| envelope(r#"{"ok":true,"data":{"url":"http://openrouter.ai/auth?x=1"}}"#),
+            |_| envelope(r#"{"ok":true,"data":{"url":"https://openrouter.ai.evil.test/auth?x=1"}}"#),
+            |_| envelope(r#"{"ok":true,"data":{"url":"https://openrouter.ai/auth"}}"#),
+            |_| envelope(r#"{"ok":true,"data":{"url":"https://openrouter.ai@evil.test/auth?x=1"}}"#),
+            |_| envelope(r#"{"ok":true,"data":{"url":null}}"#),
+            |_| envelope(r#"{"ok":true,"data":{"url":5}}"#),
+            |_| envelope(r#"{"ok":true,"data":{}}"#),
+        ];
+        for (i, reply) in cases.into_iter().enumerate() {
+            let (port, _state, stop, asked) = start_models(reply).await;
+            let r = page_request(port, Method::POST, "/api/models/oauth/openrouter").send().await.unwrap();
+            assert_eq!(r.status(), 502, "case {i}");
+            assert_eq!(r.json::<serde_json::Value>().await.unwrap(), serde_json::json!({"error": "the sign-in address was not OpenRouter's"}), "case {i}");
+            assert_eq!(asked.lock().unwrap().len(), 1, "case {i}");
+            stop.cancel();
+        }
+        // a helper that is busy or refuses says so, and a refusal is not a url
+        let (port, _state, stop, _asked) = start_models(|_| HelperResult::Refused(crate::bounded::Refusal::QueueFull { capacity: 8 })).await;
+        let r = page_request(port, Method::POST, "/api/models/oauth/openrouter").send().await.unwrap();
+        assert_eq!(r.status(), 503);
+        assert_eq!(r.json::<serde_json::Value>().await.unwrap()["reason"], "queue_full");
+        stop.cancel();
+        let (port, _state, stop, _asked) = start_models(|_| envelope(r#"{"ok":false,"error":"the callback base is not accepted","hint":"x"}"#)).await;
+        assert_eq!(page_request(port, Method::POST, "/api/models/oauth/openrouter").send().await.unwrap().status(), 502);
+        stop.cancel();
+    }
+
+    #[test]
+    fn the_oauth_state_and_code_have_fixed_shapes() {
+        assert!(oauth_state_ok(STATE) && oauth_state_ok(&"a".repeat(64)) && oauth_state_ok(&"0".repeat(64)));
+        for bad in ["", "abc", &"a".repeat(63), &"a".repeat(65), &"A".repeat(64), &"g".repeat(64), &format!("{}%61", "a".repeat(62)), &format!("{}\n", "a".repeat(63)), &format!("{}.", "a".repeat(63)), "../../../etc/passwd"] {
+            assert!(!oauth_state_ok(bad), "{bad:?}");
+        }
+        assert!(oauth_code_ok("a") && oauth_code_ok(&"a".repeat(256)) && oauth_code_ok("Az09._~-") && oauth_code_ok("2f1c-9d.AB_~x"));
+        for bad in ["", &"a".repeat(257), "a b", "a%41", "a/b", "a+b", "a=b", "a&b", "<script>", "a\n", "\u{20b9}", "a\u{0}"] {
+            assert!(!oauth_code_ok(bad), "{bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_callback_with_a_bad_state_or_code_never_reaches_the_helper() {
+        let (port, _state, stop, asked) = start_models(oauth_ops).await;
+        let long_code = "a".repeat(257);
+        let bad_states = ["abc", "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde%66"];
+        for state in bad_states {
+            let r = callback(port, state, "?code=abc123").send().await.unwrap();
+            assert_eq!(r.status(), 400, "state {state}");
+            assert_callback_headers(r.headers(), state);
+            let text = r.text().await.unwrap();
+            assert!(!text.contains(state) && !text.contains("abc123") && !text.contains("<script"), "nothing is echoed: {text}");
+        }
+        let queries = [
+            String::new(),
+            "?".to_string(),
+            "?code=".to_string(),
+            "?cod=abc".to_string(),
+            format!("?code={long_code}"),
+            "?code=a%20b".to_string(),
+            "?code=a%41".to_string(),
+            "?code=%3Cscript%3Ealert(1)%3C/script%3E".to_string(),
+            "?code=<script>alert(1)</script>".to_string(),
+            "?code=abc&code=def".to_string(),
+            "?code=a+b".to_string(),
+            "?code=a/b".to_string(),
+        ];
+        for query in &queries {
+            let r = callback(port, STATE, query).send().await.unwrap();
+            assert_eq!(r.status(), 400, "query {query}");
+            assert_callback_headers(r.headers(), query);
+            let text = r.text().await.unwrap();
+            assert!(!text.contains("alert") && !text.contains("<script") && !text.contains(STATE), "nothing is echoed: {text}");
+        }
+        assert_eq!(asked.lock().unwrap().len(), 0, "a callback that is not in the shape never reaches the helper");
+        // a path with more than the state is not the callback at all, and only a GET is
+        assert_eq!(callback(port, &format!("{STATE}/x"), "?code=abc").send().await.unwrap().status(), 404);
+        assert_eq!(reqwest::Client::new().post(format!("http://127.0.0.1:{port}/oauth/openrouter/callback/{STATE}?code=abc")).send().await.unwrap().status(), 405);
+        assert_eq!(reqwest::Client::new().head(format!("http://127.0.0.1:{port}/oauth/openrouter/callback/{STATE}?code=abc")).send().await.unwrap().status(), 405, "a HEAD must not spend the code");
+        assert_eq!(asked.lock().unwrap().len(), 0);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn the_callback_page_has_no_key_no_script_and_strict_headers() {
+        let (port, _state, stop, asked) = start_models(oauth_ops).await;
+        // a browser coming back from OpenRouter carries no launch token, and may name this server `localhost`
+        for host in [None, Some(format!("localhost:{port}")), Some(format!("127.0.0.1:{port}"))] {
+            let mut request = callback(port, STATE, "?code=Az09._~-code");
+            if let Some(host) = &host {
+                request = request.header("host", host);
+            }
+            let r = request.send().await.unwrap();
+            assert_eq!(r.status(), 200, "{host:?}");
+            assert_callback_headers(r.headers(), "connected");
+            let text = r.text().await.unwrap();
+            assert!(!text.contains("PLANTED") && !text.contains("sk-or") && !text.contains("<script") && !text.contains(STATE) && !text.contains("Az09"), "{text}");
+            assert!(text.to_ascii_lowercase().contains("connected"), "{text}");
+        }
+        assert_eq!(asked.lock().unwrap()[0], (HelperOp::OauthFinish, vec![STATE.to_string(), "Az09._~-code".to_string()]));
+        stop.cancel();
+
+        // whatever the helper says when it refuses, the page says the same fixed thing and none of the helper's words
+        let (port, _state, stop, _asked) = start_models(|_| envelope(r#"{"ok":false,"error":"PLANTED-ERROR <script>alert(1)</script>","hint":"PLANTED-HINT"}"#)).await;
+        let r = callback(port, STATE, "?code=abc").send().await.unwrap();
+        assert_eq!(r.status(), 400);
+        assert_callback_headers(r.headers(), "refused");
+        let refused = r.text().await.unwrap();
+        assert!(!refused.contains("PLANTED") && !refused.contains("<script") && !refused.contains("alert"), "{refused}");
+        assert!(!refused.to_ascii_lowercase().contains("is connected"), "{refused}");
+        stop.cancel();
+        let (port, _state, stop, _asked) = start_models(|_| HelperResult::Expired { job: 1 }).await;
+        let r = callback(port, STATE, "?code=abc").send().await.unwrap();
+        assert_eq!(r.status(), 503);
+        assert_callback_headers(r.headers(), "unavailable");
+        assert_eq!(r.text().await.unwrap(), refused, "one fixed failure page for every failure");
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_callback_with_a_foreign_host_is_403() {
+        let (port, _state, stop, asked) = start_models(oauth_ops).await;
+        for host in ["evil.test".to_string(), "evil.test:80".to_string(), format!("evil.test:{port}"), format!("127.0.0.1:{}", port.wrapping_add(1)), format!("localhost.evil.test:{port}")] {
+            let r = callback(port, STATE, "?code=abc").header("host", &host).send().await.unwrap();
+            assert_eq!(r.status(), 403, "{host}");
+            assert!(!r.text().await.unwrap().contains("connected"), "{host}");
+        }
+        assert_eq!(asked.lock().unwrap().len(), 0, "a rebound host name never reaches the helper");
+        stop.cancel();
+    }
+
+    #[test]
+    fn the_callback_is_classified_public_and_the_start_private() {
+        assert_eq!(access(&Method::GET, &format!("/oauth/openrouter/callback/{STATE}")), Access::Public);
+        assert_eq!(access(&Method::GET, "/oauth/openrouter/callback/x"), Access::Public, "outside /api/ there is no token to ask for; the Host and the state guard it");
+        for method in [Method::GET, Method::HEAD, Method::POST, Method::PUT, Method::DELETE] {
+            assert_eq!(access(&method, "/api/models/oauth/openrouter"), Access::Private, "{method}");
+        }
+        // and the route table names exactly the one public path outside /api/
+        let code = include_str!("server.rs").split("mod tests {").next().unwrap();
+        let outside: Vec<&str> = code.split(".route(\"").skip(1).map(|r| r.split('"').next().unwrap()).filter(|p| !p.starts_with("/api") && !matches!(*p, "/" | "/index.html" | "/ws")).collect();
+        assert_eq!(outside, ["/oauth/openrouter/callback/:state"]);
     }
 
     // ---- the chat and the settings routes ----
