@@ -28,7 +28,7 @@ What Athena does about it: it sends delivery **limit** orders with validity DAY 
 
 ## Turning on real orders
 
-Real orders are off. All of the following must be true, and none of them can be switched on by a script or an assistant running commands for you:
+Real orders are off. All of the following must be true. A script or an assistant running a command through a pipe cannot do the steps that need a console; the end of this section says what that does not stop:
 
 1. **Settings.** Put your broker's settings in the settings file (`.env`, see `.env.example`) and run `python -m athena.brokers check`: it logs in and reads your funds, and places nothing.
 2. **Limits file.** Edit `.athena/broker.json` by hand:
@@ -45,7 +45,7 @@ Real orders are off. All of the following must be true, and none of them can be 
      a real order is refused (an open market cannot be confirmed); paper trading falls back to weekdays and says the holidays are not loaded.
 3. **Pin the limits.** `python -m athena.brokers pin-limits` at a console. Any later change to the file, by anyone, stops real orders until you pin it again.
 4. **Preview, then confirm at a console.** `preview` checks every rule and gives a one-time code. `confirm CODE` then asks you to type the order back (for example `BUY 5 SBIN 101.00`). A script, a
-   scheduler or an assistant has no console, so it cannot send the order.
+   scheduler or an assistant running a command through a pipe has no console, so that command cannot send the order.
 5. **Audit log.** Every step is written to `.athena/broker/audit.jsonl`, each line chained to the one before and signed with a key kept outside the project (in your user folder).
    `python -m athena.brokers audit --verify` checks it.
 
@@ -62,6 +62,8 @@ a ledger that cannot be read counts as unknown. A person looks at the broker's o
 and writes one line in the audit log. Nothing retries an unknown send by itself. The one failure that needs no such step is a refusal the broker answered with (an HTTP 4xx): nothing was placed.
 
 What this does **not** protect against: a program running as you that reads your settings file and calls your broker directly. Keep the settings file private, and use the smallest limits that suit you.
+
+The console check is not a barrier against a local program either. Where Athena asks for a person (`confirm`, `pin-limits`, `resolve`, `resolve-send`), `ask` in `src/athena/brokers/human.py` only asks whether input and output are a terminal, and a program running as the same user can satisfy that: it can open a terminal of its own and type the answer. `python -m athena.brokers cancel`, `kill` and `resume` ask for no console at all, so any program that can run a command as you can cancel your open orders or switch trading back on. Keep live mode off while coding agents run on the same account.
 
 ## Limits worth knowing
 
