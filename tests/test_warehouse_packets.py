@@ -143,6 +143,19 @@ def test_a_build_after_a_stopped_one_starts_with_what_was_never_built():
     assert w.packet("FUND", TECHNICAL) is not None
 
 
+def test_a_symbol_that_can_never_make_a_packet_does_not_stay_at_the_front_of_the_queue():
+    w = market()
+    build_packets(w, NOW)  # DEAD and NEW are tried and get no packet; TINY is not a packet kind
+
+    def one_stock():
+        seen = iter(range(1))
+        return lambda: next(seen, None) is None
+
+    later = NOW + timedelta(hours=1)
+    build_packets(w, later, should_stop=one_stock())
+    assert w.packet("ACME", TECHNICAL)["built_at"] == later.astimezone(timezone.utc)
+
+
 def test_a_budget_stopped_packet_step_keeps_what_it_built_and_the_rest_of_the_screen():
     w = market()
     build_packets(w, NOW)  # a full build first: the screen holds both stocks
