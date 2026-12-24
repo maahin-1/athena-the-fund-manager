@@ -3,6 +3,7 @@ from datetime import date, datetime, timedelta, timezone
 
 from athena.verdicts import cli
 from athena.verdicts.calibration import Calibration, Measure
+from athena.verdicts.runner import NoVerdictPossible
 from athena.warehouse.warehouse import Warehouse
 
 NOW = datetime(2026, 10, 12, 12, 0, tzinfo=timezone.utc)
@@ -74,3 +75,33 @@ def test_list_shows_each_stock_with_a_verdict_and_whether_it_is_out_of_date(tmp_
     assert cli.main(["--db", str(path), "--list"]) == 0
     out = capsys.readouterr().out
     assert "TCS: Hold" in out and "out of date: the price has moved -30% since" in out and "1 stocks with a verdict" in out
+
+
+def refusing(message):
+    class Refusing:
+        def make(self, symbol):
+            raise NoVerdictPossible(message)
+    return lambda *a, **k: Refusing()
+
+
+def test_a_refused_verdict_says_why_on_the_last_line(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "live_runner", refusing("TCS has no price packet"))
+    assert cli.main(["--symbol", "tcs"]) == 1
+    assert json.loads(capsys.readouterr().out.strip().splitlines()[-1]) == {"failed": "TCS has no price packet"}
+
+
+def test_a_credential_in_the_reason_is_redacted(monkeypatch, capsys):
+    secret = "sk-" + "a1B2" * 12
+    monkeypatch.setattr(cli, "live_runner", refusing(f"refused: {secret}"))
+    assert cli.main(["--symbol", "tcs"]) == 1
+    assert secret not in capsys.readouterr().out
+
+
+def test_an_unexpected_error_gives_only_its_type(monkeypatch, capsys):
+    class Broken:
+        def make(self, symbol):
+            raise KeyError("internal detail")
+
+    monkeypatch.setattr(cli, "live_runner", lambda *a, **k: Broken())
+    assert cli.main(["--symbol", "tcs"]) == 1
+    assert json.loads(capsys.readouterr().out.strip().splitlines()[-1]) == {"failed": "unexpected error (KeyError)"}
