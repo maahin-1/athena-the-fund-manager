@@ -165,6 +165,10 @@ pub enum HelperOp {
     ModelsCustomDelete,
     ModelsCustomKeySet,
     ModelsCustomKeyDelete,
+    /// A contained agent's acknowledgement stored, at a version (`[name, version]`).
+    AgentAckSet,
+    /// It withdrawn (`[name]`); the agent is switched off, its check forgotten and the picks naming it cleared.
+    AgentAckDelete,
 }
 
 impl HelperOp {
@@ -185,6 +189,8 @@ impl HelperOp {
             HelperOp::OauthStart | HelperOp::OauthFinish => false,
             // picks and other APIs are replaced whole and a key is stored or deleted: another request may have changed them since, so a repeat could undo that
             HelperOp::ModelsPicksSave | HelperOp::ModelsCustomSave | HelperOp::ModelsCustomDelete | HelperOp::ModelsCustomKeySet | HelperOp::ModelsCustomKeyDelete => false,
+            // an acknowledgement given or withdrawn may have been changed since: a repeat could undo that, and a withdrawal also switches the agent off and clears picks
+            HelperOp::AgentAckSet | HelperOp::AgentAckDelete => false,
         }
     }
 
@@ -219,6 +225,8 @@ impl HelperOp {
             HelperOp::ModelsCustomDelete => "models_custom_delete",
             HelperOp::ModelsCustomKeySet => "models_custom_key_set",
             HelperOp::ModelsCustomKeyDelete => "models_custom_key_delete",
+            HelperOp::AgentAckSet => "agent_ack_set",
+            HelperOp::AgentAckDelete => "agent_ack_delete",
         }
     }
 }
@@ -517,6 +525,15 @@ for line in sys.stdin:
             [HelperOp::ModelsPicker, HelperOp::ModelsPicksSave, HelperOp::ModelsCustomSave, HelperOp::ModelsCustomDelete, HelperOp::ModelsCustomKeySet, HelperOp::ModelsCustomKeyDelete].map(HelperOp::kind),
             ["models_picker", "models_picks_save", "models_custom_save", "models_custom_delete", "models_custom_key_set", "models_custom_key_delete"]
         );
+    }
+
+    #[test]
+    fn the_ack_operations_are_named_as_python_names_them_and_are_never_repeated() {
+        for op in [HelperOp::AgentAckSet, HelperOp::AgentAckDelete] {
+            assert_eq!(op.idempotent(), false, "{op:?}");
+            assert_eq!(HelperResult::Failed("no_answer").next(op.idempotent()), Next::Stop(Why::MayHaveRun), "{op:?}");
+        }
+        assert_eq!([HelperOp::AgentAckSet, HelperOp::AgentAckDelete].map(HelperOp::kind), ["agent_ack_set", "agent_ack_delete"]);
     }
 
     #[test]

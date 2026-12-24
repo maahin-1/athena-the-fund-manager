@@ -52,3 +52,19 @@ def rust_text(name: str) -> str:
 def test_rust_custom_id_texts_equal_python():
     assert rust_text("CUSTOM_ID_SHAPE_TEXT") == custom._MSG_ID
     assert rust_text("CUSTOM_ID_CLASH_TEXT") == custom._MSG_CLASH
+
+
+def test_ack_versions_and_contained_agents_equal_python():
+    from athena.llm import acks
+    from athena.llm.agent_client import AGENTS
+
+    found = re.search(r"pub const ACK_VERSIONS: \[\(&str, &str\); (\d+)\] = \[([^\]]*)\];", RUST)
+    assert found, "ACK_VERSIONS is not a pair table of models.rs"
+    pairs = re.findall(r'\(\s*"([^"]+)"\s*,\s*"([^"]+)"\s*\)', found.group(2))
+    assert dict(pairs) == acks.ACK_VERSIONS and int(found.group(1)) == len(pairs) == len(acks.ACK_VERSIONS)
+    found = re.search(r"pub const CONTAINED_AGENTS: \[&str; (\d+)\] = \[([^\]]*)\];", RUST)
+    assert found, "CONTAINED_AGENTS is not a name table of models.rs"
+    names = re.findall(r'"([^"]+)"', found.group(2))
+    contained = {n for n, s in AGENTS.items() if s.contained}
+    assert set(names) == contained == set(acks.ACK_VERSIONS) and int(found.group(1)) == len(names) == len(contained)
+    assert rust_number("ACK_BODY_MAX") == 1024
