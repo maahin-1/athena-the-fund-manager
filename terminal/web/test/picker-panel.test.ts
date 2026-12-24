@@ -224,6 +224,67 @@ describe('PickerPanel', () => {
     });
   });
 
+  describe('the same-family note while the judge rule is off (spec 3.2)', () => {
+    const opusPick = { ...sonnetPick, model: 'opus' };
+    const note = (p: PickerPanel): HTMLElement | null => p.element.querySelector<HTMLElement>('.picker-same-family[data-role="judge"]');
+
+    it('names the family when judge and analysts share one and the rule is off', async () => {
+      current = view({ judge_other_family: false, picks: { specialist: sonnetPick, judge: opusPick, chat: null } });
+      const p = await make();
+      expect(note(p)!.textContent).toBe('judge and analysts are both Anthropic');
+      expect(note(p)!.hidden).toBe(false);
+      expect(p.element.querySelector('.picker-conflict')!.textContent).toBe(''); // not a conflict: it is allowed
+    });
+
+    it('also when the analysts are Automatic and their family is the server\'s', async () => {
+      current = view({ judge_other_family: false, analyst_family: 'anthropic', picks: { specialist: null, judge: opusPick, chat: null } });
+      const p = await make();
+      expect(note(p)!.textContent).toBe('judge and analysts are both Anthropic');
+    });
+
+    it('follows the page\'s own unsaved choice', async () => {
+      current = view({ judge_other_family: false, picks: { specialist: sonnetPick, judge: opusPick, chat: null } });
+      const p = await make();
+      choose(select(p, 'judge'), 'openai gpt-5.4');
+      expect(note(p)!.hidden).toBe(true); // different families now
+      choose(select(p, 'judge'), 'claude-code opus');
+      expect(note(p)!.hidden).toBe(false);
+    });
+
+    it('is not shown while the rule is on (the conflict text is)', async () => {
+      current = view({ judge_other_family: true, picks: { specialist: sonnetPick, judge: opusPick, chat: null } });
+      const p = await make();
+      expect(note(p)!.hidden).toBe(true);
+      expect(note(p)!.textContent).toBe('');
+    });
+
+    it('is not shown for families that differ, or when the judge is Automatic', async () => {
+      current = view({ judge_other_family: false, picks: { specialist: sonnetPick, judge: null, chat: null } });
+      const p = await make();
+      expect(note(p)!.hidden).toBe(true);
+      choose(select(p, 'judge'), 'openai gpt-5.4');
+      expect(note(p)!.hidden).toBe(true);
+    });
+
+    it('shows nothing when the family is not known', async () => {
+      current = view({ judge_other_family: false, analyst_family: 'unknown', picks: { specialist: null, judge: null, chat: null } });
+      const p = await make();
+      const typedId = (role: string, id: string): void => {
+        choose(select(p, role), '__other__');
+        const where = p.element.querySelector<HTMLSelectElement>(`.picker-other-route[data-role="${role}"]`)!;
+        where.value = 'openai';
+        where.dispatchEvent(new Event('change'));
+        const field = p.element.querySelector<HTMLInputElement>(`.picker-other-id[data-role="${role}"]`)!;
+        field.value = id;
+        field.dispatchEvent(new Event('input'));
+      };
+      typedId('judge', 'some-free-text-id');
+      expect(note(p)!.hidden).toBe(true); // the analysts' family is not known either
+      typedId('specialist', 'some-free-text-id'); // both typed, both of no known family: still nothing
+      expect(note(p)!.hidden).toBe(true);
+    });
+  });
+
   it('the fallback box is sent', async () => {
     current = view({ picks: { specialist: sonnetPick, judge: null, chat: null } });
     const p = await make();

@@ -1,5 +1,5 @@
 import {
-  AUTOMATIC_VALUE, analystFamily, findModel, judgeConflict, MODEL_ID, MODEL_ID_TEXT, optionGroups, optionValue, OTHER_VALUE, parseOptionValue, pickFamily, picksBody, readPicker,
+  AUTOMATIC_VALUE, analystFamily, findModel, judgeConflict, MODEL_ID, MODEL_ID_TEXT, optionGroups, optionValue, OTHER_VALUE, parseOptionValue, pickFamily, picksBody, readPicker, sameFamilyNote,
   type Pick, type PickerView,
 } from '../modelpicker';
 import { el } from './base';
@@ -33,6 +33,7 @@ export class PickerPanel {
   private conflictEl: HTMLElement | null = null;
   private idNotes = new Map<string, HTMLElement>();
   private familyNotes = new Map<string, HTMLElement>();
+  private sameFamilyEl: HTMLElement | null = null;
 
   constructor(opts: { openConnections?: () => void; onView?: (v: PickerView) => void } = {}) {
     this.openConnections = opts.openConnections;
@@ -166,6 +167,7 @@ export class PickerPanel {
     this.conflictEl = null;
     this.idNotes.clear();
     this.familyNotes.clear();
+    this.sameFamilyEl = null;
     this.body.append(el('div', 'note picker-intro', PICKER_INTRO));
     const problem = el('div', 'note pf-bad picker-problem');
     problem.textContent = this.problem;
@@ -213,6 +215,11 @@ export class PickerPanel {
       const unknown = v.judgeOtherFamily && pick !== null && findModel(v, pick) === null && !KNOWN_FAMILY(pickFamily(v, pick).family);
       hint.textContent = unknown ? FAMILY_UNKNOWN : '';
       hint.hidden = !unknown;
+    }
+    if (this.sameFamilyEl) {
+      const same = sameFamilyNote(v, this.effective(v));
+      this.sameFamilyEl.textContent = same ?? '';
+      this.sameFamilyEl.hidden = !same;
     }
   }
 
@@ -263,6 +270,13 @@ export class PickerPanel {
       hint.hidden = true;
       this.familyNotes.set(role, hint);
       box.append(hint);
+    }
+    if (role === 'judge') {
+      const same = el('div', 'note picker-same-family'); // spec 3.2: the rule is off and judge and analysts share a family
+      same.dataset.role = role;
+      same.hidden = true;
+      this.sameFamilyEl = same;
+      box.append(same);
     }
     return box;
   }
