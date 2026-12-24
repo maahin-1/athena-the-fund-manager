@@ -224,6 +224,30 @@ def test_a_custom_pick_is_not_served_the_reply_of_another_server_under_the_same_
     assert other.complete("s", "u") == "fresh" and len(post.calls) == 2  # another server under the same id is asked
 
 
+def test_a_picked_judge_on_a_custom_connection_is_not_served_another_servers_reply(build, tmp_path):
+    cache = ReplyCache(tmp_path / "cache.sqlite")
+    post = Post("fresh")
+    first = CustomConnection("remote", "A remote API", "https://api.example.com/v1", ("llama3",))
+    moved = CustomConnection("remote", "A remote API", "https://other.example.org/v1", ("llama3",))
+    pick = {"judge": Pick("custom:remote", "llama3", False)}
+
+    def judge(conn):
+        client, how = build(pick, custom=[conn], judge_other_family=True, cache=cache, post=post).judge_client("openai:gpt-4o")
+        assert how == "other"
+        return client
+
+    assert judge(first).complete("s", "u") == "fresh" and len(post.calls) == 1
+    assert judge(first).complete("s", "u") == "fresh" and len(post.calls) == 1  # the same server: served from the cache
+    assert judge(moved).complete("s", "u") == "fresh" and len(post.calls) == 2  # another server under the same id is asked
+
+
+def test_the_scope_of_a_pick_off_another_api_is_unchanged(build, tmp_path):
+    cache = ReplyCache(tmp_path / "cache.sqlite")
+    client, how = build({"judge": Pick("openrouter", "meta-llama/llama-3", False)}, judge_other_family=True, cache=cache, post=Post()).judge_client("openai:gpt-4o")
+    client.complete("s", "u")
+    assert how == "other" and client._last_key == cache_key("judge-other", "s", "u", "pick\x02openrouter:meta-llama/llama-3")
+
+
 def _collision(build, tmp_path, role):
     """NVIDIA off: the tier chain differs from the usual list, so the tier is cached under its model names. A pick equal to the tier's first model has the same chain."""
     cache = ReplyCache(tmp_path / "cache.sqlite")

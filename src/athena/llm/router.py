@@ -195,7 +195,8 @@ class StaticRouter:
 
     def __init__(self, tiers: Mapping[str, FallbackLLM], role_tiers: Mapping[str, str] = ROLE_TIERS, meter: Meter | None = None, cache: ReplyCache | None = None, judge_other_family: bool = False,
                  cache_scopes: Mapping[str, str] | None = None, background: Mapping[str, FallbackLLM] | None = None, background_scopes: Mapping[str, str] | None = None,
-                 role_chains: Mapping[str, FallbackLLM] | None = None, role_scopes: Mapping[str, str] | None = None, unusable: Mapping[str, str] | None = None):
+                 role_chains: Mapping[str, FallbackLLM] | None = None, role_scopes: Mapping[str, str] | None = None, unusable: Mapping[str, str] | None = None,
+                 role_servers: Mapping[str, str] | None = None):
         self._tiers = dict(tiers)
         self._background = dict(background or {})  # by tier: what a role outside `LEAD_ROLES` gets, where that differs from `tiers`
         self._background_scopes = dict(background_scopes or {})
@@ -207,6 +208,7 @@ class StaticRouter:
         self._role_chains = dict(role_chains or {})
         self._role_scopes = dict(role_scopes or {})
         self._unusable = dict(unusable or {})
+        self._role_servers = dict(role_servers or {})  # by role: "\x03" and a digest of the base URL, only for a pick on another API
 
     def _tier(self, role: str) -> str:
         tier = self._role_tiers.get(role, DEFAULT_TIER)
@@ -227,7 +229,11 @@ class StaticRouter:
         chain = self._role_chains.get(role)
         if chain is None:
             return None
-        return self._wrapped(chain, self._role_tiers.get(role, DEFAULT_TIER), scope=self._role_scopes.get(role, ""), role=role, picked=True)
+        return self._wrapped(chain, self._role_tiers.get(role, DEFAULT_TIER), scope=self._pick_scope(role, self._role_scopes.get(role, "")), role=role, picked=True)
+
+    def _pick_scope(self, role: str, names_scope: str) -> str:
+        """The cache scope of a pick: the models asked, then (for a pick on another API) the digest of that connection's base URL, so another server saved under the same id never shares a key."""
+        return names_scope + self._role_servers.get(role, "")
 
     def client_for(self, role: str) -> FallbackLLM:
         picked = self._picked(role)
@@ -265,7 +271,7 @@ class StaticRouter:
         behind = sorted(chain.clients[1:], key=lambda client: family_of(client.name) == family)  # a stable sort: the analysts' family last
         ordered = FallbackLLM([chain.clients[0], *behind], chain.health)
         ordered._timeouts = chain._timeouts
-        return self._wrapped(ordered, self._role_tiers.get("judge", DEFAULT_TIER), avoid=family, scope="\n".join(ordered.names), role="judge", picked=True), "other"
+        return self._wrapped(ordered, self._role_tiers.get("judge", DEFAULT_TIER), avoid=family, scope=self._pick_scope("judge", "\n".join(ordered.names)), role="judge", picked=True), "other"
 
 
 def _chosen_agent(settings: ModelSettings, checks_path: Path | None, runner: Runner) -> tuple[str, str] | None:
@@ -422,6 +428,7 @@ def build_router(
             background_scopes[tier] = scope(background[tier], tier)
     role_chains: dict[str, FallbackLLM] = {}
     role_scopes: dict[str, str] = {}
+    role_servers: dict[str, str] = {}
     unusable: dict[str, str] = {}
     for role, pick in settings.picks.items():
         if role not in LEAD_ROLES:
@@ -442,7 +449,7 @@ def build_router(
         if pick.route.startswith("custom:"):  # nor with another server saved under the same id: the base URL (no credential in it) is part of the scope
             conn = next((c for c in settings.custom if c.id == pick.route[len("custom:"):]), None)
             if conn is not None:
-                role_scopes[role] += "\x03" + hashlib.sha256(conn.base_url.encode()).hexdigest()[:16]
+                role_servers[role] = "\x03" + hashlib.sha256(conn.base_url.encode()).hexdigest()[:16]
     if agent is None and not any(keys.values()) and not role_chains:
         raise AthenaError(
             "no LLM provider key is set for a provider that is switched on (NVIDIA_API_KEY, OPENROUTER_API_KEY or "
@@ -450,4 +457,4 @@ def build_router(
             "installed and checked (`athena models check`)"
         )
     return StaticRouter(built, meter=meter, cache=cache, judge_other_family=settings.judge_other_family, cache_scopes=scopes,
-                        background=background, background_scopes=background_scopes, role_chains=role_chains, role_scopes=role_scopes, unusable=unusable)
+                        background=background, background_scopes=background_scopes, role_chains=role_chains, role_scopes=role_scopes, unusable=unusable, role_servers=role_servers)
