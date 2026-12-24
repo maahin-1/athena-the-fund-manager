@@ -21,7 +21,7 @@ REVIEWED_HELP = [
     "- To your broker: logins and orders, from your own account.",
     "- To public websites (NSE, news sites, Wikipedia, SEBI, RBI): ordinary requests for public pages and files. NSE's terms restrict automated collection; you are responsible for how you use it.",
     "- Nothing is sent to the Athena authors. There is no telemetry.",
-    "**Coding agents as models.** If you pick Claude Code, Athena runs your own installed copy under your own account and that vendor's terms. Codex, Gemini CLI and other coding tools are not used as models, because Athena cannot check that their own tools (files, shell, network) are switched off. Some vendors do not allow subscription sign-ins to be used by other software; use an API key where the vendor asks for one.",
+    "**Coding agents as models.** If you pick Claude Code, Athena runs your own installed copy under your own account and that vendor's terms. Codex, Gemini CLI and other coding tools are not used as models: Athena runs a coding agent only when it can confirm that the agent's own tools (files, shell, network) are switched off. Some vendors do not allow subscription sign-ins to be used by other software; use an API key where the vendor asks for one.",
     "**Real orders.** Paper is the default. Real orders need a limits file you write, a static IP registered with your broker (required since 1 April 2026), and a confirmation you type at a console. Athena sends delivery limit orders only, one at a time. Do not run it for other people's accounts.",
     "**Keys.** Stored in `.athena/keys.json` on this computer, shown back only as \"set\" or \"not set\", and sent only to their own provider. Delete them from the settings panel.",
 ]

@@ -124,7 +124,7 @@ At each call Athena looks the host up and checks every address it gets: for `loc
 
 The key is stored in `.athena/keys.json` under `CUSTOM_<NAME>_API_KEY` (the name in upper case, `-` as `_`), is read only from that store and never from the environment settings, and is sent only to its own base URL. A built-in key is never sent to an other API. The dashboard is told only "set" or "not set". A connection with no key sends no `Authorization` header. Deleting a connection deletes its key first and clears any pick on it.
 
-Broker data: with broker tools on, a chat turn counts as private. A connection on `127.0.0.1` or `localhost` can serve it; any other connection is not used for it, and the chat uses its usual models instead when the pick has fallback on (the dashboard saves a chat pick with it on). The Settings notice names who would receive broker data. Free tiers are left out as before.
+Broker data: with broker tools on, a chat turn counts as private. A connection on `127.0.0.1` or `localhost` can serve it; any other connection is not used for it, and the chat uses its usual models instead when the pick has fallback on (the page saves a chat pick with fallback on; a `fallback: false` written by hand in the settings file is kept, and the chat row has no box to change it). The Settings notice names who would receive broker data. Free tiers are left out as before.
 
 ### Other coding tools
 
