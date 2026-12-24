@@ -1,4 +1,5 @@
 import { VERDICT_NOTICE } from './disclaimer';
+import { modelsUsedOfText, readModelsUsed, type ModelUsed } from './modelsused';
 
 /** The chat's data and wording, with no DOM. Everything the model, a tool or a card says is untrusted text: the panel draws it with `textContent` only. */
 
@@ -30,6 +31,7 @@ export interface ChatCard {
   title: string;
   lines: string[];
   open: boolean | null; // true only while the server says the card can still be clicked; null when the server does not say
+  modelsUsed: ModelUsed[]; // which models answered, when the card carries the list; empty otherwise
 }
 
 export interface ChatEntry {
@@ -40,6 +42,7 @@ export interface ChatEntry {
   ok: boolean | null;
   card: ChatCard | null;
   disclaimer: boolean;
+  modelsUsed: ModelUsed[]; // for an analyse result: which models answered each role; empty for every other entry
 }
 
 export type JobState = 'idle' | 'running' | 'done' | 'failed';
@@ -84,7 +87,7 @@ const num = (v: unknown, fallback = 0): number => (typeof v === 'number' && Numb
 export function readCard(v: unknown): ChatCard | null {
   if (!isObject(v) || typeof v.id !== 'string' || typeof v.title !== 'string') return null;
   const lines = Array.isArray(v.lines) ? v.lines.filter((l): l is string => typeof l === 'string') : [];
-  return { id: v.id, kind: typeof v.kind === 'string' ? v.kind : '', title: v.title, lines, open: typeof v.open === 'boolean' ? v.open : null };
+  return { id: v.id, kind: typeof v.kind === 'string' ? v.kind : '', title: v.title, lines, open: typeof v.open === 'boolean' ? v.open : null, modelsUsed: readModelsUsed(v.models_used) };
 }
 
 function readEntry(v: unknown): ChatEntry | null {
@@ -100,6 +103,7 @@ function readEntry(v: unknown): ChatEntry | null {
     ok: typeof v.ok === 'boolean' ? v.ok : null,
     card,
     disclaimer: v.disclaimer === true,
+    modelsUsed: role === 'tool' && v.ok !== false ? modelsUsedOfText(v.text) : [],
   };
 }
 

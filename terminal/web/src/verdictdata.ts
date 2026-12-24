@@ -1,3 +1,5 @@
+import { readModelsUsed, type ModelUsed } from './modelsused';
+export { modelsUsedText, readModelsUsed, type ModelUsed } from './modelsused';
 import type { AnalysisData } from './panels/analysis';
 
 export type Tone = 'up' | 'dn' | 'flat';
@@ -60,6 +62,8 @@ export interface VerdictFacts {
   skipped: { name: string; reason: string }[];
   notes: string[];
   disagree: string[];
+  /** Which models answered each role; empty for a verdict stored before the field existed. */
+  modelsUsed: ModelUsed[];
   madeAt: string;
   dataAsOf: string;
   newerDays: number;
@@ -182,6 +186,7 @@ export function readVerdict(d: AnalysisData): VerdictFacts | null {
     skipped: skippedList(payload.skipped),
     notes: strings(payload.notes),
     disagree: sides(payload.conflict),
+    modelsUsed: readModelsUsed(payload.models_used),
     madeAt: v.made_at,
     dataAsOf: v.data_as_of,
     newerDays: d.market_day ? Math.max(0, daysBetween(v.data_as_of, d.market_day)) : 0,

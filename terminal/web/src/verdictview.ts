@@ -1,3 +1,4 @@
+import { modelsUsedText, type ModelUsed } from './modelsused';
 import { el } from './panels/base';
 import type { Council, DebateSide, VerdictFacts } from './verdictdata';
 
@@ -18,6 +19,19 @@ function cited(text: string, facts: Record<string, string>): (string | HTMLEleme
   }
   out.push(text.slice(at));
   return out;
+}
+
+/** The one "Models: ..." line for a verdict or a chat analysis. A role another model answered is drawn in the warning style, so a fallback can be seen. Null when there is nothing to say. Text only. */
+export function modelsUsedLine(rows: ModelUsed[]): HTMLElement | null {
+  const parts = modelsUsedText(rows);
+  if (parts.length === 0) return null;
+  const line = el('div', 'note models-line');
+  line.append('Models: ');
+  parts.forEach((p, n) => {
+    if (n > 0) line.append(' · ');
+    line.append(el('span', p.warn ? 'models-warn' : 'models-ok', p.text));
+  });
+  return line;
 }
 
 const side = (s: DebateSide, facts: Record<string, string> = {}): HTMLElement => {
