@@ -108,6 +108,7 @@ NOTES: tuple[str, ...] = (
     "be connected as a model provider. A ChatGPT sign-in can be used through Codex: Sign in on its row runs codex login. "
     "The Google sign-in for Gemini CLI is made in your own terminal: run gemini once and choose Sign in with Google.",
 )
+CHAT_BLOCKED_NOTE = "no model for chat while broker tools are on"  # a model is set up; broker data is not sent to it
 BROKER_STEPS: tuple[str, ...] = (
     "1. Put the settings named below in your local settings file (this page never asks for them).",
     "2. In .athena/broker.json set broker to the broker's key; a person edits that file, the page does not.",
@@ -240,17 +241,26 @@ def _agent_row(name: str, settings: ModelSettings, runner: Callable[..., Any], *
     }
 
 
-def _chat_model(runner: Callable[..., Any]) -> dict[str, str] | None:
-    """The first model the chat would ask, as ``t_status._judge_note`` builds the router: no model call. None when no model is set up."""
-    chat, _ = load_chat_settings(CHAT_SETTINGS_PATH)
+def _first_chat_model(runner: Callable[..., Any], private: bool, allow_free_private: bool) -> dict[str, str] | None:
+    """The first model a chat with these settings would ask, as ``t_status._judge_note`` builds the router: no model call.
+    None when no model is set up."""
     try:
         router = build_router(env_file=ENV_FILE, environ=ENVIRON, settings_path=SETTINGS_PATH, keys_path=KEYS_PATH, health_path=None,
-                              checks_path=CHECKS_PATH, agent_runner=runner, private=chat.broker_tools,
-                              allow_free_private=chat.allow_free_private)
+                              checks_path=CHECKS_PATH, agent_runner=runner, private=private,
+                              allow_free_private=allow_free_private, acks_path=ACKS_PATH)
         names = router.client_for("chat").names
     except (AthenaError, ValueError, OSError):  # a damaged keys or settings file: no model to show, not a failed page
         return None
     return badge_dict(describe(names[0])) if names else None
+
+
+def _chat_model(runner: Callable[..., Any]) -> tuple[dict[str, str] | None, str | None]:
+    """The chat's first model and, when it has none only because broker tools are on (without them it would have one),
+    ``CHAT_BLOCKED_NOTE``. ``runner`` keeps its answers, so the second look starts no command twice."""
+    chat, _ = load_chat_settings(CHAT_SETTINGS_PATH)
+    model = _first_chat_model(runner, chat.broker_tools, chat.allow_free_private)
+    blocked = model is None and chat.broker_tools and _first_chat_model(runner, False, chat.allow_free_private) is not None
+    return model, CHAT_BLOCKED_NOTE if blocked else None
 
 
 def _file_time(word: str) -> int | None:
@@ -279,20 +289,22 @@ def display_runner() -> Callable[..., Any]:
 
 
 def status() -> dict[str, Any]:
-    """Providers, agents, other tools, notes, the subscription warning and the chat model. No key value is in it."""
+    """Providers, agents, other tools, notes, the subscription warning and the chat model (with why there is none, when
+    broker tools are the only reason). No key value is in it."""
     runner = display_runner()
     settings = load_settings(SETTINGS_PATH) or ModelSettings({}, (), None, False)
     keys, keys_problem = _key_states()
-    return {
+    data = {
         "providers": _providers(settings, {} if keys_problem else keys),
         "agents": [_agent_row(name, settings, runner) for name in AGENTS],
         "others": [dict(row) for row in OTHERS],
         "other_tools": dict(OTHER_TOOLS),
         "notes": list(NOTES),
         "warning": SUBSCRIPTION_WARNING,
-        "chat_model": _chat_model(runner),
         "settings_problem": settings.problem or keys_problem or None,
     }
+    data["chat_model"], data["chat_note"] = _chat_model(runner)
+    return data
 
 
 def broker_guide() -> dict[str, Any]:

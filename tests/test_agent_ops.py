@@ -24,8 +24,8 @@ from test_backtest_request import world as backtest_world
 
 from athena.agent import cli, envelope, paths, schema, t_backtest, t_dashboard, t_jobs, t_status, tools
 from athena.contracts import AthenaError
+from athena.llm import acks, store
 from athena.llm import router as routing
-from athena.llm import store
 from athena.llm.agent_client import AGENTS, RunResult
 from athena.llm.store import ModelSettings
 from athena.strategies import saved
@@ -901,6 +901,19 @@ def test_models_status_says_when_no_judge_of_another_family_is_set_up(models, ke
     note = _models()["judge_note"]
 
     assert bool(note) is said
+
+
+def test_models_status_says_when_only_the_judge_has_no_model(models, monkeypatch):
+    monkeypatch.setattr(routing, "find_agent", lambda name, path=None: models.executable if name == "codex" else None)
+    monkeypatch.setattr(routing, "check_passed", lambda name, exe, path=None, runner=None: True)
+    settings = ModelSettings({"codex": True}, (), None, True, picks={"specialist": store.Pick("codex", "default", True)})
+    store.save_settings(settings, models.settings)
+    assert _models()["judge_note"] == "no model is set up, so there is no judge"  # the warning not accepted: no role has a model
+
+    acks.record_ack("codex", acks.ACK_VERSIONS["codex"], t_status.ACKS_PATH)
+
+    assert _models()["judge_note"] == "no model is set up for the judge: pick one under Judge, or connect another provider"
+    assert models.sent == []  # no model was asked
 
 
 def test_models_status_names_the_model_that_answered_last(models):

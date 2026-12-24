@@ -69,6 +69,8 @@ export interface OtherConn {
 
 export interface ConnectionsData {
   chatModel: ModelBadge | null;
+  /** Why the chat has no model when one is set up (a fixed line from the server), or null. */
+  chatNote: string | null;
   providers: ProviderConn[];
   agents: AgentConn[];
   others: OtherConn[];
@@ -159,6 +161,7 @@ export function readConnections(body: unknown): ConnectionsData | null {
   }
   return {
     chatModel: readBadge(body.chat_model),
+    chatNote: textOrNull(body.chat_note),
     providers,
     agents,
     others,

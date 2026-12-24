@@ -151,15 +151,19 @@ def _run(args: dict) -> dict:
 
 def _judge_note() -> str | None:
     """Why a judge of another family than the analysts cannot be had; None when it can. It builds the router, which
-    reads the settings and keys and asks no model. The analysts' family is taken from the model they are asked first."""
+    reads the settings and keys and asks no model. The analysts' family is taken from the model they are asked first.
+    When the analysts have a model and only the judge has none, it says so."""
     try:
         router = build_router(env_file=ENV_FILE, settings_path=SETTINGS_PATH, keys_path=KEYS_PATH, health_path=None,
-                              checks_path=CHECKS_PATH, agent_runner=AGENT_RUNNER)
+                              checks_path=CHECKS_PATH, agent_runner=AGENT_RUNNER, acks_path=ACKS_PATH)
         analyst = router.client_for("specialist").names[0]
+    except AthenaError:
+        return "no model is set up, so there is no judge"
+    try:
         if router.judge_client(analyst)[1] == "other":
             return None
     except AthenaError:
-        return "no model is set up, so there is no judge"
+        return "no model is set up for the judge: pick one under Judge, or connect another provider"
     return "no judge model of another family than the analysts' is set up; the judge runs in the normal order"
 
 

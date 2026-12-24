@@ -66,6 +66,14 @@ describe('the job route and the model badge', () => {
     expect(badgeText(readBadge(BADGE), { route: 'model' })).toBe('Nemotron · NVIDIA · API key (openrouter)');
     expect(badgeText(readBadge({ ...BADGE, route: 'unknown' }), {})).toBe('Nemotron · NVIDIA (openrouter)');
   });
+
+  it('badgeText says why there is no model when the server gave a reason', () => {
+    const note = 'no model for chat while broker tools are on';
+    expect(badgeText(null, { next: true, note })).toBe(note);
+    expect(badgeText(null, { note: null })).toBe('no model set up');
+    expect(badgeText(readBadge(BADGE), { note })).toBe('Nemotron · NVIDIA · API key (openrouter)'); // a model wins over a reason
+    expect(badgeText(null, { route: 'fast', note })).toBe('answered directly · no model');
+  });
 });
 
 describe('readHistory', () => {
