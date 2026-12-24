@@ -3,6 +3,7 @@ import { readBrokerGuide, readConnections, stateLabel, type AgentConn, type Brok
 import { CHECK_NOTICE, formOf, readCheck, readStatus, settingsBody, SUBSCRIPTION_WARNING, type CheckStatus, type ModelsStatus, type SettingsForm } from '../settings';
 import { el } from './base';
 import { renderBrokerGuide } from './brokerguide';
+import { CustomApis } from './customapis';
 import { checkbox, json, row, section, why } from './viewkit';
 
 /** How long the page waits for OpenRouter to show a key after Connect. */
@@ -57,6 +58,7 @@ export class ConnectionsView {
   private disposed = false;
   private readonly keyInputs = new Map<string, HTMLInputElement>();
   private pendingSection = '';
+  private readonly custom = new CustomApis(); // "Other APIs (OpenAI-compatible)" and the "Other coding tools" row: it reads and draws itself
 
   constructor(private readonly options: ConnectionsOptions = {}) {
     this.paint();
@@ -64,7 +66,7 @@ export class ConnectionsView {
   }
 
   async refresh(): Promise<void> {
-    await Promise.all([this.loadConnections(), this.loadStatus(), this.loadGuide()]);
+    await Promise.all([this.loadConnections(), this.loadStatus(), this.loadGuide(), this.custom.load()]);
     this.paint();
   }
 
@@ -342,7 +344,7 @@ export class ConnectionsView {
       return;
     }
     if (d.problem) this.element.append(el('div', 'note pf-bad conn-settings-problem', d.problem));
-    this.element.append(this.providersSection(d), this.agentsSection(d), this.unsupportedSection(d), this.brokerSection(), this.notesSection(d));
+    this.element.append(this.providersSection(d), this.agentsSection(d), this.custom.apis, this.custom.tools, this.unsupportedSection(d), this.brokerSection(), this.notesSection(d));
     this.flushSection();
     focused?.focus(); // a repaint (the sign-in poll) must not take the cursor out of a key field
   }
@@ -507,6 +509,7 @@ export class ConnectionsView {
 
   dispose(): void {
     this.disposed = true;
+    this.custom.dispose();
     if (this.checkTimer) clearTimeout(this.checkTimer);
     if (this.connectTimer) clearTimeout(this.connectTimer);
     this.checkTimer = null;

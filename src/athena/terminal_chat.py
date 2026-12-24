@@ -14,7 +14,7 @@ from athena.agent import tools
 from athena.agent.envelope import dumps, fail, ok
 from athena.agent.t_status import SUBSCRIPTION_WARNING
 from athena.chat import history
-from athena.llm import store
+from athena.llm import picks, store
 from athena.llm.agent_client import AGENTS
 from athena.llm.store import PROVIDER_NAMES, ModelSettings
 
@@ -105,6 +105,17 @@ def chat_settings_set(argv: Sequence[str]) -> int:
     return _print(ok(asdict(saved)))
 
 
+def _family_conflict(settings: ModelSettings) -> str | None:
+    """The refusal text when ``settings`` as they stand would have a judge pick of the analysts' family, with the rule taken as on."""
+    from athena import terminal_models
+
+    judge = settings.picks.get("judge")
+    if judge is None:
+        return None
+    first = None if "specialist" in settings.picks else terminal_models.specialist_first(settings)
+    return picks.family_conflict(picks.analyst_family(settings, first), judge, True)
+
+
 def models_settings_save(argv: Sequence[str]) -> int:
     """``enable=<name>`` and ``disable=<name>`` (any number), ``order=<a,b,c>``, ``agent=<name|none>``,
     ``judge_other_family=true|false``, ``acknowledged=true``. What is not named stays as it was. Switching a coding agent
@@ -129,6 +140,13 @@ def models_settings_save(argv: Sequence[str]) -> int:
     saved = replace(current, enabled=enabled, order=tuple(order) if order is not None else current.order,
                     agent=current.agent if agent is None else (None if agent == "none" else agent),
                     judge_other_family=current.judge_other_family if judge is None else judge, problem="")
+    # The family rule (design 3.2) is judged on the settings as they would stand after this save, not on the ones before it. A save is
+    # refused when it leaves the rule on over a conflict that it makes or that the rule being switched on brings in. A conflict that was
+    # already there with the rule already on is not made worse by an unrelated save (the page sends the rule with every save), and a save that resolves it passes.
+    if saved.judge_other_family and saved.picks.get("judge") is not None:
+        conflict = _family_conflict(saved)
+        if conflict is not None and (not current.judge_other_family or _family_conflict(current) is None):
+            return _print(fail(conflict, "pick a judge of another family in the model picker, or switch the setting off" if current.judge_other_family else "pick a judge of another family in the model picker, or leave the setting off"))
     try:
         store.save_settings(saved, MODELS_PATH)
     except OSError as error:

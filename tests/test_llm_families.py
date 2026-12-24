@@ -7,6 +7,14 @@ from athena.llm import families
 from athena.llm.families import FAMILY_NAMES, ModelBadge, badge_dict, describe, family_of, line_of
 from athena.llm.router import OTHER_FAMILY_TIERS, TIERS
 
+def test_custom_provider_source_parses():
+    badge = describe("custom:mylab:Llama-3-70b")
+    assert badge.provider == "custom:mylab"
+    assert badge.model == "llama-3-70b"
+    assert badge.route == "api"
+    assert badge.family == "meta"
+
+
 ENTRIES = sorted({entry for tier in TIERS.values() for entry in tier})
 
 

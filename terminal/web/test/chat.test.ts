@@ -83,12 +83,12 @@ describe('readHistory', () => {
 
   it('a card entry carries its id, title and lines', () => {
     const h = readHistory({ entries: [entry({ role: 'card', card: { id: 'a'.repeat(16), kind: 'tool', title: 'Run a backtest?', lines: ['SBIN'] } })] })!;
-    expect(h.entries[0]!.card).toEqual({ id: 'a'.repeat(16), kind: 'tool', title: 'Run a backtest?', lines: ['SBIN'], open: null });
+    expect(h.entries[0]!.card).toEqual({ id: 'a'.repeat(16), kind: 'tool', title: 'Run a backtest?', lines: ['SBIN'], open: null, modelsUsed: [] });
   });
 });
 
 describe('the notice and the card', () => {
-  const e = (disclaimer: boolean): ChatEntry => ({ at: '', role: 'assistant', text: 'x', tool: null, ok: null, card: null, disclaimer });
+  const e = (disclaimer: boolean): ChatEntry => ({ at: '', role: 'assistant', text: 'x', tool: null, ok: null, card: null, disclaimer, modelsUsed: [] });
 
   it('a reply with a rating gets the verdict notice, the others none', () => {
     expect(noticeFor(e(true))).toBe(VERDICT_NOTICE);
@@ -96,7 +96,7 @@ describe('the notice and the card', () => {
   });
 
   it('only a card that ends the day is live', () => {
-    const card: ChatEntry = { ...e(false), role: 'card', card: { id: 'b'.repeat(16), kind: 'tool', title: 't', lines: [], open: null } };
+    const card: ChatEntry = { ...e(false), role: 'card', card: { id: 'b'.repeat(16), kind: 'tool', title: 't', lines: [], open: null, modelsUsed: [] } };
     expect(liveCardId([e(false), card])).toBe('b'.repeat(16));
     expect(liveCardId([card, e(false)])).toBeNull();
     expect(liveCardId([])).toBeNull();

@@ -70,6 +70,7 @@ _SYSTEM_FILE = "system.txt"
 _MENTION = re.compile(r"(?<![^\s\ufeff\u3002\u3001\uff1f\uff01])@")
 _WORD_JOINER = "\u2060"  # invisible and not white space, so what follows it is no longer a mention
 _MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,99}")
+MODEL_ID = _MODEL_ID  # public: the shape of a model id a caller may pass on
 _SHIM_TARGET = re.compile(r'"%(?:~dp0|dp0%)\\?([^"%]+\.(?:exe|js))"', re.IGNORECASE)
 _PASSED_ON = frozenset((  # what a program needs to run, find the user's own login and reach the network; no API key
     "PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR",

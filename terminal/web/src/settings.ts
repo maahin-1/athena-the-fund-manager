@@ -1,5 +1,7 @@
 /** The settings area's data and wording, with no DOM. Nothing here holds a key: the server only ever says "set" or "not set". */
 
+import type { PickerView } from './modelpicker';
+
 /** The Python text (`athena.agent.t_status.SUBSCRIPTION_WARNING`); a test keeps the two equal. */
 export const SUBSCRIPTION_WARNING = "Using a subscription this way may breach the vendor's terms and can get your account limited.";
 export const BROKER_TOOLS_NOTICE = 'Broker tools send your funds, holdings and orders to the model provider you chose. Free model tiers may keep or learn from what you send.';
@@ -82,11 +84,15 @@ export function canEnableAgent(a: AgentRow): { ok: boolean; why: string } {
 }
 
 /** The model providers that would receive broker data if broker tools were on: each provider with a key that is switched on, and the coding agent that is switched on and chosen. Unless free models are allowed, OpenRouter
- * (its models for the chat are the free ones) and NVIDIA (its catalogue is a free tier) are left out. */
-export function brokerDataRecipients(s: ModelsStatus, allowFree = false): string[] {
+ * (its models for the chat are the free ones) and NVIDIA (its catalogue is a free tier) are left out. A custom connection is named by its label when it is the chat pick and
+ * the server marks it as on this computer (`privateOk`); a remote one is left out of broker data chat by the server, so it is not named (spec 3.6). */
+export function brokerDataRecipients(s: ModelsStatus, allowFree = false, picker: PickerView | null = null): string[] {
   const keyed = s.providers.filter((p) => p.key === 'set' && p.enabled && (allowFree || !FREE_TIER_PROVIDERS.includes(p.name))).map((p) => p.name);
   const agents = s.agents.filter((a) => a.enabled && a.chosen).map((a) => a.name);
-  return [...keyed, ...agents];
+  const pick = picker?.picks.chat ?? null;
+  const route = pick && pick.route.startsWith('custom:') ? picker?.routes.find((r) => r.route === pick.route) : undefined;
+  const custom = route && route.kind === 'custom' && route.usable && route.privateOk ? [route.label] : [];
+  return [...keyed, ...agents, ...custom];
 }
 
 export interface SettingsForm {

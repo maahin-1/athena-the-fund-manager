@@ -47,6 +47,89 @@ pub fn agent_ok(name: &str) -> bool {
     matches!(name, "claude-code" | "codex" | "gemini-cli")
 }
 
+/// The roles a model can be picked for. Python's `picks.ROLES`; `tests/test_model_picker_limits.py` keeps the two equal.
+pub const PICK_ROLES: [&str; 3] = ["specialist", "judge", "chat"];
+/// The limits of section 5.2 of the picker's design. Each equals its Python twin in `athena.llm.custom` and `athena.llm.agent_client`.
+pub const CUSTOM_ID_MAX: usize = 24;
+pub const LABEL_MAX: usize = 40;
+pub const BASE_URL_MAX: usize = 200;
+pub const CUSTOM_MODELS_MAX: usize = 8;
+pub const MODEL_ID_MAX: usize = 100;
+
+/// The words of section 6 of the design for a custom id of the wrong shape. Python's `_MSG_ID`; `tests/test_model_picker_limits.py` keeps the two equal.
+pub const CUSTOM_ID_SHAPE_TEXT: &str = "A name is 1 to 24 lowercase letters, digits and -, starting with a letter.";
+/// The words of section 6 for a well-formed custom id that is a provider's or a coding agent's name. Python's `_MSG_CLASH`; kept equal by the same test.
+pub const CUSTOM_ID_CLASH_TEXT: &str = "That name belongs to a built-in provider or coding agent.";
+
+/// `^[a-z][a-z0-9-]{0,23}$`, the shape alone.
+fn custom_id_shape_ok(s: &str) -> bool {
+    let b = s.as_bytes();
+    (1..=CUSTOM_ID_MAX).contains(&b.len()) && b[0].is_ascii_lowercase() && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+}
+
+/// Why a custom id is refused, in the words of section 6, or `None`: the wrong shape (checked first, as Python does) or a built-in name (a route named `openai` is the provider).
+pub fn custom_id_refusal(s: &str) -> Option<&'static str> {
+    if !custom_id_shape_ok(s) {
+        Some(CUSTOM_ID_SHAPE_TEXT)
+    } else if provider_ok(s) || agent_ok(s) {
+        Some(CUSTOM_ID_CLASH_TEXT)
+    } else {
+        None
+    }
+}
+
+/// `^[a-z][a-z0-9-]{0,23}$`, and not the name of a provider or a coding agent.
+pub fn custom_id_ok(s: &str) -> bool {
+    custom_id_refusal(s).is_none()
+}
+
+/// A provider, a coding agent, or `custom:<id>`. Whether the route is usable is Python's to say (`codex` has a name but is not supported).
+pub fn route_ok(s: &str) -> bool {
+    provider_ok(s) || agent_ok(s) || s.strip_prefix("custom:").is_some_and(custom_id_ok)
+}
+
+/// `^[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,99}$`.
+pub fn model_id_ok(s: &str) -> bool {
+    let b = s.as_bytes();
+    (1..=MODEL_ID_MAX).contains(&b.len()) && b[0].is_ascii_alphanumeric() && b.iter().all(|c| c.is_ascii_alphanumeric() || b"._:/[]-".contains(c))
+}
+
+/// 1 to 40 characters, none a control character.
+pub fn label_ok(s: &str) -> bool {
+    let n = s.chars().count();
+    (1..=LABEL_MAX).contains(&n) && !s.chars().any(char::is_control)
+}
+
+/// Why a base URL has the wrong shape, in the words of section 6 of the design, or `None`. Only the shape: the address rules (private ranges, name clashes, resolution) are Python's, and a shape that passes here may still be refused there.
+pub fn base_url_refusal(s: &str) -> Option<&'static str> {
+    if s.is_empty() || s.len() > BASE_URL_MAX || !s.bytes().all(|b| b.is_ascii_graphic()) || s.contains('\\') {
+        return Some("A base URL is at most 200 ASCII characters with no spaces.");
+    }
+    if s.contains(['@', '?', '#']) {
+        return Some("A base URL cannot hold a user name, password, ?query or #fragment. Put the key in the key field.");
+    }
+    if s.contains('[') {
+        return Some("An IPv6 address cannot be used yet; use a host name.");
+    }
+    const SCHEME: &str = "A base URL starts with https://, or http://127.0.0.1 or http://localhost for a program on this computer.";
+    let host_of = |rest: &str| rest.split(['/', ':']).next().unwrap_or("").to_string();
+    if let Some(rest) = s.strip_prefix("https://") {
+        return if host_of(rest).is_empty() { Some(SCHEME) } else { None };
+    }
+    if let Some(rest) = s.strip_prefix("http://") {
+        // plain http is for this computer: a host name other than `localhost` is refused here; a numeric address is judged by Python (only 127.0.0.1 passes there)
+        let host = host_of(rest);
+        let numeric = !host.is_empty() && host.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+        return if host == "localhost" || numeric { None } else { Some(SCHEME) };
+    }
+    Some(SCHEME)
+}
+
+/// The shape check of section 5.2: length, character set, scheme and no `@ ? # [ \`.
+pub fn base_url_shape_ok(s: &str) -> bool {
+    base_url_refusal(s).is_none()
+}
+
 /// How long after one sign-in window was opened for a coding agent another may be.
 pub const LOGIN_GAP: Duration = Duration::from_secs(30);
 
@@ -302,6 +385,55 @@ for line in sys.stdin:
             c.args(["-c", &format!("import sys\nsys.stdout.write({body:?})")]);
             c
         }))
+    }
+
+    #[test]
+    fn route_and_model_id_shapes() {
+        assert_eq!((PICK_ROLES, CUSTOM_ID_MAX, LABEL_MAX, BASE_URL_MAX, CUSTOM_MODELS_MAX, MODEL_ID_MAX), (["specialist", "judge", "chat"], 24, 40, 200, 8, 100));
+        let long_custom = format!("custom:a{}", "b".repeat(23));
+        for good in ["openrouter", "nvidia", "openai", "claude-code", "codex", "gemini-cli", "custom:ollama", "custom:a", "custom:a-b-1", long_custom.as_str()] {
+            assert!(route_ok(good), "{good:?}");
+        }
+        let too_long_custom = format!("custom:a{}", "b".repeat(24));
+        for bad in ["", "custom", "custom:", "custom:A", "custom:openai", "custom:claude-code", "custom:codex", "custom:a_b", "custom:-a", "custom:1a", "custom::a", "custom:ollama ", "Custom:a", "OpenAI", "none", "azure", "openai ", too_long_custom.as_str()] {
+            assert!(!route_ok(bad), "{bad:?}");
+        }
+        let id100 = format!("a{}", "b".repeat(99));
+        for good in ["sonnet", "gpt-5.4", "llama3.1:8b", "nvidia/nemotron-3-super-120b-a12b:free", "claude-opus-4-5[1m]", "a", "A1", id100.as_str()] {
+            assert!(model_id_ok(good), "{good:?}");
+        }
+        let id101 = format!("a{}", "b".repeat(100));
+        for bad in ["", "-a", ".a", "_a", "/a", "[a", "a b", "a\n", "a;b", "a@b", "a\\b", "a$b", "\u{e9}", "a\u{e9}", id101.as_str()] {
+            assert!(!model_id_ok(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn custom_id_label_and_base_url_shapes() {
+        assert!(custom_id_ok("ollama") && custom_id_ok("a") && custom_id_ok("a-b-2") && custom_id_ok(&format!("a{}", "b".repeat(23))));
+        for bad in ["", "A", "a_b", "-a", "1a", "a b", "a.b", "openrouter", "nvidia", "openai", "claude-code", "codex", "gemini-cli", &format!("a{}", "b".repeat(24)), "\u{e9}a"] {
+            assert!(!custom_id_ok(bad), "{bad:?}");
+        }
+        assert!(label_ok("Ollama on this PC") && label_ok("a") && label_ok(&"x".repeat(40)) && label_ok(&"\u{20b9}".repeat(40)));
+        for bad in ["", &"x".repeat(41), "a\nb", "a\tb", "a\u{7f}", "a\0", "\u{85}"] {
+            assert!(!label_ok(bad), "{bad:?}");
+        }
+        for good in ["https://api.example.com/v1", "https://api.openai.com/v1", "http://127.0.0.1:11434/v1", "http://localhost:11434/v1", "http://localhost", &format!("https://{}", "a".repeat(192))] {
+            assert!(base_url_shape_ok(good), "{good:?}");
+        }
+        // a shape only: a private address passes here and is refused by Python
+        assert!(base_url_shape_ok("http://10.0.0.1") && base_url_shape_ok("https://192.168.1.1/v1"));
+        for bad in [
+            "", "ftp://x.test", "https://", "http://", "example.com", "http://example.com", "http://localhost.evil.test", "http://127.0.0.1.evil.test", "HTTPS://x.test",
+            "https://u@h.test", "https://u:p@h.test", "https://h.test/?a=1", "https://h.test/#f", "https://[::1]/v1", "http://[::1]:11434", "https://h.test\\x", "https://a b.test", "https://h.test/\n",
+            "https://h\u{e9}.test", &format!("https://{}", "a".repeat(193)),
+        ] {
+            assert!(!base_url_shape_ok(bad), "{bad:?}");
+        }
+        // every refusal is fixed text that never holds the value
+        for bad in ["https://u:SECRETPART@h.test", "ftp://SECRETPART", "https://[SECRETPART]", &format!("https://{}", "SECRETPART".repeat(30))] {
+            assert!(!base_url_refusal(bad).unwrap().contains("SECRETPART"), "{bad:?}");
+        }
     }
 
     #[test]

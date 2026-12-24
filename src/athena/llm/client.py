@@ -89,7 +89,7 @@ class OpenAICompatibleClient:
             try:
                 response = self._post(
                     self.url,
-                    headers={"Authorization": f"Bearer {self._api_key}"},
+                    headers={"Authorization": f"Bearer {self._api_key}"} if self._api_key else {},  # a connection with no key sends no header at all
                     json=self._payload(system, user),
                     timeout=self.timeout,
                 )

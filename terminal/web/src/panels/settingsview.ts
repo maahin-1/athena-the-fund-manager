@@ -2,7 +2,9 @@ import {
   brokerDataRecipients, BROKER_TOOLS_NOTICE, formOf, FREE_MODELS_NOTICE, JUDGE_LABEL, NO_PRIVATE_ROUTE, readStatus, settingsBody, SUBSCRIPTION_WARNING,
   type ModelsStatus, type SettingsForm,
 } from '../settings';
+import type { PickerView } from '../modelpicker';
 import { el } from './base';
+import { PickerPanel } from './pickerview';
 import { checkbox, json, row, section, why } from './viewkit';
 
 interface ChatSettings {
@@ -19,20 +21,32 @@ export class SettingsView {
   private chat: ChatSettings | null = null;
   private problem = '';
   private disposed = false;
+  private readonly picker: PickerPanel;
+  private pickerView: PickerView | null = null;
+  private recipients: HTMLElement | null = null;
 
-  constructor() {
+  constructor(opts: { openConnections?: () => void } = {}) {
+    this.picker = new PickerPanel({
+      ...opts,
+      onView: (v) => {
+        this.pickerView = v;
+        this.drawRecipients(); // only that line, so the picker's own fields keep their focus
+      },
+    });
     this.paint();
     void this.refresh();
   }
 
-  async refresh(): Promise<void> {
+  /** Read the settings again. `keepProblem` is for a refused save: the server's refusal stays on the page while the controls are redrawn from what is really saved. */
+  async refresh(keepProblem = false): Promise<void> {
     try {
       const r = await fetch('/api/models/status');
       const body = await json(r);
       if (this.disposed) return;
       if (r.ok) {
         this.status = readStatus(body);
-        this.problem = this.status ? '' : 'the server sent model settings this page cannot read';
+        if (!this.status) this.problem = 'the server sent model settings this page cannot read';
+        else if (!keepProblem) this.problem = '';
       } else this.problem = why(r.status, body);
     } catch {
       if (this.disposed) return;
@@ -62,7 +76,8 @@ export class SettingsView {
     } catch {
       this.problem = 'the server could not be reached';
     }
-    await this.refresh();
+    void this.picker.refresh(); // the judge rule and the provider order both change what the picker may offer and refuse
+    await this.refresh(true); // the answer to this save (the refusal text, or none) stays; the controls show what is saved
   }
 
   private async saveChat(change: (c: ChatSettings) => void): Promise<void> {
@@ -78,7 +93,7 @@ export class SettingsView {
     } catch {
       this.problem = 'the server could not be reached';
     }
-    await this.refresh();
+    await this.refresh(true);
   }
 
   // ---- drawing -------------------------------------------------------------------------------------------------------------------------
@@ -97,7 +112,7 @@ export class SettingsView {
       return;
     }
     if (s.settingsProblem) this.element.append(el('div', 'note pf-bad', s.settingsProblem));
-    this.element.append(this.providersSection(s), this.judgeSection(s), this.chatSection(s));
+    this.element.append(this.providersSection(s), this.picker.element, this.judgeSection(s), this.chatSection(s)); // the picker keeps its own state, so the same element is mounted on every paint
   }
 
   private providersSection(s: ModelsStatus): HTMLElement {
@@ -143,9 +158,11 @@ export class SettingsView {
   private chatSection(s: ModelsStatus | null): HTMLElement {
     const box = section('Chat', 'set-chat');
     box.append(el('div', 'note set-broker-notice', BROKER_TOOLS_NOTICE)); // shown before the switch is on
+    this.recipients = null;
     if (s) {
-      const to = brokerDataRecipients(s, this.chat?.allowFree === true);
-      box.append(el('div', `note set-recipients${to.length === 0 ? ' pf-bad' : ''}`, to.length ? `With broker tools on, this would go to: ${to.join(', ')}.` : NO_PRIVATE_ROUTE));
+      this.recipients = el('div', 'note set-recipients');
+      box.append(this.recipients);
+      this.drawRecipients();
     }
     const c = this.chat;
     box.append(checkbox('Let the chat use broker tools', c?.brokerTools ?? false, c === null, (on) => void this.saveChat((n) => void (n.brokerTools = on)), 'set-broker-on'));
@@ -155,7 +172,18 @@ export class SettingsView {
     return box;
   }
 
+  /** The note of who would receive broker data: the providers and agent that are on, and a custom connection on this computer when it is the chat pick. */
+  private drawRecipients(): void {
+    const note = this.recipients;
+    const s = this.status;
+    if (!note || !s || this.disposed) return;
+    const to = brokerDataRecipients(s, this.chat?.allowFree === true, this.pickerView);
+    note.textContent = to.length ? `With broker tools on, this would go to: ${to.join(', ')}.` : NO_PRIVATE_ROUTE;
+    note.classList.toggle('pf-bad', to.length === 0);
+  }
+
   dispose(): void {
     this.disposed = true;
+    this.picker.dispose();
   }
 }

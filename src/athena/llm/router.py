@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -10,18 +11,22 @@ from athena.agents.base import LLMClient
 from athena.contracts import AthenaError
 from athena.fallback import FallbackChain, HealthRegistry
 from athena.llm.agent_client import AGENTS, AgentClient, Runner, find_agent, run_process
+from athena.llm import custom
 from athena.llm.budget import Meter, MeteredLLM
 from athena.llm.cache import CachedLLM, ReplyCache
 from athena.llm.client import OpenAICompatibleClient
 from athena.llm.envfile import DEFAULT_ENV_FILE
 from athena.llm.errors import ProviderError
 from athena.llm.families import UNKNOWN, family_of
+from athena.llm.picks import ROUTE_LABELS
 from athena.llm.store import (
     CHECKS_PATH,
     KEYS_PATH,
     SETTINGS_PATH,
     ModelSettings,
+    Pick,
     check_passed,
+    custom_key,
     environment_key,
     load_settings,
     read_stored_keys,
@@ -112,6 +117,10 @@ class ChatClient(Protocol):
     def complete(self, system: str, user: str) -> str: ...
 
 
+class PickUnusable(AthenaError):
+    """The owner picked a model for a role, turned fallback off, and the pick cannot be used. The text is fixed and holds no key."""
+
+
 class FallbackLLM:
     """Tries each client in order. A model the account cannot use (401/403/404) is marked degraded and skipped
     for the rest of the session; rate limits, timeouts and empty replies just move on to the next one."""
@@ -179,10 +188,15 @@ class Router(Protocol):
 
 
 class StaticRouter:
-    """Role -> tier -> fallback chain, from static config (TRD section 5). A decision-model router can replace it."""
+    """Role -> tier -> fallback chain, from static config (TRD section 5). A decision-model router can replace it.
+
+    A role the owner picked a model for has a chain of its own (``role_chains``) with the pick first. It is metered under the role's tier, so the monthly ceiling still applies, and cached under its own list of
+    models (``role_scopes``), so a reply another model made is not served for it. A pick with fallback off that could not be built is in ``unusable``, by role, with why."""
 
     def __init__(self, tiers: Mapping[str, FallbackLLM], role_tiers: Mapping[str, str] = ROLE_TIERS, meter: Meter | None = None, cache: ReplyCache | None = None, judge_other_family: bool = False,
-                 cache_scopes: Mapping[str, str] | None = None, background: Mapping[str, FallbackLLM] | None = None, background_scopes: Mapping[str, str] | None = None):
+                 cache_scopes: Mapping[str, str] | None = None, background: Mapping[str, FallbackLLM] | None = None, background_scopes: Mapping[str, str] | None = None,
+                 role_chains: Mapping[str, FallbackLLM] | None = None, role_scopes: Mapping[str, str] | None = None, unusable: Mapping[str, str] | None = None,
+                 role_servers: Mapping[str, str] | None = None):
         self._tiers = dict(tiers)
         self._background = dict(background or {})  # by tier: what a role outside `LEAD_ROLES` gets, where that differs from `tiers`
         self._background_scopes = dict(background_scopes or {})
@@ -191,6 +205,10 @@ class StaticRouter:
         self._cache = cache  # when given, an identical prompt to the same tier within a week is answered from disk, before the meter, so a hit costs and counts nothing
         self._role_tiers = dict(role_tiers)
         self._meter = meter  # when given, every client it hands out counts its calls and stops at the owner's ceiling (`athena.llm.budget`)
+        self._role_chains = dict(role_chains or {})
+        self._role_scopes = dict(role_scopes or {})
+        self._unusable = dict(unusable or {})
+        self._role_servers = dict(role_servers or {})  # by role: "\x03" and a digest of the base URL, only for a pick on another API
 
     def _tier(self, role: str) -> str:
         tier = self._role_tiers.get(role, DEFAULT_TIER)
@@ -198,30 +216,62 @@ class StaticRouter:
             raise AthenaError(f"no models configured for tier {tier!r}")
         return tier
 
-    def _wrapped(self, chain: FallbackLLM, tier: str, avoid: str = "", scopes: Mapping[str, str] | None = None) -> FallbackLLM:
-        client: Any = MeteredLLM(chain, tier, self._meter) if self._meter is not None else chain
+    def _wrapped(self, chain: FallbackLLM, tier: str, avoid: str = "", scope: str = "", role: str = "", picked: bool = False) -> FallbackLLM:
+        client: Any = MeteredLLM(chain, tier, self._meter, role) if self._meter is not None else chain
         if self._cache is None:
             return client  # type: ignore[no-any-return]
-        return CachedLLM(client, tier, self._cache, avoid, (self._cache_scopes if scopes is None else scopes).get(tier, ""))  # type: ignore[return-value]
+        return CachedLLM(client, tier, self._cache, avoid, scope, role, only_asked=picked)  # type: ignore[return-value]
+
+    def _picked(self, role: str) -> FallbackLLM | None:
+        """The role's chain with the owner's pick first, or None when the role has no usable pick. Raises ``PickUnusable`` for a pick that cannot be used and has no fallback."""
+        if role in self._unusable:
+            raise PickUnusable(f"Your {role} pick is not usable: {self._unusable[role]}. Pick another model or turn fallback on.")
+        chain = self._role_chains.get(role)
+        if chain is None:
+            return None
+        return self._wrapped(chain, self._role_tiers.get(role, DEFAULT_TIER), scope=self._pick_scope(role, self._role_scopes.get(role, "")), role=role, picked=True)
+
+    def _pick_scope(self, role: str, names_scope: str) -> str:
+        """The cache scope of a pick: the models asked, then (for a pick on another API) the digest of that connection's base URL, so another server saved under the same id never shares a key."""
+        return names_scope + self._role_servers.get(role, "")
 
     def client_for(self, role: str) -> FallbackLLM:
+        picked = self._picked(role)
+        if picked is not None:
+            return picked
         tier = self._tier(role)
         if role not in LEAD_ROLES and tier in self._background:
-            return self._wrapped(self._background[tier], tier, scopes=self._background_scopes)
-        return self._wrapped(self._tiers[tier], tier)
+            return self._wrapped(self._background[tier], tier, scope=self._background_scopes.get(tier, ""), role=role)
+        return self._wrapped(self._tiers[tier], tier, scope=self._cache_scopes.get(tier, ""), role=role)
 
     def judge_client(self, analyst_source: str) -> tuple[LLMClient, str]:
         """The judge for analysts answered by ``analyst_source``, with ``"off"`` (the owner did not ask for another
         family), ``"other"`` (models of another family lead) or ``"same"`` (none is configured, or the analysts'
         family is not known: the normal order). ``"other"`` says what is asked first, not who answers: a fallback may
-        still reach the analysts' family."""
+        still reach the analysts' family.
+
+        With a judge pick the pick leads either way; with the rule on, what follows it is put in the order of another
+        family first, and the choice is read from the pick's own family."""
         if not self._judge_other_family:
             return self.client_for("judge"), "off"
+        picked = self._role_chains.get("judge")
+        if picked is not None:
+            return self._picked_judge(picked, analyst_source)
+        self._picked("judge")  # raises for a judge pick that cannot be used and has no fallback
         tier, family = self._tier("judge"), family_of(analyst_source)
         chain = self._tiers[tier]
         if family == UNKNOWN or all(family_of(name) in (family, UNKNOWN) for name in chain.names):
             return self.client_for("judge"), "same"
-        return self._wrapped(chain.avoiding(family), tier, avoid=family), "other"
+        return self._wrapped(chain.avoiding(family), tier, avoid=family, scope=self._cache_scopes.get(tier, ""), role="judge"), "other"
+
+    def _picked_judge(self, chain: FallbackLLM, analyst_source: str) -> tuple[LLMClient, str]:
+        family, leading = family_of(analyst_source), family_of(chain.names[0])
+        if family == UNKNOWN or leading in (family, UNKNOWN):
+            return self.client_for("judge"), "same"
+        behind = sorted(chain.clients[1:], key=lambda client: family_of(client.name) == family)  # a stable sort: the analysts' family last
+        ordered = FallbackLLM([chain.clients[0], *behind], chain.health)
+        ordered._timeouts = chain._timeouts
+        return self._wrapped(ordered, self._role_tiers.get("judge", DEFAULT_TIER), avoid=family, scope=self._pick_scope("judge", "\n".join(ordered.names)), role="judge", picked=True), "other"
 
 
 def _chosen_agent(settings: ModelSettings, checks_path: Path | None, runner: Runner) -> tuple[str, str] | None:
@@ -241,6 +291,46 @@ def _chosen_agent(settings: ModelSettings, checks_path: Path | None, runner: Run
     return name, path
 
 
+def _pick_client(pick: Pick, settings: ModelSettings, keys: Mapping[str, str], agent: tuple[str, str] | None, private: bool, allow_free_private: bool,
+                 runner: Runner, keys_path: Path | None, resolver: custom.Resolver, client_options: Mapping[str, object]) -> tuple[ChatClient | None, str]:
+    """The client for the model the owner picked, or ``(None, why)`` when it cannot be used. The reason is fixed text that holds no key and no value the owner typed.
+
+    A provider is asked with its own key only (``keys`` holds the keys of the providers that are switched on). An other API gets its own stored key and nothing else, never one from ``keys``, and every call it
+    makes goes through ``custom.guarded_post``. With ``private`` (broker data in the prompt) a remote other API is not used."""
+    route = pick.route
+    if route in PROVIDERS:
+        spec = PROVIDERS[route]
+        label = ROUTE_LABELS.get(route, route)
+        if not keys.get(route):
+            return None, f"{label} has no key, or is switched off"
+        if private and not allow_free_private and (pick.model.endswith(FREE_SUFFIX) or route in FREE_PROVIDERS):
+            return None, f"{label} would send broker data to a free endpoint, and this chat does not use those"
+        options: dict[str, Any] = dict(client_options)
+        if private and route == "openrouter":
+            options["extra_body"] = PRIVATE_PREFERENCES
+        return OpenAICompatibleClient(route, pick.model, spec.base_url, keys[route], token_param=spec.token_param, send_temperature=spec.send_temperature, **options), ""
+    if route in AGENTS:
+        if agent is None or agent[0] != route:
+            return None, f"{ROUTE_LABELS.get(route, route)} is not chosen, switched on, installed and checked (`athena models check`)"
+        agent_options: dict[str, Any] = {"timeout": client_options["timeout"]} if "timeout" in client_options else {}
+        try:
+            return AgentClient(route, model=pick.model, path=agent[1], runner=runner, **agent_options), ""
+        except ValueError:
+            return None, f"{ROUTE_LABELS.get(route, route)} cannot take that model id"
+    if route.startswith("custom:"):
+        conn = next((c for c in settings.custom if c.id == route[len("custom:"):]), None)
+        if conn is None:
+            return None, "that other API was deleted"
+        if private and not custom.is_local(conn.base_url):
+            return None, f"{conn.label} is not on this computer, and broker data is not sent to it"
+        key = custom_key(conn.id, keys_path) if keys_path is not None else ""
+        options = {k: v for k, v in client_options.items() if k not in ("post", "extra_body")}  # the underlying post is the guarded one; a provider's extra fields are not for another API
+        underlying = client_options.get("post")
+        guarded = custom.guarded_post(conn.base_url, resolver, post=underlying if callable(underlying) else None, label=conn.label)
+        return OpenAICompatibleClient(route, pick.model, conn.base_url, key, post=guarded, **options), ""
+    return None, "that route is not one this program knows"
+
+
 def build_router(
     env_file: Path | str = DEFAULT_ENV_FILE,
     environ: Mapping[str, str] | None = None,
@@ -254,6 +344,7 @@ def build_router(
     checks_path: Path | str | None = CHECKS_PATH,
     private: bool = False,
     allow_free_private: bool = False,
+    resolver: custom.Resolver = custom.default_resolver,
     **client_options: object,
 ) -> StaticRouter:
     """Build every tier from the providers that have a key and the owner's model settings.
@@ -268,9 +359,12 @@ def build_router(
     With ``private`` the prompts may hold broker data: OpenRouter is sent ``PRIVATE_PREFERENCES``, its free models and NVIDIA's free
     catalogue are left out unless ``allow_free_private``, and the list of unusable models is kept in a file of its own, since a model
     refused for the data policy is still usable for an ordinary call.
+    A model the owner picked for ``specialist``, ``judge`` or ``chat`` (``settings.picks``) leads that role: the pick, then the role's usual
+    chain, or the pick alone when its fallback is off. A pick that cannot be used is left out with fallback on; with fallback off the role
+    raises ``PickUnusable`` when it is asked for. ``resolver`` looks up the host of an other API when a call is made (tests inject one).
 
     Raises:
-        AthenaError: There is neither a switched-on provider with a key nor a usable agent.
+        AthenaError: There is neither a switched-on provider with a key, a usable agent nor a usable pick.
     """
     settings = load_settings(Path(settings_path)) if settings_path is not None else None
     if settings is None:
@@ -285,12 +379,6 @@ def build_router(
         tiers = OTHER_FAMILY_TIERS if settings.judge_other_family else TIERS
     runner = agent_runner or run_process
     agent = _chosen_agent(settings, None if checks_path is None else Path(checks_path), runner)
-    if agent is None and not any(keys.values()):
-        raise AthenaError(
-            "no LLM provider key is set for a provider that is switched on (NVIDIA_API_KEY, OPENROUTER_API_KEY or "
-            "OPENAI_API_KEY, in the environment settings or the dashboard) and no coding agent is chosen, switched on, "
-            "installed and checked (`athena models check`)"
-        )
     rank = {provider: position for position, provider in reversed(list(enumerate(settings.order)))}
     agent_options: dict[str, Any] = {"timeout": client_options["timeout"]} if "timeout" in client_options else {}
     if private and health_path is not None:
@@ -338,5 +426,35 @@ def build_router(
             background[tier] = FallbackLLM(others, health)
             background[tier]._timeouts = built[tier]._timeouts
             background_scopes[tier] = scope(background[tier], tier)
+    role_chains: dict[str, FallbackLLM] = {}
+    role_scopes: dict[str, str] = {}
+    role_servers: dict[str, str] = {}
+    unusable: dict[str, str] = {}
+    for role, pick in settings.picks.items():
+        if role not in LEAD_ROLES:
+            continue
+        client, why = _pick_client(pick, settings, keys, agent, private, allow_free_private, runner, None if keys_path is None else Path(keys_path), resolver, client_options)
+        if client is None:
+            _log.warning("the %s pick is not used: %s", role, why)
+            if not pick.fallback:
+                unusable[role] = why
+            continue
+        tier = ROLE_TIERS[role]
+        usual = built[tier].clients if pick.fallback and tier in built else []
+        chain = FallbackLLM([client, *(other for other in usual if other.name != client.name)], health)
+        if tier in built:
+            chain._timeouts = built[tier]._timeouts
+        role_chains[role] = chain
+        role_scopes[role] = "\n".join(chain.names)  # a pick never shares a cache key with the models of the tier it is asked under
+        if pick.route.startswith("custom:"):  # nor with another server saved under the same id: the base URL (no credential in it) is part of the scope
+            conn = next((c for c in settings.custom if c.id == pick.route[len("custom:"):]), None)
+            if conn is not None:
+                role_servers[role] = "\x03" + hashlib.sha256(conn.base_url.encode()).hexdigest()[:16]
+    if agent is None and not any(keys.values()) and not role_chains:
+        raise AthenaError(
+            "no LLM provider key is set for a provider that is switched on (NVIDIA_API_KEY, OPENROUTER_API_KEY or "
+            "OPENAI_API_KEY, in the environment settings or the dashboard) and no coding agent is chosen, switched on, "
+            "installed and checked (`athena models check`)"
+        )
     return StaticRouter(built, meter=meter, cache=cache, judge_other_family=settings.judge_other_family, cache_scopes=scopes,
-                        background=background, background_scopes=background_scopes)
+                        background=background, background_scopes=background_scopes, role_chains=role_chains, role_scopes=role_scopes, unusable=unusable, role_servers=role_servers)
