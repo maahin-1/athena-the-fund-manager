@@ -63,6 +63,7 @@ def argue(side: str, sheet: Mapping[str, Any], llm: Client) -> dict[str, Any]:
         parsed, errors = _check(llm.complete(SYSTEM, user + feedback), sheet)
         if parsed is not None:
             return {**parsed, "side": side}
+        getattr(llm, "forget_last", lambda: None)()  # a rejected reply must not be served again from the cache
         envelope.note_validation(f"council:{side}", errors)
         feedback = "\n\nYour previous reply was rejected: " + "; ".join(errors) + ". Reply again, fixing this."
     return {"side": side, "failed": "; ".join(errors)}

@@ -62,11 +62,18 @@ def test_not_found_and_auth_errors_are_not_retried():
 
 
 def test_network_errors_and_timeouts_are_retryable():
-    post = FakePost(requests.Timeout("slow"), FakeResponse(content="ok"))
+    post = FakePost(requests.ConnectionError("down"), FakeResponse(content="ok"))
     assert make(post, retries=1).complete("s", "u") == "ok"
     with pytest.raises(ProviderError) as caught:
         make(FakePost(requests.ConnectionError("down")), retries=0).complete("s", "u")
     assert caught.value.retryable and caught.value.status is None
+
+
+def test_a_timeout_is_not_retried_on_the_same_model():
+    post = FakePost(requests.Timeout("slow"), FakeResponse(content="ok"))
+    with pytest.raises(ProviderError) as caught:
+        make(post, retries=2).complete("s", "u")
+    assert caught.value.timed_out and caught.value.retryable and len(post.calls) == 1
 
 
 def test_the_api_key_never_appears_in_error_messages():

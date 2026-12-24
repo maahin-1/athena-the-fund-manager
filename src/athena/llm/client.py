@@ -94,8 +94,11 @@ class OpenAICompatibleClient:
                     timeout=self.timeout,
                 )
             except requests.RequestException as exc:
-                failure = ProviderError(f"{self.name}: network error {type(exc).__name__}", retryable=True, timed_out=isinstance(exc, requests.Timeout))
-                self._end(sent, "timeout" if isinstance(exc, requests.Timeout) else "network_error", None, type(exc).__name__)
+                timed_out = isinstance(exc, requests.Timeout)
+                failure = ProviderError(f"{self.name}: network error {type(exc).__name__}", retryable=True, timed_out=timed_out)
+                self._end(sent, "timeout" if timed_out else "network_error", None, type(exc).__name__)
+                if timed_out:  # asking a hung model again costs the whole timeout once more: let the caller move to the next one
+                    raise failure from None
                 continue
             if response.status_code == 200:
                 try:

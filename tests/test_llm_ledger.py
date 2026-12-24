@@ -253,7 +253,7 @@ def chain(*clients):
 
 def test_a_retry_and_a_fallback_are_provider_attempts_of_one_logical_request(tmp_path):
     m = meter(tmp_path, ceiling=1)
-    llm = chain(provider("nvidia", [Response(404, '{"detail": "no"}')]), provider("openrouter", [requests.Timeout("slow"), OK]))
+    llm = chain(provider("nvidia", [Response(404, '{"detail": "no"}')]), provider("openrouter", [requests.ConnectionError("down"), OK]))
     assert MeteredLLM(llm, "strong", m).complete("a", "b") == "hello"
     got = m.summary()["strong"]
     assert got["logical_requests"] == 1 and got["calls"] == 1 and got["provider_attempts"] == 3 and got["retries"] == 1

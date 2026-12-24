@@ -156,3 +156,24 @@ def test_the_debaters_and_the_judge_are_told_how_to_read_the_valuation_models_ra
 
     for system in (debate.SYSTEM, judge.SYSTEM):
         assert "price_to_model_base_vs_market" in system and "typical company" in system
+
+
+class Forgetting(Script):
+    def __init__(self, *replies):
+        super().__init__(*replies)
+        self.forgotten = 0
+
+    def forget_last(self):
+        self.forgotten += 1
+
+
+def test_a_rejected_case_is_forgotten_by_the_reply_cache():
+    llm = Forgetting(side("Margins are 45% (F9)."), side("P/E is 21 (F1)."))
+    debate.argue("bull", make_sheet(), llm)
+    assert llm.forgotten == 1
+
+
+def test_a_rejected_judgement_is_forgotten_by_the_reply_cache():
+    llm = Forgetting("not json", verdict("Hold"))
+    assert judge.decide(make_sheet(), None, llm)["stance"] == "Hold"
+    assert llm.forgotten == 1
