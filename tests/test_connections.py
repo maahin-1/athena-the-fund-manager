@@ -18,6 +18,7 @@ def seams(tmp_path, monkeypatch):
     monkeypatch.setattr(connections, "KEYS_PATH", tmp_path / "keys.json")
     monkeypatch.setattr(connections, "SETTINGS_PATH", tmp_path / "models.json")
     monkeypatch.setattr(connections, "CHECKS_PATH", tmp_path / "checks.json")
+    monkeypatch.setattr(connections, "ACKS_PATH", tmp_path / "agent_acks.json")
     monkeypatch.setattr(connections, "CHAT_SETTINGS_PATH", tmp_path / "chat_settings.json")
     monkeypatch.setattr(connections, "LIMITS_PATH", tmp_path / "limits.json")
     monkeypatch.setattr(connections, "ENV_FILE", tmp_path / "absent.cfg")
@@ -87,7 +88,7 @@ def test_connections_status_has_other_tools_row_without_inputs():
     data = connections.status()
     row = data["other_tools"]
     assert row["name"] == "other-tools" and row["state"] == "not_supported"
-    assert row["label"] == "Other coding tools (Codex, opencode, any command-line tool)"
+    assert row["label"] == "Other coding tools (opencode, any command-line tool)"
     assert row["reason"] == connections.CUSTOM_TOOLS_NOTE
     assert "MCP" in connections.CUSTOM_TOOLS_NOTE and "OpenAI-compatible" in connections.CUSTOM_TOOLS_NOTE
     assert set(row) == {"name", "label", "state", "reason"}, "no field, route or input for a program path or flags"
@@ -110,13 +111,22 @@ def test_an_agent_without_its_cli_is_not_detected_and_says_what_to_install():
     assert row["models"] == []
 
 
-def test_unsupported_agents_carry_their_reason(monkeypatch):
-    monkeypatch.setattr(connections, "find_agent", lambda name, path=None: f"C:/bin/{name}.exe")
+def test_contained_agents_carry_their_reason_and_wait_for_an_acknowledgement(monkeypatch):
+    monkeypatch.setattr(connections, "find_agent", lambda name, path=None: f"C:/bin/{name}.exe" if name != "claude-code" else None)
+    started = []
+
+    def runner(argv, stdin, cwd, env, timeout):  # only --version and `codex login status` may be started
+        started.append(list(argv))
+        return RunResult(1 if argv[-1] == "status" else 0, b"", False)
+
+    monkeypatch.setattr(connections, "AGENT_RUNNER", runner)
     data = connections.status()
     for name in ("codex", "gemini-cli"):
         row = agent(data, name)
-        assert row["state"] == "not_supported" and row["reason"] and row["can_sign_in"] is False
+        assert row["state"] == "needs_ack" and row["reason"] and row["contained"] is True and row["supported"] is True
         assert row["models"] == []
+    assert agent(data, "codex")["can_sign_in"] is True and agent(data, "gemini-cli")["can_sign_in"] is False
+    assert all(argv[-1] == "--version" or argv[-2:] == ["login", "status"] for argv in started)
 
 
 def test_an_installed_unchecked_agent_needs_a_check(monkeypatch):
@@ -161,7 +171,7 @@ def test_one_status_runs_the_agent_version_command_once(monkeypatch, seams):
 def test_can_sign_in_follows_login_args(monkeypatch):
     data = connections.status()
     assert agent(data, "claude-code")["can_sign_in"] is True
-    assert agent(data, "codex")["can_sign_in"] is False and agent(data, "gemini-cli")["can_sign_in"] is False
+    assert agent(data, "codex")["can_sign_in"] is True and agent(data, "gemini-cli")["can_sign_in"] is False
     monkeypatch.setattr(connections, "LOGIN_ARGS", {})
     assert agent(connections.status(), "claude-code")["can_sign_in"] is False
 
@@ -189,7 +199,7 @@ def test_sign_in_starts_the_fixed_argv_in_a_new_console(monkeypatch):
     assert kwargs["env"].get("PATH") == os.environ.get("PATH")
 
 
-@pytest.mark.parametrize("name", ["codex", "gemini-cli", "antigravity", "claude-code;calc", "SECRET-NAME-TEXT", 5, None])
+@pytest.mark.parametrize("name", ["gemini-cli", "antigravity", "claude-code;calc", "SECRET-NAME-TEXT", 5, None])
 def test_sign_in_is_refused_for_agents_it_cannot_use(monkeypatch, name):
     popen = installed(monkeypatch)
     result = connections.agent_login(name, platform="win32")
@@ -343,7 +353,7 @@ def test_the_notes_say_a_subscription_cannot_be_connected():
     data = connections.status()
     joined = " ".join(data["notes"])
     assert "ChatGPT" in joined and "cannot" in joined
-    assert any("Codex" in note for note in data["notes"])
+    assert not any("Codex cannot be used" in note for note in data["notes"])  # Codex can be used now, contained
     assert "terms" in data["warning"]
 
 

@@ -6,8 +6,14 @@ check is asked for ``--version`` (``store.check_passed``), through the ``AGENT_R
 is reported as set or not set, never its value.
 
 Provider states: ``connected`` (key set and switched on), ``off`` (key set, switched off), ``needs_key``.
-Agent states: ``not_supported``, ``not_detected`` (the command is not on PATH), ``needs_check`` (installed, no passed
-check), ``ready`` (checked, not switched on or not chosen), ``connected`` (checked, switched on and chosen).
+Agent states: ``not_supported``, ``not_detected`` (the command is not on PATH), ``needs_ack`` (a contained agent that has
+no stored acknowledgement of the text now in code), ``needs_check`` (installed, no passed check), ``ready`` (checked, not
+switched on or not chosen), ``connected`` (checked, switched on and, for Claude Code, chosen). A contained agent (Codex,
+Gemini CLI) goes ``not_detected``, ``needs_ack``, ``needs_check``, ``ready``, ``connected`` in that order and is never
+"chosen": it is used only where a person picks it.
+
+The only things started are the agent's own ``--version`` (a contained agent that is installed, or a checked one) and
+``codex login status`` (Codex, installed): no prompt, no model call. The output of the second is never kept.
 """
 from __future__ import annotations
 
@@ -17,6 +23,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -29,8 +36,10 @@ from athena.brokers.registry import BROKERS
 from athena.chat.history import SETTINGS_PATH as CHAT_SETTINGS_PATH
 from athena.chat.history import load_chat_settings
 from athena.contracts import AthenaError
-from athena.llm import store
-from athena.llm.agent_client import AGENTS, find_agent, launch_argv, reduced_environment, run_process
+from athena.llm import acks, store
+from athena.llm.agent_client import (
+    AGENTS, VERSION_SECONDS, agent_version, find_agent, launch_argv, reduced_environment, run_process,
+)
 from athena.llm.envfile import DEFAULT_ENV_FILE as ENV_FILE
 from athena.llm.envfile import PROJECT_ROOT
 from athena.llm.families import badge_dict, describe
@@ -39,7 +48,8 @@ from athena.llm.store import CHECKS_PATH, KEYS_PATH, SETTINGS_PATH, ModelSetting
 
 LIMITS_PATH = PROJECT_ROOT / safety.LIMITS_PATH  # seam: the owner's broker limits, read only; anchored, not relative to the working directory
 ENVIRON: dict[str, str] | None = None  # seam: None reads the process environment
-AGENT_RUNNER = run_process  # seam: the only thing that starts an agent (for --version)
+AGENT_RUNNER = run_process  # seam: the only thing that starts an agent (for --version and ``codex login status``)
+ACKS_PATH = acks.ACKS_PATH  # seam: the stored acknowledgements of the contained agents
 
 LABELS = {"openrouter": "OpenRouter", "openai": "OpenAI", "nvidia": "NVIDIA"}
 AGENT_LABELS = {"claude-code": "Claude Code", "codex": "Codex", "gemini-cli": "Gemini CLI"}
@@ -47,9 +57,12 @@ CONNECT = {"openrouter": ["oauth", "key"], "openai": ["key"], "nvidia": ["key"]}
 
 INSTALL: dict[str, str] = {
     "claude-code": "Install Claude Code (npm install -g @anthropic-ai/claude-code, see docs.anthropic.com/claude-code), then press Sign in.",
-    "codex": "Athena cannot use Codex as a model, so there is nothing to install.",
-    "gemini-cli": "Athena does not support Gemini CLI as a model yet, so there is nothing to install.",
+    "codex": "Install Codex (npm install -g @openai/codex), then press Sign in.",
+    "gemini-cli": "Install Gemini CLI (npm install -g @google/gemini-cli), run gemini once in your own terminal and choose "
+                  "Sign in with Google, then come back and press Check.",
 }
+GEMINI_SIGN_IN_NOTE = "Athena cannot tell whether Gemini CLI is signed in until Check"
+PROBE_RESULTS = frozenset(("read", "blocked", "did_not_try", "failed"))  # what a sandbox probe can record (spec 6.2)
 KEY_HINTS: dict[str, str] = {
     "openrouter": "Press Connect to sign in at openrouter.ai, or create a key at openrouter.ai/keys and paste it here.",
     "openai": "Create a key at platform.openai.com/api-keys. It is billed per use and is separate from a ChatGPT subscription.",
@@ -58,7 +71,9 @@ KEY_HINTS: dict[str, str] = {
 CREATE_NEW_CONSOLE = 0x00000010
 # Checked 24 Dec 2026 with Claude Code 2.1.196: `claude auth --help` lists the subcommands login, logout and status, so
 # `claude auth login` exists. The sign-in is the vendor's own: Athena never reads a token.
-LOGIN_ARGS: dict[str, tuple[str, ...]] = {"claude-code": ("auth", "login")}
+# Codex: `codex login` opens the browser and waits for a local callback (spec 5.6). Gemini CLI has no documented login
+# subcommand, and starting its interactive agent would hand the person a session with tools, so it has no launcher.
+LOGIN_ARGS: dict[str, tuple[str, ...]] = {"claude-code": ("auth", "login"), "codex": ("login",)}
 LOGIN_GAP_SECONDS = 30.0
 LOGIN_DIR_NAME = "login"  # one scratch folder under <per-user folder>/athena for every sign-in, reused
 NO_SIGN_IN = "this agent cannot be signed in from here"
@@ -80,14 +95,13 @@ CUSTOM_TOOLS_NOTE = (
 )
 OTHER_TOOLS: dict[str, str] = {
     "name": "other-tools",
-    "label": "Other coding tools (Codex, opencode, any command-line tool)",
+    "label": "Other coding tools (opencode, any command-line tool)",
     "state": "not_supported",
     "reason": CUSTOM_TOOLS_NOTE,
 }
 NOTES: tuple[str, ...] = (
     "Signing in with a Gmail or Google account connects OpenRouter only. A ChatGPT, Gemini or Google One subscription "
     "cannot be connected from this app: those vendors offer no sign-in for other apps.",
-    "Codex cannot be used: its apply_patch tool cannot be switched off.",
 )
 BROKER_STEPS: tuple[str, ...] = (
     "1. Put the settings named below in your local settings file (this page never asks for them).",
@@ -131,17 +145,77 @@ def _providers(settings: ModelSettings, keys: dict[str, bool]) -> list[dict[str,
     return rows
 
 
+def _agent_environment(name: str) -> dict[str, str]:
+    """The environment a vendor program is started with for a sign-in or a sign-in status: the reduced one (no API key),
+    plus ``CODEX_HOME`` for Codex only (where its own login is kept)."""
+    env = reduced_environment()
+    if name != "codex":
+        env = {k: v for k, v in env.items() if k.upper() != "CODEX_HOME"}
+    return env
+
+
+def _signed_in(name: str, path: str, runner: Callable[..., Any]) -> bool | None:
+    """Whether the vendor's own sign-in is there, without a model call. Display only: the gate is the Check.
+
+    Only Codex can say: ``codex login status`` gives ``True`` when it exits 0 and its first line starts with ``Logged in``,
+    ``False`` for a non-zero exit, ``None`` (unknown) for anything else. Gemini CLI has no documented status command and
+    Claude Code's row does not show one, so both give ``None``. The output is read for that prefix and dropped."""
+    if name != "codex":
+        return None
+    try:
+        argv = [*launch_argv(path), "login", "status"]
+        with tempfile.TemporaryDirectory(prefix="athena-agent-", ignore_cleanup_errors=True) as scratch:
+            result = runner(argv, b"", scratch, _agent_environment(name), VERSION_SECONDS)
+    except (OSError, ValueError):
+        return None
+    if result.timed_out:
+        return None
+    if result.returncode != 0:
+        return False
+    lines = result.stdout.decode("utf-8", errors="replace").lstrip("\ufeff").splitlines()
+    return True if lines and lines[0].startswith("Logged in") else None
+
+
+def _check_record(name: str) -> dict[str, Any]:
+    record = store._load_checks(Path(CHECKS_PATH)).get(name)
+    return record if isinstance(record, dict) else {}
+
+
+def _probe_of(record: dict[str, Any]) -> dict[str, str] | None:
+    """The sandbox probe noted in a check record: its result and time, or None when there is none or it is malformed."""
+    probe = record.get("probe")
+    if isinstance(probe, dict) and probe.get("result") in PROBE_RESULTS and isinstance(probe.get("at"), str):
+        return {"result": probe["result"], "at": probe["at"][:64]}
+    return None
+
+
 def _agent_row(name: str, settings: ModelSettings, runner: Callable[..., Any] = AGENT_RUNNER) -> dict[str, Any]:
     spec, path = AGENTS[name], find_agent(name)
     enabled, chosen = settings.enabled.get(name) is True, settings.agent == name
-    state = "not_supported"
+    acknowledged = spec.contained and acks.ack_ok(name, ACKS_PATH)
+    state, version, signed_in = "not_supported", "", None
     if spec.supported:
         if path is None:
             state = "not_detected"
-        elif not check_passed(name, path, CHECKS_PATH, runner):
-            state = "needs_check"
         else:
-            state = "connected" if enabled and chosen else "ready"
+            signed_in = _signed_in(name, path, runner)
+            if spec.contained:  # ack, then check, then switch; never "chosen", a contained agent is used only where picked
+                version = agent_version(name, path, runner)
+                if not acknowledged:
+                    state = "needs_ack"
+                elif not check_passed(name, path, CHECKS_PATH, runner):
+                    state = "needs_check"
+                else:
+                    state = "connected" if enabled else "ready"
+            elif not check_passed(name, path, CHECKS_PATH, runner):
+                state = "needs_check"
+            else:
+                state = "connected" if enabled and chosen else "ready"
+    checked = state in ("ready", "connected")
+    record = _check_record(name) if checked else {}
+    if checked and not version:  # a checked agent: the version the check found (it was just confirmed), no process started
+        stored = record.get("version")
+        version = stored[:200] if isinstance(stored, str) else ""
     badge = describe(name)
     return {
         "name": name, "label": AGENT_LABELS.get(name, name), "state": state, "reason": spec.reason,
@@ -149,6 +223,13 @@ def _agent_row(name: str, settings: ModelSettings, runner: Callable[..., Any] = 
         "found": path is not None, "supported": spec.supported, "enabled": enabled, "chosen": chosen,
         "can_sign_in": spec.supported and name in LOGIN_ARGS,
         "models": [{"model": "default", "line": badge.line, "family": badge.family, "family_name": badge.family_name}] if state == "connected" else [],
+        "contained": spec.contained, "acknowledged": acknowledged,
+        "ack_text": acks.ACK_TEXTS.get(name, "") if spec.contained else "",
+        "ack_version": acks.ACK_VERSIONS.get(name, "") if spec.contained else "",
+        "signed_in": signed_in,
+        "sign_in_note": GEMINI_SIGN_IN_NOTE if name == "gemini-cli" and path is not None else "",
+        "probe": _probe_of(record) if checked else None,
+        "version": version,
     }
 
 
@@ -251,7 +332,7 @@ def agent_login(name: str, *, platform: str = sys.platform) -> dict[str, Any]:
     """Open the agent's own sign-in in a new, visible console window. An envelope.
 
     The command line is fixed (the program found on PATH plus ``LOGIN_ARGS``): no text from a caller is in it, no shell
-    runs it, and the child gets the reduced environment (no API key) and an empty scratch folder in the user's own
+    runs it, and the child gets the reduced environment (no API key; ``CODEX_HOME`` for Codex) and an empty scratch folder in the user's own
     directory (``_login_dir``), not the shared temp folder. The window is
     visible on purpose, so the person sees and finishes the vendor's login; Athena never reads what it stores. At most
     one start per agent in ``LOGIN_GAP_SECONDS``.
@@ -278,7 +359,7 @@ def agent_login(name: str, *, platform: str = sys.platform) -> dict[str, Any]:
     except OSError:
         return fail("the sign-in folder is not safe to use")
     try:
-        POPEN(argv, cwd=str(scratch), env=reduced_environment(),
+        POPEN(argv, cwd=str(scratch), env=_agent_environment(name),
               creationflags=CREATE_NEW_CONSOLE, close_fds=True)  # not waited for
     except OSError as exc:
         return fail(f"could not start {spec.command} ({type(exc).__name__})")
