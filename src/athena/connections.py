@@ -1,9 +1,8 @@
 """What the Connections view shows: each model provider and coding agent with its state, the models usable now, honest
 notes, and the broker guide.
 
-Nothing here starts a model, an agent, a login or a network call, except that a coding agent with a record of a passed
-check is asked for ``--version`` (``store.check_passed``), through the ``AGENT_RUNNER`` seam. A key or a broker setting
-is reported as set or not set, never its value.
+Nothing here sends a prompt or starts a sign-in on its own; the two commands it may start are named below, through the
+``AGENT_RUNNER`` seam. A key or a broker setting is reported as set or not set, never its value.
 
 Provider states: ``connected`` (key set and switched on), ``off`` (key set, switched off), ``needs_key``.
 Agent states: ``not_supported``, ``not_detected`` (the command is not on PATH), ``needs_ack`` (a contained agent that has
@@ -13,7 +12,9 @@ Gemini CLI) goes ``not_detected``, ``needs_ack``, ``needs_check``, ``ready``, ``
 "chosen": it is used only where a person picks it.
 
 The only things started are the agent's own ``--version`` (a contained agent that is installed, or a checked one) and
-``codex login status`` (Codex, installed): no prompt, no model call. The output of the second is never kept.
+``codex login status`` (Codex, installed): no prompt, no model call. The output of the second is never shown or saved.
+Both are started to draw a page, so each gets ``DISPLAY_SECONDS`` at most and its answer is kept in memory for
+``CACHE_SECONDS`` (``display_runner``). The model picker's view asks for no sign-in state.
 """
 from __future__ import annotations
 
@@ -80,6 +81,9 @@ NO_SIGN_IN = "this agent cannot be signed in from here"
 POPEN: Callable[..., Any] = subprocess.Popen  # seam: the only thing that starts a login (tests replace it)
 CLOCK: Callable[[], float] = time.monotonic  # seam: the clock the 30 second limit reads
 _LAST_LAUNCH: dict[str, float] = {}
+DISPLAY_SECONDS = 3.0  # a start made to draw a page; the helper that draws it has 15 seconds in all, for up to four of them
+CACHE_SECONDS = 30.0  # how long the answer of such a start is used again
+_STARTS: dict[tuple[Any, ...], tuple[float, Any]] = {}  # by runner, command line and file times: when it answered, and what
 OTHERS: tuple[dict[str, str], ...] = (
     {
         "name": "antigravity",
@@ -190,7 +194,9 @@ def _probe_of(record: dict[str, Any]) -> dict[str, str] | None:
     return None
 
 
-def _agent_row(name: str, settings: ModelSettings, runner: Callable[..., Any] = AGENT_RUNNER) -> dict[str, Any]:
+def _agent_row(name: str, settings: ModelSettings, runner: Callable[..., Any], *, details: bool = True) -> dict[str, Any]:
+    """One coding agent's row. Without ``details`` (the model picker, which shows neither) no sign-in state is asked and
+    no version is looked up for display: only ``check_passed`` asks for ``--version``, for an agent it has a record of."""
     spec, path = AGENTS[name], find_agent(name)
     enabled, chosen = settings.enabled.get(name) is True, settings.agent == name
     acknowledged = spec.contained and acks.ack_ok(name, ACKS_PATH)
@@ -199,9 +205,9 @@ def _agent_row(name: str, settings: ModelSettings, runner: Callable[..., Any] = 
         if path is None:
             state = "not_detected"
         else:
-            signed_in = _signed_in(name, path, runner)
+            signed_in = _signed_in(name, path, runner) if details else None
             if spec.contained:  # ack, then check, then switch; never "chosen", a contained agent is used only where picked
-                version = agent_version(name, path, runner)
+                version = agent_version(name, path, runner) if details else ""
                 if not acknowledged:
                     state = "needs_ack"
                 elif not check_passed(name, path, CHECKS_PATH, runner):
@@ -234,7 +240,7 @@ def _agent_row(name: str, settings: ModelSettings, runner: Callable[..., Any] = 
     }
 
 
-def _chat_model(runner: Callable[..., Any] = AGENT_RUNNER) -> dict[str, str] | None:
+def _chat_model(runner: Callable[..., Any]) -> dict[str, str] | None:
     """The first model the chat would ask, as ``t_status._judge_note`` builds the router: no model call. None when no model is set up."""
     chat, _ = load_chat_settings(CHAT_SETTINGS_PATH)
     try:
@@ -247,22 +253,34 @@ def _chat_model(runner: Callable[..., Any] = AGENT_RUNNER) -> dict[str, str] | N
     return badge_dict(describe(names[0])) if names else None
 
 
-def _once_per_call(runner: Callable[..., Any]) -> Callable[..., Any]:
-    """``runner`` that answers a repeated command from the first answer, so one status never starts ``--version`` twice."""
-    seen: dict[tuple[Any, ...], Any] = {}
+def _file_time(word: str) -> int | None:
+    try:
+        return os.stat(word).st_mtime_ns
+    except (OSError, ValueError):  # a flag, or a program that is not there
+        return None
 
-    def run(argv: Sequence[str], stdin: bytes, *rest: Any, **kwargs: Any) -> Any:
-        key = (tuple(argv), stdin)
-        if key not in seen:
-            seen[key] = runner(argv, stdin, *rest, **kwargs)
-        return seen[key]
+
+def display_runner() -> Callable[..., Any]:
+    """``AGENT_RUNNER`` (read now, so a replaced seam is honoured) for the starts that only draw a page: each gets at
+    most ``DISPLAY_SECONDS``, and a command already answered less than ``CACHE_SECONDS`` ago, by the same runner and with
+    the files it names unchanged, is not started again. The check that gates a real call does not come through here."""
+    runner = AGENT_RUNNER
+
+    def run(argv: Sequence[str], stdin: bytes, cwd: str, env: dict[str, str], timeout: float) -> Any:
+        key = (runner, tuple(argv), stdin, tuple(_file_time(word) for word in argv))
+        held = _STARTS.get(key)
+        if held is not None and 0 <= CLOCK() - held[0] < CACHE_SECONDS:
+            return held[1]
+        result = runner(argv, stdin, cwd, env, min(timeout, DISPLAY_SECONDS))
+        _STARTS[key] = (CLOCK(), result)
+        return result
 
     return run
 
 
 def status() -> dict[str, Any]:
     """Providers, agents, other tools, notes, the subscription warning and the chat model. No key value is in it."""
-    runner = _once_per_call(AGENT_RUNNER)  # read now, so a replaced seam is honoured; the memo lives for this call only
+    runner = display_runner()
     settings = load_settings(SETTINGS_PATH) or ModelSettings({}, (), None, False)
     keys, keys_problem = _key_states()
     return {
@@ -365,6 +383,7 @@ def agent_login(name: str, *, platform: str = sys.platform) -> dict[str, Any]:
     except OSError as exc:
         return fail(f"could not start {spec.command} ({type(exc).__name__})")
     _LAST_LAUNCH[name] = now
+    _STARTS.clear()  # the sign-in state is about to change
     return ok({"agent": name, "started": True, "next": "Finish signing in in the window that opened, then press Check."})
 
 

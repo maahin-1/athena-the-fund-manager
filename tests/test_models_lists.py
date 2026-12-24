@@ -14,8 +14,8 @@ from types import SimpleNamespace
 import pytest
 import requests
 
+from athena.llm import acks, store
 from athena.llm import models_lists as ml
-from athena.llm import store
 from athena.llm.agent_client import RunResult, launch_argv
 from athena.llm.custom import CustomConnection
 from test_llm_custom import LoopbackServer, _drip_body, _drip_headers
@@ -269,8 +269,11 @@ def lab(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     for name, value in FAKE_KEYS.items():
         store.set_key(name, value, keys)
     settings = tmp_path / "models.json"
-    store.save_settings(store.ModelSettings({}, (), None, False, custom=(
+    store.save_settings(store.ModelSettings({"codex": True}, (), None, False, custom=(
         CustomConnection("ollama", "Ollama", "http://localhost:11434/v1", ("llama3",)),)), settings)
+    ack_file = tmp_path / "agent_acks.json"  # codex is switched on and its warning accepted, so it may use the network
+    acks.record_ack("codex", acks.ACK_VERSIONS["codex"], ack_file)
+    monkeypatch.setattr(ml, "ACKS_PATH", ack_file)
     codex = str(tmp_path / "codex.exe")  # never run: the runner is a fake
     get, runner = FakeGet({}), FakeRunner()
     monkeypatch.setattr(ml, "LISTS_PATH", tmp_path / "model_lists.json")
@@ -283,7 +286,7 @@ def lab(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     monkeypatch.setattr(ml, "RESOLVER", lambda host: ["127.0.0.1"] if host in ("localhost", "127.0.0.1") else ["93.184.216.34"])
     monkeypatch.setattr(ml, "find_agent", lambda name, path=None: codex if name == "codex" else None)
     return SimpleNamespace(get=get, runner=runner, codex=codex, keys=keys, cache=tmp_path / "model_lists.json",
-                           settings=settings, tmp=tmp_path)
+                           settings=settings, acks=ack_file, tmp=tmp_path)
 
 
 def _headers(kwargs: dict) -> dict[str, str]:
@@ -600,3 +603,62 @@ def test_ids_are_filtered_in_a_refresh(lab: SimpleNamespace) -> None:
     lab.get.replies[OPENROUTER_URL] = Reply(body=_body(items))
     result = ml.refresh(["openrouter"])["openrouter"]
     assert result == {"source": "detected", "shown": 500, "total": 600, "error": None}
+
+
+# ---- what may reach out: codex only when switched on and acknowledged, a provider only while switched on --------------
+
+
+@pytest.mark.parametrize("enabled, acked", [(False, True), (True, False), (False, False), (None, True)],
+                         ids=["switched-off", "no-ack", "neither", "never-set"])
+def test_codex_asks_nothing_over_the_network_until_on_and_acknowledged(lab: SimpleNamespace, enabled: bool | None,
+                                                                       acked: bool) -> None:
+    store.save_settings(store.ModelSettings({} if enabled is None else {"codex": enabled}, (), None, False), lab.settings)
+    if not acked:
+        acks.forget_ack("codex", lab.acks)
+    lab.runner.results = [RunResult(0, _debug_models(), False)]
+    assert ml.refresh(["codex"])["codex"] == {"source": "bundled", "shown": 12, "total": 12, "error": None}
+    (argv, *_), = lab.runner.calls
+    assert argv == [*launch_argv(lab.codex), "debug", "models", "--bundled"]
+    # the offline list failing does not fall back to the network one
+    lab.runner.calls.clear()
+    lab.runner.results = [RunResult(1, b"", False), RunResult(0, _debug_models(), False)]
+    assert ml.refresh(["codex"])["codex"]["source"] == "failed"
+    assert [call[0][-1] for call in lab.runner.calls] == ["--bundled"]
+
+
+def test_an_old_acknowledgement_does_not_let_codex_reach_out(lab: SimpleNamespace) -> None:
+    lab.acks.write_text(json.dumps({"codex": {"version": "codex-2020-01-01"}}), encoding="utf-8")
+    lab.runner.results = [RunResult(0, _debug_models(), False)]
+    assert ml.refresh(["codex"])["codex"]["source"] == "bundled"
+    assert [call[0][-1] for call in lab.runner.calls] == ["--bundled"]
+
+
+@pytest.mark.parametrize("route", ["openai", "nvidia"])
+def test_a_switched_off_provider_is_not_sent_its_key(lab: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+                                                     route: str) -> None:
+    monkeypatch.setattr(ml, "ENVIRON", {"OPENAI_API_KEY": "sk-from-process-9", "NVIDIA_API_KEY": "nvapi-from-process-9"})
+    store.save_settings(store.ModelSettings({route: False}, (), None, False), lab.settings)
+    assert ml.refresh([route])[route] == {"source": "skipped", "shown": 0, "total": 0, "error": "it is switched off"}
+    assert lab.get.calls == [] and not lab.cache.exists()
+
+
+def test_a_switched_off_openrouter_list_is_public_and_still_read(lab: SimpleNamespace) -> None:
+    store.save_settings(store.ModelSettings({"openrouter": False}, (), None, False), lab.settings)
+    lab.get.replies[OPENROUTER_URL] = Reply(body=_routes("a/b"))
+    assert ml.refresh(["openrouter"])["openrouter"]["source"] == "detected"
+    assert "authorization" not in _headers(lab.get.calls[0][1])
+
+
+# ---- a failed fetch is tried again after an hour ---------------------------------------------------------------------
+
+
+def test_a_record_with_an_error_is_stale_after_an_hour() -> None:
+    now = time.time()
+
+    def record(age: float, error: str | None) -> dict[str, object]:
+        return {"at": ml.now_iso(now - age), "error": error}
+
+    assert ml.ERROR_STALE_SECONDS == 3_600
+    assert ml.stale(record(3_500, "timed out"), now) is False
+    assert ml.stale(record(3_700, "timed out"), now) is True
+    assert ml.stale(record(3_700, None), now) is False

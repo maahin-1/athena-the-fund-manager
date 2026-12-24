@@ -167,7 +167,7 @@ def specialist_first(settings: ModelSettings) -> str | None:
         store.save_settings(replace(settings, picks={}, problem=""), copy)
         try:
             router = build_router(env_file=connections.ENV_FILE, environ=connections.ENVIRON, settings_path=copy, keys_path=KEYS_PATH,
-                                  health_path=None, checks_path=CHECKS_PATH, agent_runner=connections.AGENT_RUNNER)
+                                  health_path=None, checks_path=CHECKS_PATH, agent_runner=connections.display_runner())
             names = router.client_for("specialist").names
         except (AthenaError, ValueError, OSError):
             return None
@@ -201,8 +201,9 @@ def _custom_listed(conn: custom.CustomConnection, lists: dict[str, dict[str, Any
 
 def _route_rows(settings: ModelSettings) -> list[dict[str, Any]]:
     """Every route the picker knows with its state, why it cannot be used, and its models when it can. The detected lists are
-    read from their cache file, never fetched. Starts nothing but the ``--version`` call that ``store.check_passed`` makes for
-    an agent with a passed check."""
+    read from their cache file, never fetched. No sign-in state is asked (``codex login status`` is never started). The
+    only start is the ``--version`` that ``store.check_passed`` makes for an agent with a passed check on record, through
+    ``connections.display_runner`` (a short time limit, and the answer is kept for a little while)."""
     keys, keys_problem = connections._key_states()
     lists = models_lists.load_lists(LISTS_PATH)
     rows: list[dict[str, Any]] = []
@@ -211,9 +212,9 @@ def _route_rows(settings: ModelSettings) -> list[dict[str, Any]]:
         models, block = _listed(row["name"], lists, usable)
         rows.append({"route": row["name"], "label": row["label"], "kind": "api", "usable": usable, "state": row["state"],
                      "reason": "" if usable else _STATE_REASONS.get(row["state"], ""), "models": models, "list": block})
-    runner = connections._once_per_call(connections.AGENT_RUNNER)
+    runner = connections.display_runner()
     for name in AGENTS:
-        row = connections._agent_row(name, settings, runner)
+        row = connections._agent_row(name, settings, runner, details=False)
         usable = row["state"] == "connected"
         reason = "" if usable else (row["reason"] if row["state"] == "not_supported" else _STATE_REASONS.get(row["state"], ""))
         if row["contained"] and row["state"] == "ready":
@@ -225,7 +226,8 @@ def _route_rows(settings: ModelSettings) -> list[dict[str, Any]]:
         models, block = _custom_listed(conn, lists)
         rows.append({"route": f"custom:{conn.id}", "label": conn.label, "kind": "custom", "usable": True, "state": "connected", "reason": "",
                      "base_url": conn.base_url, "key": "set" if store.custom_key_set(conn.id, KEYS_PATH) else "not set",
-                     "private_ok": custom.is_local(conn.base_url), "models": models, "list": block})
+                     "private_ok": custom.is_local(conn.base_url), "models": models, "list": block,
+                     "typed_ids": list(conn.models)})  # the ids as typed: `models` holds the detected list once there is one
     return rows
 
 

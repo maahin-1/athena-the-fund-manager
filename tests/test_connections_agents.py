@@ -295,7 +295,7 @@ def test_codex_signed_in_reads_exit_and_prefix_only(monkeypatch):
     assert EMAIL not in dumps(data) and "plan: plus" not in dumps(data)
     call, = runner.of("login", "status")
     assert call["argv"][0].replace("\\", "/").endswith("codex.exe") and call["stdin"] == b""
-    assert call["timeout"] == agent_client.VERSION_SECONDS
+    assert call["timeout"] == connections.DISPLAY_SECONDS
 
 
 def row_of(data, name):
@@ -371,16 +371,69 @@ def test_signed_in_is_none_when_not_installed_and_for_claude_code(monkeypatch):
     assert runner.calls == []
 
 
-def test_status_starts_login_status_once(monkeypatch):
+def clock(monkeypatch):
+    """A clock the test moves."""
+    now = [1000.0]
+    monkeypatch.setattr(connections, "CLOCK", lambda: now[0])
+    return now
+
+
+def test_status_starts_login_status_once_in_a_short_while(monkeypatch):
     runner = use(monkeypatch, Fake())
     found(monkeypatch, "codex")
     acknowledge("codex")
     passed(monkeypatch, "codex")
     save({"codex": True})
+    now = clock(monkeypatch)
     connections.status()
     assert len(runner.of("login", "status")) == 1 and len(runner.of("--version")) == 1
+    now[0] += connections.CACHE_SECONDS - 1
+    again = connections.status()
+    assert len(runner.calls) == 2  # both answers are kept across calls
+    assert row_of(again, "codex")["signed_in"] is True and row_of(again, "codex")["version"] == "codex-cli 0.179.0"
+    now[0] += 2
     connections.status()
-    assert len(runner.of("login", "status")) == 2  # the memo lives for one status only
+    assert len(runner.of("login", "status")) == 2 and len(runner.of("--version")) == 2
+
+
+def test_every_start_made_to_draw_the_page_has_a_short_timeout(monkeypatch):
+    runner = use(monkeypatch, Fake())
+    found(monkeypatch, "codex", "gemini-cli", "claude-code")
+    connections.status()
+    assert runner.calls and connections.DISPLAY_SECONDS <= 4.0
+    assert {c["timeout"] for c in runner.calls} == {connections.DISPLAY_SECONDS}
+
+
+def test_a_changed_executable_is_asked_again(monkeypatch, tmp_path):
+    runner = use(monkeypatch, Fake())
+    clock(monkeypatch)
+    paths = [tmp_path / "codex.exe", tmp_path / "other" / "codex.exe"]
+    paths[1].parent.mkdir()
+    for path in paths:
+        path.write_bytes(b"x")
+    current = [str(paths[0])]
+    monkeypatch.setattr(connections, "find_agent", lambda name, path=None: current[0] if name == "codex" else None)
+    connections.status()
+    connections.status()
+    assert len(runner.calls) == 2
+    stamp = os.stat(paths[0]).st_mtime_ns + 5_000_000_000
+    os.utime(paths[0], ns=(stamp, stamp))  # reinstalled in place
+    connections.status()
+    assert len(runner.calls) == 4
+    current[0] = str(paths[1])  # another program on PATH
+    connections.status()
+    assert len(runner.calls) == 6
+
+
+def test_a_started_sign_in_drops_what_was_kept(monkeypatch):
+    runner = use(monkeypatch, Fake(status=RunResult(1, b"Not logged in\n", False)))
+    clock(monkeypatch)
+    found(monkeypatch, "codex")
+    monkeypatch.setattr(connections, "POPEN", FakePopen())
+    assert row()["signed_in"] is False
+    assert connections.agent_login("codex", platform="win32")["ok"] is True
+    runner.status = RunResult(0, b"Logged in using ChatGPT\n", False)
+    assert row()["signed_in"] is True
 
 
 def test_no_model_call_is_made_by_a_status(monkeypatch):

@@ -159,13 +159,18 @@ def test_one_status_runs_the_agent_version_command_once(monkeypatch, seams):
         return RunResult(0, b"9.9.9\n", False)
 
     monkeypatch.setattr(connections, "AGENT_RUNNER", runner)
+    now = [1000.0]
+    monkeypatch.setattr(connections, "CLOCK", lambda: now[0])
 
     data = connections.status()
 
     assert agent(data, "claude-code")["state"] == "connected" and data["chat_model"] is not None
     assert len([argv for argv in started if argv[-1] == "--version"]) == 1
     connections.status()
-    assert len(started) == 2  # a new call asks again: the memo lives for one status only
+    assert len(started) == 1  # kept across calls for a short while
+    now[0] += connections.CACHE_SECONDS + 1
+    connections.status()
+    assert len(started) == 2
 
 
 def test_can_sign_in_follows_login_args(monkeypatch):

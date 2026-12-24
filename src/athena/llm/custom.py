@@ -5,13 +5,14 @@ a key typed into the wrong field. The checks here are the authoritative ones; th
 """
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import re
 import socket
 import threading
 import time
 import unicodedata
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
@@ -60,6 +61,11 @@ _MSG_OTHER_HOST = "was asked for an address that is not its own; nothing was sen
 LIST_BODY_MAX = 2_097_152  # a model list is at most 2 MiB
 LIST_TIMEOUT = 15.0  # seconds, for the connection, each read and the whole answer
 _LIST_CHUNK = 65_536
+
+POST_BODY_MAX = 4_194_304  # a reply from an other API is at most 4 MiB, counted after any compression is undone
+POST_ERROR_MAX = 65_536  # of an answer that is not a 2xx one only this much is kept (the caller quotes it and looks for quota words)
+POST_DEADLINE = 120.0  # seconds for a whole reply, headers and body, unless the caller's own timeout is longer
+_MSG_REPLY_TOO_LARGE = "the reply was too large"
 
 
 @dataclass(frozen=True)
@@ -389,21 +395,12 @@ def pinned_session(addresses: Sequence[str]) -> requests.Session:
     return session
 
 
-def _pinned_sender(addresses: Sequence[str]) -> Callable[..., Any]:
-    def send(url: str, **kwargs: Any) -> Any:
-        kwargs.pop("proxies", None)
-        kwargs.pop("auth", None)
-        with pinned_session(addresses) as session:
-            return session.post(url, **kwargs)
-
-    return send
-
-
 def guarded_post(
     base_url: str,
     resolver: Resolver = default_resolver,
     post: Callable[..., Any] | None = None,
     label: str = "This connection",
+    deadline: float | None = None,
 ) -> Callable[..., Any]:
     """A ``post`` that resolves the host once, checks every address (design 3.6 rule 7), never follows a redirect
     (rule 8), and raises a non-retryable ``ProviderError`` for either.
@@ -412,20 +409,128 @@ def guarded_post(
     socket is opened to the checked addresses only (first that connects, peer verified), with the host name kept for
     the Host header, SNI and certificate check. A DNS name that answers a public address first and a private one
     second is therefore not dialled at the private one. Not covered: an injected ``post`` is used as given, with no
-    pinning (tests only); a response body is read from the pinned socket only, so nothing further is resolved."""
+    pinning (tests only).
+
+    The answer is streamed and handed back as a ``requests.Response`` that already holds its body. A 2xx body is at most
+    ``POST_BODY_MAX`` decoded bytes (more is a non-retryable ``ProviderError``); of another status the first
+    ``POST_ERROR_MAX`` bytes are kept. Headers and body together have ``deadline`` seconds (by default
+    ``POST_DEADLINE``, or the request's ``timeout`` when that is longer), enforced by the same watchdog as
+    ``guarded_get``: a server that drips cannot outlive it, and what it sent until then is not an answer (a retryable
+    ``ProviderError`` with ``timed_out``). A network error before the deadline is the library's own, unchanged."""
     host = _host(base_url)
 
     def guarded(url: str, **kwargs: Any) -> Any:
         addresses = _checked_addresses(host, resolver)
-        sender = post if post is not None else _pinned_sender(addresses)
         kwargs["allow_redirects"] = False
-        response = sender(url, **kwargs)
-        status = getattr(response, "status_code", None)
-        if isinstance(status, int) and 300 <= status < 400:
-            raise ProviderError(f"{label} {_MSG_REDIRECT}", status=status, retryable=False)
-        return response
+        asked = kwargs.get("timeout")
+        asked = asked if isinstance(asked, (int, float)) and not isinstance(asked, bool) and asked > 0 else None
+        total = deadline if deadline is not None else max(POST_DEADLINE, asked or 0.0)
+        response: Any = None
+        with _watchdog(total) as watch:
+            late = ProviderError(f"{label} {_MSG_TIMED_OUT}", retryable=True, timed_out=True)
+            try:
+                if post is not None:
+                    response = post(url, **kwargs)
+                    return _received(response, url, label, watch, late)
+                kwargs.pop("proxies", None)
+                kwargs.pop("auth", None)
+                kwargs["stream"] = True
+                kwargs["timeout"] = min(asked or total, total)
+                with pinned_session(addresses) as session:
+                    if not watch.hold(session):
+                        raise late
+                    response = session.post(url, **kwargs)
+                    return _received(response, url, label, watch, late, getattr(session, "tighten", None))
+            except ProviderError:
+                raise
+            except Exception:
+                if watch.over():  # the library's text is not kept: a socket the watchdog shut fails in many ways
+                    raise late from None
+                raise
+            finally:
+                if response is not None:
+                    _close(response)
 
     return guarded
+
+
+def _received(response: Any, url: str, label: str, watch: _Watch, late: ProviderError,
+              tighten: Callable[[float], None] | None = None) -> Any:
+    """The answer to a POST with its body read under the caps and the deadline. A stand-in that cannot be streamed
+    (tests) is handed back as it is."""
+    _refuse_redirect(response, label)
+    status = getattr(response, "status_code", None)
+    if not isinstance(status, int) or not callable(getattr(response, "iter_content", None)):
+        return response
+    success = 200 <= status < 300
+    limit = POST_BODY_MAX if success else POST_ERROR_MAX
+    body = bytearray()
+    for chunk in response.iter_content(_LIST_CHUNK):
+        body += chunk
+        if len(body) > limit:
+            if success:
+                raise ProviderError(f"{label} {_MSG_REPLY_TOO_LARGE}", retryable=False)
+            del body[limit:]
+            break
+        left = watch.due - time.monotonic()
+        if left <= 0:
+            raise late
+        if tighten is not None:
+            tighten(left)
+    if watch.expired.is_set():  # the watchdog shut the socket: an end of file then is not the end of the reply
+        raise late
+    reply = requests.Response()
+    reply.status_code = status
+    reply.headers.update(getattr(response, "headers", None) or {})
+    reply.encoding = getattr(response, "encoding", None)
+    reply.url = url
+    reply._content = bytes(body)  # ``text`` and ``json()`` then work as on any response that was read
+    reply._content_consumed = True  # type: ignore[attr-defined]
+    return reply
+
+
+class _Watch:
+    """The total deadline of one request: when it is (a ``time.monotonic`` value), whether it has fired, and the
+    sessions whose sockets it shuts."""
+
+    def __init__(self, seconds: float):
+        self.due = time.monotonic() + seconds
+        self.expired = threading.Event()
+        self._sessions: list[Any] = []
+
+    def fire(self) -> None:
+        self.expired.set()
+        for session in self._sessions:
+            abort = getattr(session, "abort", None)
+            if callable(abort):
+                abort()
+
+    def hold(self, session: Any) -> bool:
+        """Put ``session`` under the deadline; False when it has already passed."""
+        self._sessions.append(session)
+        if self.expired.is_set():
+            return False
+        set_deadline = getattr(session, "set_deadline", None)
+        if callable(set_deadline):
+            set_deadline(self.due)
+        return True
+
+    def over(self) -> bool:
+        return self.expired.is_set() or time.monotonic() >= self.due
+
+
+@contextlib.contextmanager
+def _watchdog(seconds: float) -> Iterator[_Watch]:
+    """A ``_Watch`` that fires after ``seconds``; its timer thread is gone on the way out."""
+    watch = _Watch(seconds)
+    timer = threading.Timer(seconds, watch.fire)
+    timer.daemon = True
+    timer.start()
+    try:
+        yield watch
+    finally:
+        timer.cancel()
+        timer.join()
 
 
 def _refuse_redirect(response: Any, label: str) -> None:
@@ -519,45 +624,32 @@ def guarded_get(
         limit = min(read_timeout, deadline)
         asked = kwargs.get("timeout")
         kwargs["timeout"] = min(asked, limit) if isinstance(asked, (int, float)) and not isinstance(asked, bool) and asked > 0 else limit
-        expired = threading.Event()
-        live: list[Any] = []
-
-        def fire() -> None:
-            expired.set()
-            for session in live:
-                abort = getattr(session, "abort", None)
-                if callable(abort):
-                    abort()
-
-        watchdog = threading.Timer(deadline, fire)
-        watchdog.daemon = True
-        due = time.monotonic() + deadline
-        watchdog.start()
         response: Any = None
-        try:
-            if get is not None:
-                response = get(url, **kwargs)
-                return _read_capped(response, prefix, due)
-            with pinned_session(addresses) as session:
-                live.append(session)
-                if expired.is_set():
+        with _watchdog(deadline) as watch:
+
+            def read(tighten: Callable[[float], None] | None = None) -> GuardedReply:
+                reply = _read_capped(response, prefix, watch.due, tighten)
+                if watch.expired.is_set():  # the watchdog shut the socket: an end of file then is not the end of the list
                     raise fixed(_MSG_TIMED_OUT, timed_out=True)
-                set_deadline = getattr(session, "set_deadline", None)
-                if callable(set_deadline):
-                    set_deadline(due)
-                response = session.get(url, **kwargs)
-                return _read_capped(response, prefix, due, getattr(session, "tighten", None))
-        except ProviderError:
-            raise
-        except Exception as error:  # noqa: BLE001 - the library's text may hold the URL or the key; nothing of it is kept
-            if (expired.is_set() or isinstance(error, (requests.exceptions.Timeout, _DeadlineHit))
-                    or time.monotonic() >= due):
-                raise fixed(_MSG_TIMED_OUT, timed_out=True) from None
-            raise fixed(_MSG_UNREACHED) from None
-        finally:
-            watchdog.cancel()
-            watchdog.join()
-            if response is not None:
-                _close(response)
+                return reply
+
+            try:
+                if get is not None:
+                    response = get(url, **kwargs)
+                    return read()
+                with pinned_session(addresses) as session:
+                    if not watch.hold(session):
+                        raise fixed(_MSG_TIMED_OUT, timed_out=True)
+                    response = session.get(url, **kwargs)
+                    return read(getattr(session, "tighten", None))
+            except ProviderError:
+                raise
+            except Exception as error:  # noqa: BLE001 - the library's text may hold the URL or the key; nothing of it is kept
+                if isinstance(error, (requests.exceptions.Timeout, _DeadlineHit)) or watch.over():
+                    raise fixed(_MSG_TIMED_OUT, timed_out=True) from None
+                raise fixed(_MSG_UNREACHED) from None
+            finally:
+                if response is not None:
+                    _close(response)
 
     return guarded
