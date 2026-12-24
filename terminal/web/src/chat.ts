@@ -3,6 +3,9 @@ import { VERDICT_NOTICE } from './disclaimer';
 /** The chat's data and wording, with no DOM. Everything the model, a tool or a card says is untrusted text: the panel draws it with `textContent` only. */
 
 export const POLL_MS = 1500;
+/** The chat panel asks for the running turn this often during the first FIRST_POLL_WINDOW_MS of it (a quick answer shows sooner), then every POLL_MS. */
+export const FIRST_POLL_MS = 400;
+export const FIRST_POLL_WINDOW_MS = 4000;
 /** The most steps one message gets (the Python loop's `MAX_STEPS`). */
 export const MAX_STEPS = 8;
 /** The longest message the server takes (characters). */

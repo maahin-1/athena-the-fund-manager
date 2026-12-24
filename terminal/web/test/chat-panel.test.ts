@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Feed, type SocketLike } from '../src/feed';
-import { CHAT_FOOTER, DEFAULT_WIDE_PX, POLL_MS, STRIP_PX } from '../src/chat';
+import { CHAT_FOOTER, DEFAULT_WIDE_PX, FIRST_POLL_MS, FIRST_POLL_WINDOW_MS, POLL_MS, STRIP_PX } from '../src/chat';
 import { VERDICT_NOTICE } from '../src/disclaimer';
 import type { PanelState } from '../src/layout';
 import { LinkBus } from '../src/links';
@@ -184,15 +184,47 @@ describe('the chat panel', () => {
     expect(text(p)).toContain('working: step 1 of 8');
     expect(q<HTMLTextAreaElement>(p, '.chat-input').disabled).toBe(true);
     const before = calls.filter((c) => c.url === '/api/chat/job').length;
-    await settle(POLL_MS);
+    await settle(FIRST_POLL_MS);
     expect(calls.filter((c) => c.url === '/api/chat/job').length).toBe(before + 1);
     server.history = { entries: [entry({ text: 'done now' })], problem: '' };
     server.job = { ...idle, id: 5, state: 'done', reply: 'done now' };
-    await settle(POLL_MS);
+    await settle(FIRST_POLL_MS);
     expect(text(p)).toContain('done now');
     const after = calls.filter((c) => c.url === '/api/chat/job').length;
     await settle(POLL_MS * 4);
     expect(calls.filter((c) => c.url === '/api/chat/job').length).toBe(after); // polls only while a turn runs
+  });
+
+  it('polls the job every FIRST_POLL_MS in the first FIRST_POLL_WINDOW_MS of a turn and every POLL_MS after', async () => {
+    expect([FIRST_POLL_MS, FIRST_POLL_WINDOW_MS, POLL_MS]).toEqual([400, 4000, 1500]);
+    const p = await open();
+    server.job = { ...idle, id: 2, state: 'running' };
+    enter(type(p, 'hello'));
+    await settle();
+    const jobs = (): number => calls.filter((c) => c.url === '/api/chat/job').length;
+    const base = jobs();
+    await settle(FIRST_POLL_MS - 1);
+    expect(jobs()).toBe(base);
+    await settle(1);
+    expect(jobs()).toBe(base + 1);
+    await settle(FIRST_POLL_MS);
+    expect(jobs()).toBe(base + 2); // still 400 ms apart early on
+    await settle(FIRST_POLL_WINDOW_MS); // t = 4800: the poll at 4000 was the first outside the window, so the next is due at 5500
+    await settle(700);
+    const late = jobs(); // just after the poll at 5500
+    await settle(POLL_MS - 1);
+    expect(jobs()).toBe(late);
+    await settle(1);
+    expect(jobs()).toBe(late + 1);
+    await settle(POLL_MS - 1);
+    expect(jobs()).toBe(late + 1);
+    await settle(1);
+    expect(jobs()).toBe(late + 2); // 1500 ms apart later
+    server.job = { ...idle, id: 2, state: 'done', reply: 'x' };
+    await settle(POLL_MS);
+    const stopped = jobs();
+    await settle(POLL_MS * 4);
+    expect(jobs()).toBe(stopped); // no polling once the job is done
   });
 
   it('a failed turn shows its fixed text', async () => {

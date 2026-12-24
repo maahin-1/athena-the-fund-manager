@@ -1,4 +1,4 @@
-import { badgeText, CHAT_FOOTER, DEFAULT_WIDE_PX, liveCardId, messageToSend, MESSAGE_MAX, noticeFor, POLL_MS, readHistory, readJob, stepText, STRIP_PX, type ChatCard, type ChatEntry, type JobStatus, type ModelBadge } from '../chat';
+import { badgeText, CHAT_FOOTER, DEFAULT_WIDE_PX, FIRST_POLL_MS, FIRST_POLL_WINDOW_MS, liveCardId, messageToSend, MESSAGE_MAX, noticeFor, POLL_MS, readHistory, readJob, stepText, STRIP_PX, type ChatCard, type ChatEntry, type JobStatus, type ModelBadge } from '../chat';
 import { readConnections, type ConnectionsData } from '../connections';
 import { HELP_TEXT, renderHelp } from '../helptext';
 import { el, Panel, type AppContext } from './base';
@@ -46,6 +46,7 @@ export class ChatPanel extends Panel {
   private nextRead: NextRead = 'pending';
   private answered: { route: 'model' | 'fast'; model: ModelBadge | null } | null = null; // how the last answer was made
   private timer: ReturnType<typeof setTimeout> | null = null;
+  private turnStart = 0; // when the running turn began (ms); polls are quicker in its first seconds
   private readonly head = el('div', 'chat-head');
   private readonly badgeButton = el('button', 'chat-badge');
   private readonly badgeDot = el('span', 'chat-badge-dot');
@@ -223,6 +224,7 @@ export class ChatPanel extends Panel {
       else if (status.model) this.answered = { route: 'model', model: status.model }; // a badge that was not readable says nothing: the line before stays
     }
     this.running = status.state === 'running';
+    if (this.running && !was) this.turnStart = Date.now() - Math.max(0, status.seconds) * 1000; // a turn found already running (after a reload) counts from when it began
     if (this.running) this.schedule();
     else if (was) void this.finish(status);
     this.paint();
@@ -236,10 +238,11 @@ export class ChatPanel extends Panel {
 
   private schedule(): void {
     if (this.disposed || this.timer) return;
+    const early = Date.now() - this.turnStart < FIRST_POLL_WINDOW_MS;
     this.timer = setTimeout(() => {
       this.timer = null;
       void this.loadJob();
-    }, POLL_MS);
+    }, early ? FIRST_POLL_MS : POLL_MS);
   }
 
   /** Post one message. Enter sends; an empty or too long message is not sent. */
@@ -271,6 +274,7 @@ export class ChatPanel extends Panel {
         }
         this.running = true;
         this.job = null;
+        this.turnStart = Date.now();
         this.schedule();
         void this.loadJob();
       } else if (r.status === 409) {
