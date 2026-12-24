@@ -1,5 +1,5 @@
 import {
-  AUTOMATIC_VALUE, analystFamily, findModel, judgeConflict, MODEL_ID, MODEL_ID_TEXT, optionGroups, optionValue, OTHER_VALUE, parseOptionValue, pickFamily, picksBody, readPicker,
+  AUTOMATIC_VALUE, analystFamily, findModel, judgeConflict, MODEL_ID, MODEL_ID_TEXT, optionGroups, optionValue, OTHER_VALUE, parseOptionValue, pickFamily, picksBody, readPicker, sameFamilyNote,
   type Pick, type PickerView,
 } from '../modelpicker';
 import { el } from './base';
@@ -8,6 +8,7 @@ import { checkbox, json, section, why } from './viewkit';
 const ROLE_LABEL: Record<string, string> = { specialist: 'Analysts', judge: 'Judge', chat: 'Chat' };
 export const PICKER_INTRO = 'Pick a model for each role, or leave Automatic (the provider order above).';
 export const NOTHING_CONNECTED = 'Connect a provider or coding agent first';
+const CONNECT_HINT = 'Connect it in the Connections tab.';
 const UNREADABLE = 'the server sent a model picker this page cannot read';
 const UNREACHABLE = 'the server could not be reached';
 export const FAMILY_UNKNOWN = 'Family not known for this id: the "Judge from another family" rule cannot check it.';
@@ -33,6 +34,7 @@ export class PickerPanel {
   private conflictEl: HTMLElement | null = null;
   private idNotes = new Map<string, HTMLElement>();
   private familyNotes = new Map<string, HTMLElement>();
+  private sameFamilyEl: HTMLElement | null = null;
 
   constructor(opts: { openConnections?: () => void; onView?: (v: PickerView) => void } = {}) {
     this.openConnections = opts.openConnections;
@@ -166,6 +168,7 @@ export class PickerPanel {
     this.conflictEl = null;
     this.idNotes.clear();
     this.familyNotes.clear();
+    this.sameFamilyEl = null;
     this.body.append(el('div', 'note picker-intro', PICKER_INTRO));
     const problem = el('div', 'note pf-bad picker-problem');
     problem.textContent = this.problem;
@@ -186,6 +189,12 @@ export class PickerPanel {
     save.addEventListener('click', () => void this.save());
     this.saveBtn = save;
     this.body.append(this.conflictEl, save);
+    for (const r of v.routes.filter((x) => !x.usable && x.state !== 'not_supported')) {
+      // a route that offers no group: say why, with the reason the server's view carries for it
+      const off = el('div', 'note picker-route-off', r.reason ? `${r.label} is not connected: ${r.reason}. ${CONNECT_HINT}` : `${r.label} is not connected. ${CONNECT_HINT}`);
+      off.dataset.route = r.route;
+      this.body.append(off);
+    }
     const missing = v.routes.filter((r) => !r.usable && r.state === 'not_supported');
     if (missing.length) this.body.append(el('div', 'note picker-unsupported', `Not available here: ${missing.map((r) => (r.reason ? `${r.label} (${r.reason})` : r.label)).join(' · ')}`));
     if (v.customToolsNote) this.body.append(el('div', 'note picker-tools-note', v.customToolsNote));
@@ -213,6 +222,11 @@ export class PickerPanel {
       const unknown = v.judgeOtherFamily && pick !== null && findModel(v, pick) === null && !KNOWN_FAMILY(pickFamily(v, pick).family);
       hint.textContent = unknown ? FAMILY_UNKNOWN : '';
       hint.hidden = !unknown;
+    }
+    if (this.sameFamilyEl) {
+      const same = sameFamilyNote(v, this.effective(v));
+      this.sameFamilyEl.textContent = same ?? '';
+      this.sameFamilyEl.hidden = !same;
     }
   }
 
@@ -264,6 +278,13 @@ export class PickerPanel {
       this.familyNotes.set(role, hint);
       box.append(hint);
     }
+    if (role === 'judge') {
+      const same = el('div', 'note picker-same-family'); // spec 3.2: the rule is off and judge and analysts share a family
+      same.dataset.role = role;
+      same.hidden = true;
+      this.sameFamilyEl = same;
+      box.append(same);
+    }
     return box;
   }
 
@@ -294,6 +315,7 @@ export class PickerPanel {
       select.append(new Option('Other model id…', OTHER_VALUE));
     }
     select.value = usable ? (this.sel[role] ?? AUTOMATIC_VALUE) : AUTOMATIC_VALUE;
+    select.title = select.options[select.selectedIndex]?.text ?? ''; // the column is narrow: the select may cut the text, the tooltip keeps all of it
     select.addEventListener('change', () => {
       this.sel[role] = select.value;
       if (role === 'chat') this.fallback[role] = true;

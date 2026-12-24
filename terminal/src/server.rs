@@ -1278,8 +1278,8 @@ fn custom_args(id: &str, body: &[u8]) -> Result<Vec<String>, &'static str> {
     const LABEL: &str = "A label is 1 to 40 characters with no control characters.";
     const MODEL: &str = "A model id is 1 to 100 letters, digits and . _ : / [ ] -, starting with a letter or digit.";
     const COUNT: &str = "A connection lists 1 to 8 model ids.";
-    if !crate::models::custom_id_ok(id) {
-        return Err(CUSTOM_ID_TEXT);
+    if let Some(why) = crate::models::custom_id_refusal(id) {
+        return Err(why);
     }
     let map = json_object(body).ok_or(SHAPE)?;
     if map.len() != 3 {
@@ -1306,8 +1306,6 @@ fn custom_args(id: &str, body: &[u8]) -> Result<Vec<String>, &'static str> {
     }
     Ok(args)
 }
-
-const CUSTOM_ID_TEXT: &str = "A name is 1 to 24 lowercase letters, digits and -, starting with a letter.";
 
 /// The model picker's view: every route with its models and state, the picks, the other APIs. Nothing is cached and no model is called.
 async fn models_picker_get(State(state): State<AppState>) -> Response {
@@ -1340,8 +1338,8 @@ async fn models_custom_put(State(state): State<AppState>, Path(id): Path<String>
 }
 
 async fn models_custom_delete(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    if !crate::models::custom_id_ok(&id) {
-        return models_bad_request(CUSTOM_ID_TEXT.into());
+    if let Some(why) = crate::models::custom_id_refusal(&id) {
+        return models_bad_request(why.into());
     }
     match state.models.ask(HelperOp::ModelsCustomDelete, vec![format!("id={id}")]).await {
         Ok(data) => Json(data).into_response(),
@@ -1351,9 +1349,9 @@ async fn models_custom_delete(State(state): State<AppState>, Path(id): Path<Stri
 
 /// Store the key of an other API. Read by hand like `models_key_put`: a JSON extractor's refusal quotes what it could not take, which here is a key. The answer is 204 and holds nothing.
 async fn models_custom_key_put(State(state): State<AppState>, Path(id): Path<String>, body: Bytes) -> Response {
-    use crate::models::{custom_id_ok, key_shape_ok};
-    if !custom_id_ok(&id) {
-        return models_bad_request(CUSTOM_ID_TEXT.into());
+    use crate::models::{custom_id_refusal, key_shape_ok};
+    if let Some(why) = custom_id_refusal(&id) {
+        return models_bad_request(why.into());
     }
     let map = json_object(&body);
     let Some(value) = map.as_ref().and_then(|m| m.get("value")).and_then(|v| v.as_str()) else {
@@ -1369,8 +1367,8 @@ async fn models_custom_key_put(State(state): State<AppState>, Path(id): Path<Str
 }
 
 async fn models_custom_key_delete(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    if !crate::models::custom_id_ok(&id) {
-        return models_bad_request(CUSTOM_ID_TEXT.into());
+    if let Some(why) = crate::models::custom_id_refusal(&id) {
+        return models_bad_request(why.into());
     }
     match state.models.ask(HelperOp::ModelsCustomKeyDelete, vec![format!("id={id}")]).await {
         Ok(data) => Json(data).into_response(),
@@ -3963,6 +3961,34 @@ for line in sys.stdin:
             assert_eq!(r.status(), 400, "{method} {path}");
         }
         assert_eq!(asked.lock().unwrap().len(), 1);
+        stop.cancel();
+    }
+
+    /// A well-formed id that is a provider's or an agent's name is answered with the clash text of section 6, on all four routes that take an id, and the helper is not asked. A malformed id keeps the shape text.
+    #[tokio::test]
+    async fn a_built_in_name_gets_the_clash_text_on_every_custom_route_and_a_bad_shape_keeps_the_shape_text() {
+        const CLASH: &str = "That name belongs to a built-in provider or coding agent.";
+        const SHAPE: &str = "A name is 1 to 24 lowercase letters, digits and -, starting with a letter.";
+        let (port, _state, stop, asked) = start_models(picker_ops).await;
+        let body = serde_json::json!({"label": "L", "base_url": "https://api.example.com/v1", "models": ["m"]});
+        let key = serde_json::json!({"value": KEY});
+        for name in ["openai", "nvidia", "openrouter", "claude-code", "codex", "gemini-cli"] {
+            for (method, suffix, payload) in [(Method::PUT, "", &body), (Method::DELETE, "", &body), (Method::PUT, "/key", &key), (Method::DELETE, "/key", &key)] {
+                let path = format!("/api/models/custom/{name}{suffix}");
+                let r = page_request(port, method.clone(), &path).json(payload).send().await.unwrap();
+                assert_eq!(r.status(), 400, "{method} {path}");
+                assert_eq!(r.json::<serde_json::Value>().await.unwrap(), serde_json::json!({"error": CLASH}), "{method} {path}");
+            }
+        }
+        for bad in ["A", "Openai", "a_b", "1x", "aaaaaaaaaaaaaaaaaaaaaaaaa"] {
+            for (method, suffix, payload) in [(Method::PUT, "", &body), (Method::DELETE, "", &body), (Method::PUT, "/key", &key), (Method::DELETE, "/key", &key)] {
+                let path = format!("/api/models/custom/{bad}{suffix}");
+                let r = page_request(port, method.clone(), &path).json(payload).send().await.unwrap();
+                assert_eq!(r.status(), 400, "{method} {path}");
+                assert_eq!(r.json::<serde_json::Value>().await.unwrap(), serde_json::json!({"error": SHAPE}), "{method} {path}");
+            }
+        }
+        assert_eq!(asked.lock().unwrap().len(), 0, "the helper was not asked");
         stop.cancel();
     }
 
