@@ -193,7 +193,12 @@ def _iso(value: Any) -> Any:
 
 
 def _verdict_view(row: dict) -> dict:
-    return {**row, "made_at": _iso(row.get("made_at")), "data_as_of": _iso(row.get("data_as_of"))}
+    view = {**row, "made_at": _iso(row.get("made_at")), "data_as_of": _iso(row.get("data_as_of"))}
+    payload = row.get("payload")
+    used = payload.get("models_used") if isinstance(payload, dict) else None
+    if isinstance(used, list):  # a verdict stored before models were recorded has none: no key is invented
+        view = {"models_used": used, **view}  # first, so that a long verdict cut for the page keeps the list
+    return view
 
 
 def _known(warehouse: Any, symbol: str) -> bool:
@@ -272,9 +277,16 @@ def _analyse(args: dict) -> dict:
             return fail(f"unknown symbol: {symbol}", _search_hint(symbol))
     from athena import cli as athena_cli  # heavy imports, only needed for a fresh analysis
 
-    got = run_main(athena_cli.main, [symbol])
+    from athena.llm import envelope, picks
+
+    with envelope.record_run() as run:  # the models that answer are noted here, as in a stored verdict
+        got = run_main(athena_cli.main, [symbol])
     if got.code == 0:
-        return ok(as_data(redact(got.out)))  # the report is model output: a key that slipped into it is hidden, as for a failure
+        data = as_data(redact(got.out))  # the report is model output: a key that slipped into it is hidden, as for a failure
+        used = picks.models_used(run.calls)
+        if used and isinstance(data, dict):
+            data = {"models_used": used, **data}  # first, so that a long report cut for the page still leaves the whole list before the cut
+        return ok(data)
     text = redact(" ".join(got.out.split())[:300])
     if got.code == 2:  # the analysis could not settle which instrument was meant
         return fail(f"{symbol} is not a known symbol, or is ambiguous: {text}", _search_hint(symbol))
