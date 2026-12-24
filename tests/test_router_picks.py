@@ -369,3 +369,90 @@ def test_a_deleted_connection_makes_the_pick_unusable_at_run_time(build, paths):
 
     with pytest.raises(PickUnusable, match="that connection was deleted"):
         router.client_for("specialist")
+
+
+# --- what is kept in the cache ---
+
+class PickFails:
+    """The picked model ``x`` is refused (404, not retryable) unless ``x_answers``; any other model answers ``fallback``. Keeps what was asked."""
+
+    def __init__(self, x_answers=False):
+        self.asked, self.x_answers = [], x_answers
+
+    def __call__(self, url, **kwargs):
+        model = kwargs["json"]["model"]
+        self.asked.append(model)
+        if model == "x" and not self.x_answers:
+            return FakeResponse(404, text="gone")
+        return FakeResponse(200, "from x" if model == "x" else "fallback")
+
+
+def test_a_fallback_answer_is_not_kept_under_the_picks_key(build, tmp_path):
+    cache = ReplyCache(tmp_path / "cache.sqlite")
+    post = PickFails()
+    picks = {"specialist": Pick("openrouter", "x", True)}
+
+    first = build(picks, cache=cache, post=post).client_for("specialist")  # a new run builds a new router
+    assert first.complete("s", "u") == "fallback"
+
+    second = build(picks, cache=cache, post=post).client_for("specialist")
+    assert second.complete("s", "u") == "fallback"
+    assert post.asked.count("x") == 2  # the pick was asked again, not served the fallback's reply from the cache
+
+
+def test_a_fallback_answer_is_still_recorded_in_the_envelope(build, tmp_path):
+    router = build({"specialist": Pick("openrouter", "x", True)}, cache=ReplyCache(tmp_path / "cache.sqlite"), meter=Meter(tmp_path / "u.jsonl", tmp_path / "b.json"), post=PickFails())
+
+    with envelope.record_run() as recorder:
+        router.client_for("specialist").complete("s", "u")
+
+    call = recorder.calls[0]
+    assert (call["role"], call["asked"], call["origin"]) == ("specialist", "openrouter:x", "live")
+    assert call["responding_model"] != "openrouter:x" and call["fallbacks"]
+
+
+def test_the_picks_own_answer_is_kept_and_served_labelled_with_the_pick(build, tmp_path):
+    cache = ReplyCache(tmp_path / "cache.sqlite")
+    post = PickFails(x_answers=True)
+    picks = {"specialist": Pick("openrouter", "x", True)}
+
+    assert build(picks, cache=cache, post=post).client_for("specialist").complete("s", "u") == "from x"
+    again = build(picks, cache=cache, post=post).client_for("specialist")
+    with envelope.record_run() as recorder:
+        assert again.complete("s", "u") == "from x"
+
+    assert post.asked == ["x"] and again.last_source == "cache (openrouter:x)"
+    assert (recorder.calls[0]["origin"], recorder.calls[0]["asked"]) == ("cache", "openrouter:x")
+
+
+def test_without_a_pick_a_fallback_answer_is_kept_as_ever(build, tmp_path):
+    cache = ReplyCache(tmp_path / "cache.sqlite")
+    post = Post("fallback")
+
+    assert build(cache=cache, post=post).client_for("specialist").complete("s", "u") == "fallback"
+    assert build(cache=cache, post=post).client_for("specialist").complete("s", "u") == "fallback"
+
+    assert len(post.calls) == 1  # the second run is served from the cache, as before picks existed
+
+
+def test_a_judge_pick_that_fails_is_asked_again_next_run(build, tmp_path):
+    cache = ReplyCache(tmp_path / "cache.sqlite")
+    post = PickFails()
+    picks = {"judge": Pick("openrouter", "x", True)}
+
+    for _ in range(2):
+        assert build(picks, cache=cache, post=post, judge_other_family=True).judge_client(JUDGE_FAMILY)[0].complete("s", "u") == "fallback"
+
+    assert post.asked.count("x") == 2
+
+
+def test_an_unusable_specialist_pick_ends_the_cli_with_the_message(build, capsys):
+    from athena.cli import build_orchestrator, main
+
+    router = build({"specialist": Pick("openai", "gpt-5.4", False)}, environ={"OPENROUTER_API_KEY": "k"})
+
+    def factory(env_file):
+        return build_orchestrator(None, router, None, fetch_bars=lambda symbol: [])
+
+    assert main(["sbin"], factory=factory) == 1
+    assert capsys.readouterr().out.startswith("error: Your specialist pick is not usable: ")

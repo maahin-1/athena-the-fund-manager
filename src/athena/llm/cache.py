@@ -81,8 +81,9 @@ class CachedLLM:
     "cache (<model>)" and `last_usage` is empty, so a hit adds nothing to the metered usage. With `avoid` (a model family), the replies are kept under a key of their own (`<tier>-other`), so that the
     plain client of the tier never gets them, and one first made by that family, or by one that cannot be told, is not used: a fallback may have made it."""
 
-    def __init__(self, inner: Any, tier: str, cache: ReplyCache, avoid: str = "", scope: str = "", role: str = ""):
-        self._inner, self._tier, self._cache, self._avoid, self._scope, self._role = inner, tier, cache, avoid, scope, role
+    def __init__(self, inner: Any, tier: str, cache: ReplyCache, avoid: str = "", scope: str = "", role: str = "", only_asked: bool = False):
+        """``only_asked``: for a model the owner picked. A reply is kept only when the model asked first answered it, so a fallback's reply is never stored under the pick's key and the pick is asked again next time."""
+        self._inner, self._tier, self._cache, self._avoid, self._scope, self._role, self._only_asked = inner, tier, cache, avoid, scope, role, only_asked
         self._key_tier = f"{tier}-other" if avoid else tier  # a client that avoids a family keeps its replies to itself
         self._source, self._usage = "", {}
         self._last_key = ""
@@ -117,7 +118,11 @@ class CachedLLM:
         before = len(recorder.calls) if recorder is not None else 0
         reply = self._inner.complete(system, user)
         self._source, self._usage = "", dict(getattr(self._inner, "last_usage", {}) or {})
-        self._cache.put(k, str(getattr(self._inner, "last_source", "")), reply)
+        answered = str(getattr(self._inner, "last_source", ""))
+        if self._only_asked and answered != self._asked():
+            self._last_key = ""  # nothing was kept: `forget_last` has nothing to drop
+        else:
+            self._cache.put(k, answered, reply)
         if recorder is not None:
             if len(recorder.calls) > before:
                 recorder.calls[-1]["cache"] = "miss"  # the metered client below recorded the request; the cache adds that it was asked

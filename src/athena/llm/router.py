@@ -213,11 +213,11 @@ class StaticRouter:
             raise AthenaError(f"no models configured for tier {tier!r}")
         return tier
 
-    def _wrapped(self, chain: FallbackLLM, tier: str, avoid: str = "", scope: str = "", role: str = "") -> FallbackLLM:
+    def _wrapped(self, chain: FallbackLLM, tier: str, avoid: str = "", scope: str = "", role: str = "", picked: bool = False) -> FallbackLLM:
         client: Any = MeteredLLM(chain, tier, self._meter, role) if self._meter is not None else chain
         if self._cache is None:
             return client  # type: ignore[no-any-return]
-        return CachedLLM(client, tier, self._cache, avoid, scope, role)  # type: ignore[return-value]
+        return CachedLLM(client, tier, self._cache, avoid, scope, role, only_asked=picked)  # type: ignore[return-value]
 
     def _picked(self, role: str) -> FallbackLLM | None:
         """The role's chain with the owner's pick first, or None when the role has no usable pick. Raises ``PickUnusable`` for a pick that cannot be used and has no fallback."""
@@ -226,7 +226,7 @@ class StaticRouter:
         chain = self._role_chains.get(role)
         if chain is None:
             return None
-        return self._wrapped(chain, self._role_tiers.get(role, DEFAULT_TIER), scope=self._role_scopes.get(role, ""), role=role)
+        return self._wrapped(chain, self._role_tiers.get(role, DEFAULT_TIER), scope=self._role_scopes.get(role, ""), role=role, picked=True)
 
     def client_for(self, role: str) -> FallbackLLM:
         picked = self._picked(role)
@@ -264,7 +264,7 @@ class StaticRouter:
         behind = sorted(chain.clients[1:], key=lambda client: family_of(client.name) == family)  # a stable sort: the analysts' family last
         ordered = FallbackLLM([chain.clients[0], *behind], chain.health)
         ordered._timeouts = chain._timeouts
-        return self._wrapped(ordered, self._role_tiers.get("judge", DEFAULT_TIER), avoid=family, scope="\n".join(ordered.names), role="judge"), "other"
+        return self._wrapped(ordered, self._role_tiers.get("judge", DEFAULT_TIER), avoid=family, scope="\n".join(ordered.names), role="judge", picked=True), "other"
 
 
 def _chosen_agent(settings: ModelSettings, checks_path: Path | None, runner: Runner) -> tuple[str, str] | None:
