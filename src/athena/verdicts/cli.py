@@ -9,7 +9,9 @@ Nothing here is scheduled; run it when you want it. Each run that calls the mode
 from __future__ import annotations
 
 import argparse
+import io
 import json
+import sys
 from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
@@ -134,6 +136,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     action.add_argument("--changed", type=int, metavar="N")
     action.add_argument("--list", action="store_true")
     args = parser.parse_args(argv)
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(errors="replace")  # redirected output on Windows is cp1252, which has no rupee sign: a character it cannot write must not fail the run
     if args.calibrate is not None:
         paths = [Path(p) for p in args.calibrate] or [p for p in DEFAULT_LOGS if p.exists()]
         calibration = Calibration.from_logs(paths, None if args.evidence == "all" else DEFAULT_EVIDENCE)

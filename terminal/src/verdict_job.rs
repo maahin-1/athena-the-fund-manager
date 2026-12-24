@@ -169,6 +169,12 @@ mod tests {
         assert_eq!(failure_text(format!("{{\"failed\": \"{}\"}}", "x".repeat(900)).as_bytes(), 1).len(), 300);
     }
 
+    #[test]
+    fn a_reason_is_read_from_output_that_is_not_utf8() {
+        // redirected Python output is cp1252 on Windows (0xE9 is its e-acute); the reason line escapes what is not ASCII
+        assert_eq!(failure_text(b"caf\xe9\r\n{\"failed\": \"the last close \\u20b90 is not usable\"}\r\n", 1), "the last close \u{20b9}0 is not usable");
+    }
+
     #[tokio::test]
     async fn a_chatty_failing_command_still_gives_its_reason() {
         // far more output than a pipe holds, so a command nobody reads from would block and never finish

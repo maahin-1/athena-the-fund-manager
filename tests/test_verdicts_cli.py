@@ -1,4 +1,6 @@
+import io
 import json
+import sys
 from datetime import date, datetime, timedelta, timezone
 
 from athena.verdicts import cli
@@ -105,3 +107,36 @@ def test_an_unexpected_error_gives_only_its_type(monkeypatch, capsys):
     monkeypatch.setattr(cli, "live_runner", lambda *a, **k: Broken())
     assert cli.main(["--symbol", "tcs"]) == 1
     assert json.loads(capsys.readouterr().out.strip().splitlines()[-1]) == {"failed": "unexpected error (KeyError)"}
+
+
+def redirected_stdout(monkeypatch):
+    """Stdout as it is when the command's output is redirected on Windows: cp1252, which has no rupee sign."""
+    buffer = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(buffer, encoding="cp1252"))
+
+    def written():
+        sys.stdout.flush()
+        return buffer.getvalue().decode("cp1252")
+
+    return written
+
+
+def test_a_verdict_with_a_rupee_sign_prints_on_redirected_output(monkeypatch):
+    verdict = stored()
+    verdict["payload"]["verdict"]["key_risks"] = ["debt of \u20b9500 crore"]
+
+    class Made:
+        def make(self, symbol):
+            return verdict
+
+    monkeypatch.setattr(cli, "live_runner", lambda *a, **k: Made())
+    written = redirected_stdout(monkeypatch)
+    assert cli.main(["--symbol", "tcs"]) == 0
+    assert "TCS: Buy" in written() and "500 crore" in written()
+
+
+def test_a_reason_with_a_rupee_sign_is_still_given_on_redirected_output(monkeypatch):
+    monkeypatch.setattr(cli, "live_runner", refusing("the last close \u20b90 is not usable"))
+    written = redirected_stdout(monkeypatch)
+    assert cli.main(["--symbol", "tcs"]) == 1
+    assert json.loads(written().strip().splitlines()[-1]) == {"failed": "the last close \u20b90 is not usable"}
