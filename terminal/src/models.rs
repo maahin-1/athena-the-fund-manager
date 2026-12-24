@@ -47,6 +47,23 @@ pub fn agent_ok(name: &str) -> bool {
     matches!(name, "claude-code" | "codex" | "gemini-cli")
 }
 
+/// The coding agents that cannot have their own tools switched off and are run contained (Python's `{n for n, s in AGENTS.items() if s.contained}`). `tests/test_model_picker_limits.py` keeps the two equal.
+pub const CONTAINED_AGENTS: [&str; 2] = ["codex", "gemini-cli"];
+/// The version of the acknowledgement text each contained agent is acknowledged at (Python's `athena.llm.acks.ACK_VERSIONS`; kept equal by the same test). Changing a text means changing its version here and there.
+pub const ACK_VERSIONS: [(&str, &str); 2] = [("codex", "codex-2026-12-24"), ("gemini-cli", "gemini-cli-2026-12-24")];
+/// The longest body of the acknowledgement routes (`{"version": ...}`).
+pub const ACK_BODY_MAX: usize = 1024;
+
+/// A contained agent, by name.
+pub fn contained_ok(name: &str) -> bool {
+    CONTAINED_AGENTS.contains(&name)
+}
+
+/// Whether `v` is the version of the text now in code for the contained agent `name`.
+pub fn ack_version_ok(name: &str, v: &str) -> bool {
+    ACK_VERSIONS.iter().any(|(n, version)| *n == name && *version == v)
+}
+
 /// The roles a model can be picked for. Python's `picks.ROLES`; `tests/test_model_picker_limits.py` keeps the two equal.
 pub const PICK_ROLES: [&str; 3] = ["specialist", "judge", "chat"];
 /// The limits of section 5.2 of the picker's design. Each equals its Python twin in `athena.llm.custom` and `athena.llm.agent_client`.
@@ -266,7 +283,23 @@ impl ModelsCheck {
         }
     }
 
+    /// A check without the sandbox probe.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn start(self: &Arc<Self>, agent: &str) -> Result<(), CheckStart> {
+        self.start_with(agent, false)
+    }
+
+    /// The program of one job: the launcher's command, and `--probe` after it when the probe was asked for.
+    fn command_for(&self, agent: &str, probe: bool) -> Command {
+        let mut cmd = (self.launch)(agent);
+        if probe {
+            cmd.arg("--probe");
+        }
+        cmd
+    }
+
+    /// As `start`; `probe` makes the job the optional sandbox probe (`athena models check --agent <name> --probe`).
+    pub fn start_with(self: &Arc<Self>, agent: &str, probe: bool) -> Result<(), CheckStart> {
         if !agent_ok(agent) {
             return Err(CheckStart::BadRequest);
         }
@@ -278,12 +311,12 @@ impl ModelsCheck {
             *g = CheckState::Running { agent: agent.to_string(), since: Instant::now() };
         }
         let (me, agent) = (self.clone(), agent.to_string());
-        tokio::spawn(async move { me.run(agent).await });
+        tokio::spawn(async move { me.run(agent, probe).await });
         Ok(())
     }
 
-    async fn run(self: Arc<Self>, agent: String) {
-        let mut cmd = (self.launch)(&agent);
+    async fn run(self: Arc<Self>, agent: String, probe: bool) {
+        let mut cmd = self.command_for(&agent, probe);
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
         let outcome = match { crate::process::background(cmd.as_std_mut()); cmd.spawn() } {
             Err(_) => Err("the check could not be started".to_string()),
@@ -499,6 +532,53 @@ for line in sys.stdin:
         c.start("codex").unwrap();
         let s = settled(&c).await;
         assert_eq!((s["state"].as_str(), s["result"]["error"].as_str()), (Some("failed"), Some("the check took too long and was stopped")));
+    }
+
+    #[test]
+    fn contained_agents_and_ack_versions() {
+        assert_eq!(CONTAINED_AGENTS, ["codex", "gemini-cli"]);
+        assert_eq!(ACK_VERSIONS, [("codex", "codex-2026-12-24"), ("gemini-cli", "gemini-cli-2026-12-24")]);
+        assert_eq!(ACK_BODY_MAX, 1024);
+        assert!(contained_ok("codex") && contained_ok("gemini-cli"));
+        for bad in ["", "claude-code", "Codex", "codex ", "gemini", "openai", "--help", "custom:codex"] {
+            assert!(!contained_ok(bad), "{bad:?}");
+        }
+        assert!(CONTAINED_AGENTS.iter().all(|n| agent_ok(n)), "a contained agent is a known agent");
+        assert!(ack_version_ok("codex", "codex-2026-12-24") && ack_version_ok("gemini-cli", "gemini-cli-2026-12-24"));
+        for (name, version) in [
+            ("codex", "gemini-cli-2026-12-24"), ("gemini-cli", "codex-2026-12-24"), ("codex", "codex-2026-12-23"), ("codex", "codex-2026-12-25"), ("codex", ""), ("codex", "codex-2026-12-24 "),
+            ("codex", "CODEX-2026-12-24"), ("codex", "codex"), ("claude-code", "claude-code-2026-12-24"), ("claude-code", ""), ("", ""), ("", "codex-2026-12-24"), ("openai", "codex-2026-12-24"),
+        ] {
+            assert!(!ack_version_ok(name, version), "{name:?} {version:?}");
+        }
+    }
+
+    #[test]
+    fn check_launcher_probe_argument() {
+        let check = ModelsCheck::standard("python");
+        let args = |agent: &str, probe: bool| -> Vec<String> { check.command_for(agent, probe).as_std_mut().get_args().map(|a| a.to_string_lossy().into_owned()).collect() };
+        assert_eq!(args("codex", false), ["-m", "athena.agent", "models", "check", "--agent", "codex"], "no probe unless asked");
+        assert_eq!(args("codex", true), ["-m", "athena.agent", "models", "check", "--agent", "codex", "--probe"]);
+        assert_eq!(args("gemini-cli", true).last().map(String::as_str), Some("--probe"));
+        assert_eq!(args("claude-code", false).iter().filter(|a| *a == "--probe").count(), 0);
+    }
+
+    #[tokio::test]
+    async fn start_with_hands_the_probe_choice_to_the_job_and_start_never_probes() {
+        let Some(py) = python() else { return };
+        // the stand-in reports its own extra arguments as the agent field of the one envelope
+        let c = ModelsCheck::new(Arc::new(move |_agent| {
+            let mut c = Command::new(py);
+            c.args(["-c", "import sys, json\nprint(json.dumps({'ok': True, 'data': {'agent': ','.join(sys.argv[1:]), 'version': '1', 'reason': 'passed'}}))"]);
+            c
+        }));
+        c.start_with("codex", true).unwrap();
+        assert_eq!(settled(&c).await["result"]["data"]["agent"], "--probe");
+        c.start_with("codex", false).unwrap();
+        assert_eq!(settled(&c).await["result"]["data"]["agent"], "");
+        c.start("codex").unwrap();
+        assert_eq!(settled(&c).await["result"]["data"]["agent"], "");
+        assert_eq!(c.start_with("nope", true), Err(CheckStart::BadRequest));
     }
 
     #[test]

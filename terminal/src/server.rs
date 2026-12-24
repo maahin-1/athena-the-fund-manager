@@ -1185,6 +1185,8 @@ async fn chat_settings_put(State(state): State<AppState>, body: Bytes) -> Respon
     }
 }
 
+const CONTAINED_NEEDS_ACK: &str = "Codex and Gemini CLI need the warning in Connections ticked first (the acknowledgement is stored by Athena, not sent with a request)";
+
 /// The helper's `name=value` words for a model settings body, or why the body is refused. Every name is checked against the fixed lists here, so nothing else reaches the helper.
 fn models_settings_args(body: &[u8]) -> Result<Vec<String>, &'static str> {
     use crate::models::{agent_ok, provider_ok};
@@ -1224,11 +1226,29 @@ fn models_settings_args(body: &[u8]) -> Result<Vec<String>, &'static str> {
     Ok(args)
 }
 
+/// The contained agents whose row in the connections status says `acknowledged == true`: what the helper reads from its stored acknowledgement. Nothing a request says counts, and a status that cannot be had is the helper's fault shown as it is.
+async fn acknowledged_contained_agents(state: &AppState) -> Result<Vec<String>, Response> {
+    match state.models.ask(HelperOp::ConnectionsStatus, Vec::new()).await {
+        Ok(data) => Ok(data["agents"].as_array().map(|rows| rows.iter().filter(|r| r["acknowledged"] == true).filter_map(|r| r["name"].as_str()).filter(|n| crate::models::contained_ok(n)).map(str::to_string).collect()).unwrap_or_default()),
+        Err(fault) => Err(chat_fault(fault, StatusCode::BAD_GATEWAY)),
+    }
+}
+
 async fn models_settings_put(State(state): State<AppState>, body: Bytes) -> Response {
     let args = match models_settings_args(&body) {
         Ok(args) => args,
         Err(error) => return models_bad_request(error.into()),
     };
+    // a contained agent is switched on only with its acknowledgement stored (the body's `acknowledged` is Claude Code's and is no substitute): read the status first, once
+    if args.iter().filter_map(|a| a.strip_prefix("enable=")).any(crate::models::contained_ok) {
+        let acknowledged = match acknowledged_contained_agents(&state).await {
+            Ok(names) => names,
+            Err(response) => return response,
+        };
+        if args.iter().filter_map(|a| a.strip_prefix("enable=")).any(|n| crate::models::contained_ok(n) && !acknowledged.iter().any(|a| a == n)) {
+            return models_bad_request(CONTAINED_NEEDS_ACK.into());
+        }
+    }
     match state.models.ask(HelperOp::ModelsSettingsSave, args).await {
         Ok(data) => Json(data).into_response(),
         Err(fault) => chat_fault(fault, StatusCode::BAD_REQUEST),
@@ -1383,12 +1403,35 @@ async fn models_check_post(State(state): State<AppState>, body: Bytes) -> Respon
     if !crate::models::agent_ok(&agent) {
         return models_bad_request("unknown agent".into());
     }
-    let acknowledged = match map.as_ref().and_then(|m| m.get("acknowledged")) {
+    let probe = match map.as_ref().and_then(|m| m.get("probe")) {
         None => false,
         Some(v) => match v.as_bool() {
             Some(b) => b,
-            None => return models_bad_request("acknowledged must be true or false".into()),
+            None => return models_bad_request("probe must be true or false".into()),
         },
+    };
+    let contained = crate::models::contained_ok(&agent);
+    if probe && !contained {
+        return models_bad_request("the sandbox probe is only for Codex and Gemini CLI".into());
+    }
+    // a contained agent is checked only with its stored acknowledgement; whatever `acknowledged` the body holds is ignored
+    if contained {
+        match acknowledged_contained_agents(&state).await {
+            Ok(names) if names.iter().any(|n| *n == agent) => {}
+            Ok(_) => return models_bad_request(CONTAINED_NEEDS_ACK.into()),
+            Err(response) => return response,
+        }
+    }
+    let acknowledged = if contained {
+        true // the stored acknowledgement was read above
+    } else {
+        match map.as_ref().and_then(|m| m.get("acknowledged")) {
+            None => false,
+            Some(v) => match v.as_bool() {
+                Some(b) => b,
+                None => return models_bad_request("acknowledged must be true or false".into()),
+            },
+        }
     };
     // a check sends a prompt on the person's own subscription: it needs the vendor-terms warning accepted, unless the agent is already switched on (it was accepted then). Checked here, not only by the page.
     if !acknowledged {
@@ -1400,7 +1443,7 @@ async fn models_check_post(State(state): State<AppState>, body: Bytes) -> Respon
             return models_bad_request("accept the vendor-terms warning before a check: it sends one prompt on your own subscription (send acknowledged=true)".into());
         }
     }
-    match state.models_check.start(&agent) {
+    match state.models_check.start_with(&agent, probe) {
         Ok(()) => (StatusCode::ACCEPTED, Json(state.models_check.status())).into_response(),
         Err(CheckStart::BadRequest) => models_bad_request("unknown agent".into()),
         Err(CheckStart::Busy(running)) => (StatusCode::CONFLICT, Json(serde_json::json!({"error": "a check is running", "agent": running}))).into_response(),
@@ -1458,6 +1501,36 @@ async fn agent_login_post(State(state): State<AppState>, Path(name): Path<String
             }
             connections_fault(fault, StatusCode::BAD_REQUEST, true)
         }
+    }
+}
+
+/// Store that the person ticked the warning of a contained agent. The name and the version are checked here against the fixed lists (`models::ACK_VERSIONS`) before the helper is asked: nothing else reaches it.
+async fn agent_ack_put(State(state): State<AppState>, Path(name): Path<String>, body: Bytes) -> Response {
+    use crate::models::{ack_version_ok, contained_ok};
+    if !contained_ok(&name) {
+        return chat_error(StatusCode::BAD_REQUEST, "only Codex and Gemini CLI are acknowledged");
+    }
+    let map = json_object(&body);
+    let Some(version) = map.as_ref().filter(|m| m.len() == 1).and_then(|m| m.get("version")).and_then(|v| v.as_str()) else {
+        return chat_error(StatusCode::BAD_REQUEST, "the body must be JSON with only the version of the text that was shown");
+    };
+    if !ack_version_ok(&name, version) {
+        return chat_error(StatusCode::BAD_REQUEST, "that is not the version of the text now in this program; reload the page");
+    }
+    match state.models.ask(HelperOp::AgentAckSet, vec![name.clone(), version.to_string()]).await {
+        Ok(data) => Json(data).into_response(),
+        Err(fault) => connections_fault(fault, StatusCode::BAD_REQUEST, true),
+    }
+}
+
+/// Withdraw the acknowledgement. The helper does the rest in its order: the acknowledgement first, then the agent switched off, its check forgotten and the picks naming it cleared.
+async fn agent_ack_delete(State(state): State<AppState>, Path(name): Path<String>) -> Response {
+    if !crate::models::contained_ok(&name) {
+        return chat_error(StatusCode::BAD_REQUEST, "only Codex and Gemini CLI are acknowledged");
+    }
+    match state.models.ask(HelperOp::AgentAckDelete, vec![name]).await {
+        Ok(data) => Json(data).into_response(),
+        Err(fault) => connections_fault(fault, StatusCode::BAD_REQUEST, true),
     }
 }
 
@@ -1729,6 +1802,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/connections", get(connections_get))
         .route("/api/brokers/guide", get(broker_guide_get))
         .route("/api/models/agents/:name/login", axum::routing::post(agent_login_post).layer(axum::extract::DefaultBodyLimit::max(1024)))
+        .route("/api/models/agents/:name/ack", axum::routing::put(agent_ack_put).delete(agent_ack_delete).layer(axum::extract::DefaultBodyLimit::max(crate::models::ACK_BODY_MAX)))
         .route("/api/models/oauth/openrouter", axum::routing::post(oauth_start_post).layer(axum::extract::DefaultBodyLimit::max(1024)))
         .route("/oauth/openrouter/callback/:state", get(oauth_callback))
         .route("/api/setup", get(api_setup))
@@ -3120,6 +3194,7 @@ for line in sys.stdin:
         ("/api/connections", "/api/connections", false),
         ("/api/brokers/guide", "/api/brokers/guide", false),
         ("/api/models/agents/:name/login", "/api/models/agents/codex/login", false),
+        ("/api/models/agents/:name/ack", "/api/models/agents/codex/ack", false),
         ("/api/models/oauth/openrouter", "/api/models/oauth/openrouter", false),
         ("/api/setup", "/api/setup", false),
         ("/api/jobs/table", "/api/jobs/table", false),
@@ -4714,15 +4789,15 @@ for line in sys.stdin:
             c
         }));
         let (port, _state, stop, asked) = start_chat(None, Some(check), chat_ops).await;
-        for bad in [serde_json::json!({}), serde_json::json!({"agent": "emacs"}), serde_json::json!({"agent": 5}), serde_json::json!({"agent": "codex", "acknowledged": "yes"})] {
+        for bad in [serde_json::json!({}), serde_json::json!({"agent": "emacs"}), serde_json::json!({"agent": 5}), serde_json::json!({"agent": "claude-code", "acknowledged": "yes"}), serde_json::json!({"agent": "claude-code", "probe": true})] {
             assert_eq!(page_request(port, Method::POST, "/api/models/check").json(&bad).send().await.unwrap().status(), 400, "{bad}");
         }
         // not accepted, and the agent is not switched on (the stand-in status lists none): refused, and nothing started
-        let r = page_request(port, Method::POST, "/api/models/check").json(&serde_json::json!({"agent": "codex"})).send().await.unwrap();
+        let r = page_request(port, Method::POST, "/api/models/check").json(&serde_json::json!({"agent": "claude-code"})).send().await.unwrap();
         assert_eq!(r.status(), 400);
         assert!(r.json::<serde_json::Value>().await.unwrap()["error"].as_str().unwrap().contains("warning"));
         assert_eq!(page_request(port, Method::GET, "/api/models/check").send().await.unwrap().json::<serde_json::Value>().await.unwrap()["state"], "idle");
-        let r = page_request(port, Method::POST, "/api/models/check").json(&serde_json::json!({"agent": "codex", "acknowledged": true})).send().await.unwrap();
+        let r = page_request(port, Method::POST, "/api/models/check").json(&serde_json::json!({"agent": "claude-code", "acknowledged": true})).send().await.unwrap();
         assert_eq!(r.status(), 202);
         let busy = page_request(port, Method::POST, "/api/models/check").json(&serde_json::json!({"agent": "claude-code", "acknowledged": true})).send().await.unwrap();
         assert_eq!(busy.status(), 409);
@@ -4734,7 +4809,7 @@ for line in sys.stdin:
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        assert_eq!((state["state"].as_str(), state["agent"].as_str(), state["result"]["ok"].clone()), (Some("done"), Some("codex"), serde_json::json!(true)));
+        assert_eq!((state["state"].as_str(), state["agent"].as_str(), state["result"]["ok"].clone()), (Some("done"), Some("claude-code"), serde_json::json!(true)));
         assert!(asked.lock().unwrap().iter().all(|(op, _)| *op == HelperOp::ModelsStatus), "the check itself is not a helper operation; only the status is read, to see whether the agent is on");
         stop.cancel();
     }
@@ -4747,10 +4822,207 @@ for line in sys.stdin:
             c.args(["-c", "import sys\nprint('{\"ok\": true, \"data\": {\"agent\": \"' + sys.argv[1] + '\", \"version\": \"1\", \"reason\": \"passed\"}}')", agent]);
             c
         }));
-        let (port, _state, stop, _asked) = start_chat(None, Some(check), |_| envelope(r#"{"ok":true,"data":{"providers":[],"order":[],"agents":[{"name":"codex","enabled":true},{"name":"claude-code","enabled":false}]}}"#)).await;
-        assert_eq!(page_request(port, Method::POST, "/api/models/check").json(&serde_json::json!({"agent": "codex"})).send().await.unwrap().status(), 202);
+        let (port, _state, stop, _asked) = start_chat(None, Some(check), |_| envelope(r#"{"ok":true,"data":{"providers":[],"order":[],"agents":[{"name":"claude-code","enabled":true},{"name":"codex","enabled":true}]}}"#)).await;
+        assert_eq!(page_request(port, Method::POST, "/api/models/check").json(&serde_json::json!({"agent": "claude-code"})).send().await.unwrap().status(), 202);
         tokio::time::sleep(Duration::from_millis(500)).await;
-        assert_eq!(page_request(port, Method::POST, "/api/models/check").json(&serde_json::json!({"agent": "claude-code"})).send().await.unwrap().status(), 400, "an agent that is off still needs the acceptance");
+        assert_eq!(page_request(port, Method::POST, "/api/models/check").json(&serde_json::json!({"agent": "codex"})).send().await.unwrap().status(), 400, "switched on is no acknowledgement for a contained agent: only the stored one counts");
+        stop.cancel();
+    }
+
+    // ---- contained agents: the acknowledgement routes and the gates that read the stored acknowledgement ----
+
+    const ACK_ROUTES: [(&str, &str); 2] = [("PUT", "/api/models/agents/codex/ack"), ("DELETE", "/api/models/agents/codex/ack")];
+
+    #[tokio::test]
+    async fn ack_routes_need_token_and_same_origin() {
+        let (port, _state, stop, asked) = start_models(connection_ops).await;
+        let plain = reqwest::Client::new();
+        for (method, path) in ACK_ROUTES {
+            let method = Method::from_bytes(method.as_bytes()).unwrap();
+            let body = r#"{"version":"codex-2026-12-24"}"#;
+            let none = plain.request(method.clone(), format!("http://127.0.0.1:{port}{path}")).header("content-type", "application/json").body(body).send().await.unwrap();
+            assert_eq!(none.status(), 403, "{method} {path}");
+            assert_eq!(none.json::<serde_json::Value>().await.unwrap()["code"], "token", "{method} {path}");
+            let wrong = plain.request(method.clone(), format!("http://127.0.0.1:{port}{path}")).header(TOKEN_HEADER, "f".repeat(64)).body(body).send().await.unwrap();
+            assert_eq!(wrong.status(), 403, "{method} {path}");
+            let foreign = client().request(method.clone(), format!("http://127.0.0.1:{port}{path}")).header("Origin", "http://evil.test").body(body).send().await.unwrap();
+            assert_eq!(foreign.status(), 403, "{method} {path}");
+        }
+        assert_eq!(asked.lock().unwrap().len(), 0, "the helper was not asked");
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn ack_put_refuses_unknown_agent_or_version_before_helper() {
+        let (port, _state, stop, asked) = start_models(connection_ops).await;
+        let put = |name: &str, body: String| page_request(port, Method::PUT, &format!("/api/models/agents/{name}/ack")).header("content-type", "application/json").body(body);
+        let version = |v: &str| serde_json::json!({"version": v}).to_string();
+        for name in ["claude-code", "claude", "Codex", "--help", "a;b", "codex%20", "x".repeat(300).as_str()] {
+            let r = put(name, version("codex-2026-12-24")).send().await.unwrap();
+            assert_eq!(r.status(), 400, "{name}");
+            let text = r.text().await.unwrap();
+            assert!(serde_json::from_str::<serde_json::Value>(&text).unwrap()["error"].is_string() && !text.contains("xxxx"), "{text}");
+        }
+        for body in [
+            version("gemini-cli-2026-12-24"), version("codex-2026-12-23"), version("codex-2026-12-24 "), version("CODEX-2026-12-24"), version(""), version("claude-code"),
+            r#"{}"#.into(), r#"{"version":5}"#.into(), r#"{"version":null}"#.into(), r#"{"version":["codex-2026-12-24"]}"#.into(), r#"{"ver":"codex-2026-12-24"}"#.into(),
+            r#"{"version":"codex-2026-12-24","extra":true}"#.into(), r#"["codex-2026-12-24"]"#.into(), "not json".into(), String::new(),
+        ] {
+            let r = put("codex", body.clone()).send().await.unwrap();
+            assert_eq!(r.status(), 400, "{body}");
+            assert!(r.json::<serde_json::Value>().await.unwrap()["error"].is_string(), "{body}");
+        }
+        assert_eq!(put("gemini-cli", version("codex-2026-12-24")).send().await.unwrap().status(), 400, "a version of another agent's text");
+        assert_eq!(put("codex", format!("{{\"version\":\"codex-2026-12-24\",\"pad\":\"{}\"}}", "x".repeat(crate::models::ACK_BODY_MAX))).send().await.unwrap().status(), 413);
+        for name in ["claude-code", "claude", "--help", "a;b"] {
+            assert_eq!(page_request(port, Method::DELETE, &format!("/api/models/agents/{name}/ack")).send().await.unwrap().status(), 400, "DELETE {name}");
+        }
+        assert_eq!(asked.lock().unwrap().len(), 0, "the stand-in helper was never called");
+        // a good version goes to the helper as the two words Python takes, nothing else
+        assert_eq!(put("codex", version("codex-2026-12-24")).send().await.unwrap().status(), 200);
+        assert_eq!(put("gemini-cli", version("gemini-cli-2026-12-24")).send().await.unwrap().status(), 200);
+        assert_eq!(page_request(port, Method::DELETE, "/api/models/agents/gemini-cli/ack").send().await.unwrap().status(), 200);
+        assert_eq!(
+            *asked.lock().unwrap(),
+            vec![
+                (HelperOp::AgentAckSet, vec!["codex".to_string(), "codex-2026-12-24".to_string()]),
+                (HelperOp::AgentAckSet, vec!["gemini-cli".to_string(), "gemini-cli-2026-12-24".to_string()]),
+                (HelperOp::AgentAckDelete, vec!["gemini-cli".to_string()]),
+            ]
+        );
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn an_ack_the_helper_refused_is_a_400_and_one_not_answered_may_have_run() {
+        let (port, _state, stop, _asked) = start_models(|_| envelope(r#"{"ok":false,"error":"the acknowledgements file cannot be read; it was left as it is","hint":"fix it"}"#)).await;
+        let r = page_request(port, Method::DELETE, "/api/models/agents/codex/ack").send().await.unwrap();
+        assert_eq!(r.status(), 400);
+        assert_eq!(r.json::<serde_json::Value>().await.unwrap()["hint"], "fix it");
+        stop.cancel();
+        let (port, _state, stop, asked) = start_models(|_| HelperResult::Expired { job: 1 }).await;
+        let r = page_request(port, Method::PUT, "/api/models/agents/codex/ack").json(&serde_json::json!({"version": "codex-2026-12-24"})).send().await.unwrap();
+        assert_eq!(r.status(), 503);
+        assert_eq!(r.json::<serde_json::Value>().await.unwrap()["may_have_run"], true);
+        assert_eq!(asked.lock().unwrap().len(), 1, "not asked a second time");
+        stop.cancel();
+    }
+
+    /// The connections status as the helper will give it once Python adds the row fields: Codex not acknowledged, Gemini CLI acknowledged.
+    fn contained_ops(op: HelperOp) -> HelperResult {
+        envelope(match op {
+            HelperOp::ConnectionsStatus => r#"{"ok":true,"data":{"providers":[],"agents":[{"name":"claude-code","enabled":true},{"name":"codex","enabled":true,"acknowledged":false},{"name":"gemini-cli","enabled":false,"acknowledged":true}]}}"#,
+            HelperOp::ModelsSettingsSave => r#"{"ok":true,"data":{"enabled":{},"order":[],"agent":null,"judge_other_family":false}}"#,
+            _ => r#"{"ok":true,"data":{"providers":[],"order":[],"agents":[{"name":"claude-code","enabled":true},{"name":"codex","enabled":true},{"name":"gemini-cli","enabled":true}]}}"#,
+        })
+    }
+
+    /// A check whose program cannot start: the job ends in `failed`, which is enough to see that it was started and how often.
+    fn counted_check() -> (Arc<crate::models::ModelsCheck>, Arc<std::sync::atomic::AtomicUsize>) {
+        let launched = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = launched.clone();
+        let check = crate::models::ModelsCheck::new(Arc::new(move |_agent| {
+            count.fetch_add(1, Ordering::SeqCst);
+            tokio::process::Command::new("no-such-program-xyz")
+        }));
+        (check, launched)
+    }
+
+    #[tokio::test]
+    async fn check_of_contained_agent_needs_stored_ack() {
+        let (check, launched) = counted_check();
+        let (port, _state, stop, asked) = start_chat(None, Some(check), contained_ops).await;
+        let post = |body: serde_json::Value| async move { page_request(port, Method::POST, "/api/models/check").json(&body).send().await.unwrap() };
+        // the status says not acknowledged: 400 whatever the body claims, and whether or not the agent is switched on
+        for body in [
+            serde_json::json!({"agent": "codex", "acknowledged": true}),
+            serde_json::json!({"agent": "codex"}),
+            serde_json::json!({"agent": "codex", "acknowledged": true, "probe": true}),
+            serde_json::json!({"agent": "codex", "acknowledged": "yes"}),
+        ] {
+            let r = post(body.clone()).await;
+            assert_eq!(r.status(), 400, "{body}");
+            assert!(r.json::<serde_json::Value>().await.unwrap()["error"].as_str().unwrap().contains("warning"), "{body}");
+        }
+        assert_eq!(launched.load(Ordering::SeqCst), 0, "no check was started");
+        assert_eq!(page_request(port, Method::GET, "/api/models/check").send().await.unwrap().json::<serde_json::Value>().await.unwrap()["state"], "idle");
+        assert!(asked.lock().unwrap().iter().all(|(op, _)| *op == HelperOp::ConnectionsStatus), "only the status was read");
+        // a name the status does not list is not acknowledged either
+        let (port2, _state2, stop2, _asked2) = start_chat(None, None, |_| envelope(r#"{"ok":true,"data":{"agents":[]}}"#)).await;
+        assert_eq!(page_request(port2, Method::POST, "/api/models/check").json(&serde_json::json!({"agent": "gemini-cli", "acknowledged": true})).send().await.unwrap().status(), 400);
+        stop2.cancel();
+        // the one that is acknowledged starts, with no acknowledged in the body
+        assert_eq!(post(serde_json::json!({"agent": "gemini-cli"})).await.status(), 202);
+        assert_eq!(launched.load(Ordering::SeqCst), 1);
+        // a probe flag must be a bool
+        assert_eq!(post(serde_json::json!({"agent": "gemini-cli", "probe": "yes"})).await.status(), 400);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn check_of_contained_agent_with_probe_starts_once_and_an_unreadable_status_stops_it() {
+        let (check, launched) = counted_check();
+        let (port, _state, stop, _asked) = start_chat(None, Some(check), contained_ops).await;
+        let r = page_request(port, Method::POST, "/api/models/check").json(&serde_json::json!({"agent": "gemini-cli", "probe": true})).send().await.unwrap();
+        assert_eq!(r.status(), 202);
+        assert_eq!(launched.load(Ordering::SeqCst), 1);
+        stop.cancel();
+        let (check, launched) = counted_check();
+        let (port, _state, stop, _asked) = start_chat(None, Some(check), |_| HelperResult::Failed("no_answer")).await;
+        assert_eq!(page_request(port, Method::POST, "/api/models/check").json(&serde_json::json!({"agent": "gemini-cli"})).send().await.unwrap().status(), 503, "no stored acknowledgement could be read: refused, not assumed");
+        assert_eq!(launched.load(Ordering::SeqCst), 0);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn settings_enable_contained_needs_stored_ack() {
+        let (port, _state, stop, asked) = start_chat(None, None, contained_ops).await;
+        let put = |enabled: serde_json::Value, ack: bool| {
+            let body = serde_json::json!({"enabled": enabled, "order": [], "agent": null, "judge_other_family": false, "acknowledged": ack});
+            async move { page_request(port, Method::PUT, "/api/models/settings").json(&body).send().await.unwrap() }
+        };
+        let saved = || asked.lock().unwrap().iter().filter(|(op, _)| *op == HelperOp::ModelsSettingsSave).count();
+        // codex is not acknowledged: 400 even with the body's own acknowledged, and nothing is saved (not even the other switches in the body)
+        for ack in [false, true] {
+            let r = put(serde_json::json!({"codex": true, "openai": true}), ack).await;
+            assert_eq!(r.status(), 400);
+            assert!(r.json::<serde_json::Value>().await.unwrap()["error"].as_str().unwrap().contains("warning"));
+        }
+        assert_eq!(put(serde_json::json!({"gemini-cli": true, "codex": true}), false).await.status(), 400, "one unacknowledged agent refuses the whole body");
+        assert_eq!(saved(), 0);
+        // an acknowledged one, switching a contained agent off, and an other agent need no stored acknowledgement
+        assert_eq!(put(serde_json::json!({"gemini-cli": true}), false).await.status(), 200);
+        assert_eq!(put(serde_json::json!({"codex": false}), false).await.status(), 200);
+        assert_eq!(put(serde_json::json!({"claude-code": true, "openai": true}), true).await.status(), 200);
+        assert_eq!(saved(), 3);
+        let status_reads = asked.lock().unwrap().iter().filter(|(op, _)| *op == HelperOp::ConnectionsStatus).count();
+        assert_eq!(status_reads, 4, "the status is read once per body that turns a contained agent on, and for no other");
+        stop.cancel();
+        // a status that cannot be had is not read as acknowledged
+        let (port, _state, stop, asked) = start_chat(None, None, |op| if op == HelperOp::ConnectionsStatus { HelperResult::Failed("no_answer") } else { chat_ops(op) }).await;
+        let body = serde_json::json!({"enabled": {"gemini-cli": true}, "order": [], "agent": null, "judge_other_family": false});
+        assert_eq!(page_request(port, Method::PUT, "/api/models/settings").json(&body).send().await.unwrap().status(), 503);
+        assert!(asked.lock().unwrap().iter().all(|(op, _)| *op != HelperOp::ModelsSettingsSave));
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn login_gate_covers_codex() {
+        let (port, _state, stop, asked) = start_models(connection_ops).await;
+        let login = |name: &'static str| async move { page_request(port, Method::POST, &format!("/api/models/agents/{name}/login")).send().await.unwrap().status() };
+        assert_eq!(login("codex").await, 200);
+        assert_eq!(login("codex").await, 429, "a second window for Codex within 30 s");
+        assert_eq!(login("gemini-cli").await, 200, "Gemini CLI has its own window");
+        assert_eq!(login("gemini-cli").await, 429);
+        assert_eq!(login("claude-code").await, 200, "and so does Claude Code");
+        assert_eq!(
+            *asked.lock().unwrap(),
+            vec![
+                (HelperOp::AgentLogin, vec!["codex".to_string()]),
+                (HelperOp::AgentLogin, vec!["gemini-cli".to_string()]),
+                (HelperOp::AgentLogin, vec!["claude-code".to_string()]),
+            ]
+        );
         stop.cancel();
     }
 }
