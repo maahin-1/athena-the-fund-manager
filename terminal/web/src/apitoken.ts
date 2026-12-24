@@ -2,7 +2,7 @@
  * site handles it. It goes to this server's own `/api/` and nowhere else. */
 
 export const TOKEN_HEADER = 'X-Athena-Token';
-export const RELOAD_TEXT = 'The terminal was restarted. Reload the page to reconnect.';
+export const RELOAD_TEXT = "The terminal was restarted. Reload the page; if it does not open, use the launcher's new link.";
 
 export function readToken(doc: Document): string {
   return doc.querySelector('meta[name="athena-token"]')?.getAttribute('content') ?? '';
