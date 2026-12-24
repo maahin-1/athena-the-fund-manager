@@ -180,6 +180,17 @@ def test_the_daily_order_count_the_deployed_cap_and_the_daily_loss_stop_new_orde
     assert "daily loss" in rules(desk2._findings(req("BUY", 1, 90.0)))
 
 
+def test_a_loss_on_an_order_placed_yesterday_and_filled_today_counts_today(tmp_path):
+    desk, broker, book, clock = make(tmp_path, limits=safety.Limits(max_daily_loss=50.0, max_order_value=50_000.0))
+    broker.place(req("BUY", 100, 101.0), "c1")
+    book["price"] = Price(90.0, 90.0, 90.1)
+    broker.place(req("SELL", 100, 95.0), "c2")  # rests: the bid is 90
+    clock.now += timedelta(days=1)
+    book["price"] = Price(96.0, 96.0, 96.1)
+    broker.settle()
+    assert "daily loss" in rules(desk._findings(req("BUY", 1, 96.0)))
+
+
 def test_live_mode_needs_the_allow_list_and_a_live_adapter_and_there_is_none(tmp_path):
     desk, _, _, _ = make(tmp_path, limits=safety.Limits(mode="live_delivery", broker="groww", allowlist=("TCS",)))
     assert rules(desk._findings(req())) == {"allowlist", "live broker"}
