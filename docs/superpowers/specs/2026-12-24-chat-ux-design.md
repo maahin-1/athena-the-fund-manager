@@ -84,7 +84,8 @@ Anything the fast path does not match fully, including any extra clause such as 
 
 **1.2 `screen` filters**
 - New optional arguments: `symbols` (up to 50), `sort` (a numeric screen column), `descending` (default true) and `limit` (1 to 100).
-- The output stays a list of rows, so the CLI, MCP and existing callers keep working.
+- Without `symbols` the output stays a list of rows, so the CLI, MCP and existing callers keep working. With `symbols` it is `{"rows": [...], "not_found": [...]}`: the rows found and the tickers that are not in the warehouse. A call with only `sort` or `limit` is still a plain list.
+- As the chat model sees it, a result that fits is shown whole. One that is too long and was asked for (symbols, sort or limit) is a compact table of the quote columns (plus the sort column): `rows`, `rows_total` (how many there are), `rows_shown` (how many fit) and, when columns were dropped, `columns_left_out` with a note that the `screen` tool has no columns argument, so ask for them with `fundamentals` or `research`. `not_found` is kept.
 - In the chat loop, a screen result longer than `RESULT_CHARS` reaches the model as `{"rows": N, "left_out": "the whole market is too long to show; call screen with symbols, or with sort and limit, or call quote"}`. The model never gets a table cut in the middle.
 
 **1.3 `resolve_symbol(text) -> str | None`**
