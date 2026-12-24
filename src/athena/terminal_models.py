@@ -11,6 +11,7 @@ from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from athena import connections
 from athena.agent import tools
@@ -328,13 +329,31 @@ def custom_save(argv: Sequence[str]) -> int:
     others = [c for c in settings.custom if c.id != conn.id]
     if len(others) >= custom.CONNECTIONS_MAX:
         return _print(fail(_MSG_CUSTOM_COUNT, "delete one first"))
-    kept = tuple(conn if c.id == conn.id else c for c in settings.custom) if len(others) < len(settings.custom) else (*settings.custom, conn)
+    before = next((c for c in settings.custom if c.id == conn.id), None)
+    # A key belongs to the origin it was typed for: a new id starts with none (a leftover is an orphan) and a changed origin loses it.
+    # It is deleted BEFORE the new address is saved, and the save is abandoned when it cannot be.
+    if (before is None or _origin(before.base_url) != _origin(conn.base_url)) and store.custom_key_set(conn.id, KEYS_PATH):
+        try:
+            store.delete_custom_key(conn.id, KEYS_PATH)
+        except ValueError as error:
+            return _store_fault(str(error), "fix or delete the key store")
+        except OSError as error:
+            return _store_fault(f"the old key could not be removed, so nothing was saved: {type(error).__name__}", "check that .athena can be written")
+        tools.reset_secret_cache()
+    kept = tuple(conn if c.id == conn.id else c for c in settings.custom) if before is not None else (*settings.custom, conn)
     try:
         store.save_settings(replace(settings, custom=kept, problem=""), MODELS_PATH)
     except OSError as error:
         return _store_fault(f"the model settings could not be written: {type(error).__name__}", "check that .athena can be written")
     return _print(ok({"id": conn.id, "label": conn.label, "base_url": conn.base_url, "models": list(conn.models),
                       "key": "set" if store.custom_key_set(conn.id, KEYS_PATH) else "not set"}))
+
+
+def _origin(base_url: str) -> tuple[str, str, int]:
+    """(scheme, host, port) with the default port made explicit, for comparing where a key would be sent."""
+    parts = urlsplit(base_url)
+    scheme = parts.scheme.lower()
+    return scheme, (parts.hostname or "").lower(), parts.port or (443 if scheme == "https" else 80)
 
 
 def _id_word(word: str) -> str | None:
@@ -356,13 +375,17 @@ def custom_delete(argv: Sequence[str]) -> int:
     settings = _settings()
     route = f"custom:{conn_id}"
     cleared = [role for role in picks.ROLES if settings.picks.get(role) is not None and settings.picks[role].route == route]
+    try:  # the key first: with it gone nothing can pick it up again, and a failure here changes nothing
+        store.delete_custom_key(conn_id, KEYS_PATH)
+    except ValueError as error:
+        return _store_fault(str(error), "fix or delete the key store")
+    except OSError as error:
+        return _store_fault(f"the key could not be removed, so nothing was changed: {type(error).__name__}", "check that .athena can be written")
+    tools.reset_secret_cache()
     try:
         if any(c.id == conn_id for c in settings.custom) or cleared:
             remaining = {role: pick for role, pick in settings.picks.items() if pick.route != route}
             store.save_settings(replace(settings, custom=tuple(c for c in settings.custom if c.id != conn_id), picks=remaining, problem=""), MODELS_PATH)
-        store.delete_custom_key(conn_id, KEYS_PATH)
-    except ValueError as error:
-        return _store_fault(str(error), "fix or delete the key store")
     except OSError as error:
         return _store_fault(f"the other API could not be removed: {type(error).__name__}", "check that .athena can be written")
     tools.reset_secret_cache()

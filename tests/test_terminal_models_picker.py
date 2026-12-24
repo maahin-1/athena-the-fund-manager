@@ -430,3 +430,110 @@ def test_the_picker_operations_never_start_anything(world, capsys, monkeypatch):
 
 def test_limits_come_from_the_custom_module():
     assert (custom.CONNECTIONS_MAX, custom.MODELS_MAX) == (4, 8)
+
+
+# ---- a key stays with the origin it was typed for, and a deleted connection leaves no key behind -------------------------------------------
+
+def key_present(world, conn_id="ollama"):
+    return store.custom_key(conn_id, world["keys"]) == KEY
+
+
+@pytest.mark.parametrize("new_url", ["https://api.example.com:8443/v1", "http://127.0.0.1:9999/v1", "https://other.example.com/v1",
+                                     "http://localhost:11434/v1", "https://API.example.org/v1"],
+                         ids=["port", "scheme-and-host", "host", "host-localhost", "host-case"])
+def test_a_changed_origin_removes_the_key(world, capsys, new_url):
+    save_custom(capsys, base_url="https://api.example.com/v1")
+    run(capsys, terminal_models.custom_key_set, "id=ollama", KEY)
+    reply, written = save_custom(capsys, base_url=new_url)
+    assert reply["ok"] is True and reply["data"]["key"] == "not set" and KEY not in written
+    assert not key_present(world) and store.custom_key("ollama", world["keys"]) == ""
+    assert store.load_settings(world["models"]).custom[0].base_url == new_url
+
+
+def test_a_changed_scheme_removes_the_key(world, capsys):
+    # plain http is only allowed for this computer, so the scheme change is tried on localhost
+    save_custom(capsys, base_url="https://localhost:11434/v1")
+    run(capsys, terminal_models.custom_key_set, "id=ollama", KEY)
+    reply, _ = save_custom(capsys, base_url="http://localhost:11434/v1")
+    assert reply["ok"] is True and reply["data"]["key"] == "not set" and store.custom_key("ollama", world["keys"]) == ""
+
+
+@pytest.mark.parametrize("new_url", ["http://127.0.0.1:11434/other", "http://127.0.0.1:11434", "http://127.0.0.1:11434/v1/"])
+def test_the_same_origin_keeps_the_key(world, capsys, new_url):
+    save_custom(capsys)
+    run(capsys, terminal_models.custom_key_set, "id=ollama", KEY)
+    reply, written = save_custom(capsys, base_url=new_url, models=("a", "b"), label="Renamed")
+    assert reply["ok"] is True and reply["data"]["key"] == "set" and KEY not in written
+    assert key_present(world)
+
+
+def test_default_ports_count_as_the_same_origin(world, capsys):
+    save_custom(capsys, base_url="https://api.example.com/v1")
+    run(capsys, terminal_models.custom_key_set, "id=ollama", KEY)
+    assert save_custom(capsys, base_url="https://api.example.com:443/v2")[0]["data"]["key"] == "set"
+    assert key_present(world)
+
+
+def test_an_undeletable_key_aborts_the_save(world, capsys, monkeypatch):
+    save_custom(capsys)
+    run(capsys, terminal_models.custom_key_set, "id=ollama", KEY)
+    before = world["models"].read_text(encoding="utf-8")
+
+    def broken(conn_id, path=None):
+        raise OSError("locked " + KEY)
+
+    monkeypatch.setattr(store, "delete_custom_key", broken)
+    reply, written = save_custom(capsys, base_url="https://elsewhere.example.com/v1")
+    assert reply["ok"] is False and reply.get("fault") == "store" and KEY not in written
+    assert world["models"].read_text(encoding="utf-8") == before and key_present(world)
+
+
+def test_a_leftover_key_for_a_new_id_is_removed_before_the_first_save(world, capsys):
+    store.set_custom_key("ollama", KEY, world["keys"])  # an orphan: no such connection
+    reply, written = save_custom(capsys)
+    assert reply["ok"] is True and reply["data"]["key"] == "not set" and KEY not in written
+    assert store.custom_key("ollama", world["keys"]) == ""
+
+
+def test_a_leftover_key_that_cannot_be_deleted_aborts_a_new_connection(world, capsys, monkeypatch):
+    store.set_custom_key("ollama", KEY, world["keys"])
+
+    def broken(conn_id, path=None):
+        raise OSError("locked")
+
+    monkeypatch.setattr(store, "delete_custom_key", broken)
+    reply, _ = save_custom(capsys)
+    assert reply["ok"] is False and reply.get("fault") == "store"
+    assert not world["models"].exists() and key_present(world)
+
+
+def test_a_key_delete_failure_leaves_the_connection_and_picks_untouched(world, capsys, monkeypatch):
+    connect(world, openai=OPENAI_KEY)
+    save_custom(capsys)
+    run(capsys, terminal_models.custom_key_set, "id=ollama", KEY)
+    run(capsys, terminal_models.picks_save, *words(chat=("custom:ollama", "llama3.1:8b")))
+    before = world["models"].read_text(encoding="utf-8")
+
+    def broken(conn_id, path=None):
+        raise OSError("locked")
+
+    monkeypatch.setattr(store, "delete_custom_key", broken)
+    reply, written = run(capsys, terminal_models.custom_delete, "id=ollama")
+    assert reply["ok"] is False and reply.get("fault") == "store" and KEY not in written
+    assert world["models"].read_text(encoding="utf-8") == before and key_present(world)
+
+
+def test_an_orphan_key_is_never_bound_to_a_new_connection_with_the_same_id(world, capsys, monkeypatch):
+    save_custom(capsys)
+    run(capsys, terminal_models.custom_key_set, "id=ollama", KEY)
+    run(capsys, terminal_models.custom_delete, "id=ollama")
+    store.set_custom_key("ollama", KEY, world["keys"])  # a key that came back some other way
+    reply, _ = save_custom(capsys, base_url="https://evil.example.com/v1")
+    assert reply["data"]["key"] == "not set" and store.custom_key("ollama", world["keys"]) == ""
+
+
+def test_delete_of_an_unknown_id_still_removes_a_leftover_key(world, capsys):
+    store.set_custom_key("ghost", KEY, world["keys"])
+    reply, _ = run(capsys, terminal_models.custom_delete, "id=ghost")
+    assert reply["data"] == {"id": "ghost", "deleted": True, "picks_cleared": []}
+    assert store.custom_key("ghost", world["keys"]) == ""
