@@ -22,6 +22,7 @@ OLD_UNTIL = date(2024, 7, 5)  # the old file stops after this day; the new one i
 MIN_GAP = 1.5
 RETRY_WAITS = (30.0, 90.0)
 TIMEOUT = 30
+HOLIDAY_AFTER_DAYS = 30  # a missing file no older than this may only be late, so nothing is kept for the day and it is asked for again
 SOURCE = "bhavcopy"
 SERIES_RANK = {"EQ": 0, "BE": 1, "BZ": 2, "SM": 3, "ST": 4}  # equity series only; bonds and block deals are not price history
 OLD_COLUMNS = {"symbol": "SYMBOL", "series": "SERIES", "open": "OPEN", "high": "HIGH", "low": "LOW", "close": "CLOSE", "volume": "TOTTRDQTY"}
@@ -117,33 +118,55 @@ def _unzip(content: bytes) -> str:
 
 
 class BhavcopyStore:
-    """Each day's file is downloaded once and kept on disk in a short form. A day with no file on either address is kept as an
-    empty file, so a holiday is not asked for twice. A published day never changes."""
+    """Each day's file is downloaded once and kept on disk in a short form. A day more than `HOLIDAY_AFTER_DAYS` old with no file
+    on either address is kept as an empty file, so a holiday is not asked for twice. A published day never changes."""
 
-    def __init__(self, client: ArchiveClient | None = None, directory: Path = CACHE_DIR, fetch: Callable[[str], bytes | None] | None = None):
+    def __init__(
+        self,
+        client: ArchiveClient | None = None,
+        directory: Path = CACHE_DIR,
+        fetch: Callable[[str], bytes | None] | None = None,
+        today: Callable[[], date] = date.today,
+    ):
         self._fetch = fetch or (client or ArchiveClient()).get
         self._directory = directory
+        self._today = today
+
+    def _path(self, day: date) -> Path:
+        return self._directory / f"{day.isoformat()}.csv"
 
     def day(self, day: date, remember_missing: bool = True) -> dict[str, Row] | None:
-        """The day's rows by symbol, or None when the exchange has no file for it (a weekend or holiday). With
-        `remember_missing` False a missing file leaves nothing behind, so a file that was only late is asked for again."""
-        path = self._directory / f"{day.isoformat()}.csv"
+        """The day's rows by symbol, or None when the exchange has no file for it (a weekend or holiday). A missing file
+        leaves nothing behind when `remember_missing` is False, or when the day is no older than `HOLIDAY_AFTER_DAYS`
+        (whatever `remember_missing` says), so a file that was only late is asked for again."""
+        path = self._path(day)
+        recent = (self._today() - day).days <= HOLIDAY_AFTER_DAYS
         if path.exists():
             text = path.read_text(encoding="utf-8")
-            return _read_short(text) if text else None
+            if text:
+                return _read_short(text)
+            if not recent:
+                return None
+            path.unlink()  # an empty file for a recent day is not to be believed, now or once the day is older
         rows: dict[str, Row] | None = None
         for url in urls_for(day):
             content = self._fetch(url)
             if content is not None:
                 rows = parse_bhavcopy(_unzip(content))
                 break
-        if not rows and not remember_missing:
+        if not rows and (recent or not remember_missing):
             return None
         self._directory.mkdir(parents=True, exist_ok=True)
         temporary = path.with_suffix(".part")
         temporary.write_text(_write_short(rows) if rows else "", encoding="utf-8")
         temporary.replace(path)  # a run stopped half way never leaves a day half written
         return rows or None
+
+    def forget_missing(self, day: date) -> None:
+        """Drop the empty file that says `day` has no price file, so it is asked for again. A day with rows is kept."""
+        path = self._path(day)
+        if path.exists() and not path.stat().st_size:
+            path.unlink()
 
 
 def _write_short(rows: dict[str, Row]) -> str:

@@ -131,6 +131,18 @@ def test_the_next_results_date_is_the_announced_meeting_else_last_years_filing_d
     assert with_next_results(held, [date(2026, 11, 3)], today) is held  # a future date already held is kept
 
 
+def test_a_build_after_a_stopped_one_starts_with_what_was_never_built():
+    w = market()
+
+    def stop_after(n):
+        seen = iter(range(n))
+        return lambda: next(seen, None) is None
+
+    build_packets(w, NOW, should_stop=stop_after(1))                        # ACME
+    build_packets(w, NOW + timedelta(hours=1), should_stop=stop_after(2))   # DEAD (skipped), FUND
+    assert w.packet("FUND", TECHNICAL) is not None
+
+
 def test_a_budget_stopped_packet_step_keeps_what_it_built_and_the_rest_of_the_screen():
     w = market()
     build_packets(w, NOW)  # a full build first: the screen holds both stocks

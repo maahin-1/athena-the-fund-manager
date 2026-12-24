@@ -368,6 +368,11 @@ class Warehouse:
             return []
         return [r[0] for r in rows]
 
+    def packet_times(self) -> dict[str, datetime]:
+        """symbol -> when its newest packet was built, for the symbols that have one."""
+        rows = self._con.execute("SELECT symbol, max(built_at) FROM packets GROUP BY symbol").fetchall()
+        return {symbol: built.replace(tzinfo=_UTC) for symbol, built in rows}
+
     def packet_counts(self) -> dict[str, int]:
         return dict(self._con.execute("SELECT kind, count(*) FROM packets GROUP BY kind").fetchall())
 
