@@ -90,6 +90,20 @@ def test_screen_rows_for_equals_the_filtered_screen_rows(path):
         assert cut == [{"symbol": "BETA", "close": 101.0, "no_such_column": None}]
 
 
+def test_screen_rows_for_refuses_a_symbol_that_could_cut_the_query_short(path):
+    with market.Warehouse(path, read_only=True) as warehouse:
+        for bad in ("AC\x00ME", 5, None):
+            with pytest.raises(ValueError, match="NUL"):
+                warehouse.screen_rows_for(["BETA", bad])
+        assert warehouse.screen_rows_for(["O'NEIL"])[0]["symbol"] == "O'NEIL"  # a quote is doubled, not refused
+
+
+def test_screen_rows_for_takes_the_columns_from_a_generator_for_every_row(path):
+    with market.Warehouse(path, read_only=True) as warehouse:
+        got = warehouse.screen_rows_for(["ACME", "BETA", "GAMMA"], (name for name in ("symbol", "close")))
+    assert got == [{"symbol": "ACME", "close": 100.0}, {"symbol": "BETA", "close": 101.0}, {"symbol": "GAMMA", "close": 102.0}]
+
+
 def test_a_quote_mark_in_a_symbol_is_text_not_sql(path):
     with market.Warehouse(path, read_only=True) as warehouse:
         assert [row["symbol"] for row in warehouse.screen_rows_for(["O'NEIL"])] == ["O'NEIL"]

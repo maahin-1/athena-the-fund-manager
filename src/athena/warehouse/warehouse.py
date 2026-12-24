@@ -318,17 +318,20 @@ class Warehouse:
         return [dict(zip(names, row, strict=True)) for row in cursor.fetchall()]
 
     def screen_rows_for(self, symbols: Iterable[str], columns: Iterable[str] | None = None) -> list[dict[str, Any]]:
-        """The screen rows of only these symbols (the ones that exist, in no set order), each as a dict of `columns` (every column of the row when None), in symbol order. The same values `screen_rows` gives for
+        """The screen rows of only these symbols (the ones that exist), each as a dict of `columns` (every column of the row when None), ordered by symbol. The same values `screen_rows` gives for
         those rows, without reading the thousands of others. The symbols go into the query as quoted text, not as parameters: the first parameterised query of a process makes DuckDB
-        load its numpy, pandas and pyarrow support, about a second, which a one-row lookup must not pay."""
+        load its numpy, pandas and pyarrow support, about a second, which a one-row lookup must not pay. A symbol must be text without a NUL (`ValueError` otherwise), so no caller can cut the query short."""
         wanted = list(dict.fromkeys(symbols))
+        if any(not isinstance(symbol, str) or "\x00" in symbol for symbol in wanted):
+            raise ValueError("a symbol must be text without a NUL character")
         if not wanted:
             return []
-        literals = ", ".join("'" + str(symbol).replace("'", "''") + "'" for symbol in wanted)
+        keep = None if columns is None else tuple(columns)  # read once per row below: a generator would leave every row after the first empty
+        literals = ", ".join("'" + symbol.replace("'", "''") + "'" for symbol in wanted)
         cursor = self._con.execute(f"SELECT * FROM screen WHERE symbol IN ({literals}) ORDER BY symbol")
         names = [d[0] for d in cursor.description]
         rows = [dict(zip(names, row, strict=True)) for row in cursor.fetchall()]
-        return rows if columns is None else [{name: row.get(name) for name in columns} for row in rows]  # a column the table lacks (an old database) is None, as `screen_rows` rows give with .get
+        return rows if keep is None else [{name: row.get(name) for name in keep} for row in rows]  # a column the table lacks (an old database) is None, as `screen_rows` rows give with .get
 
     def packet(self, symbol: str, kind: str) -> dict[str, Any] | None:
         """A stored packet with where it came from: {"packet", "flags", "data_as_of", "built_at"}, or None."""
