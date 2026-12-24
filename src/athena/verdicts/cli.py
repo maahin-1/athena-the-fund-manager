@@ -9,12 +9,17 @@ Nothing here is scheduled; run it when you want it. Each run that calls the mode
 from __future__ import annotations
 
 import argparse
+import io
+import json
+import sys
 from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from athena.brokers.audit import redact
 from athena.clock import utc_now
+from athena.contracts import AthenaError
 from athena.disclaimer import VERDICT_NOTICE
 from athena.llm.envfile import DEFAULT_ENV_FILE
 from athena.verdicts.calibration import CALIBRATION_PATH, DEFAULT_EVIDENCE, Calibration
@@ -131,6 +136,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     action.add_argument("--changed", type=int, metavar="N")
     action.add_argument("--list", action="store_true")
     args = parser.parse_args(argv)
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(errors="replace")  # redirected output on Windows is cp1252, which has no rupee sign: a character it cannot write must not fail the run
     if args.calibrate is not None:
         paths = [Path(p) for p in args.calibrate] or [p for p in DEFAULT_LOGS if p.exists()]
         calibration = Calibration.from_logs(paths, None if args.evidence == "all" else DEFAULT_EVIDENCE)
@@ -152,11 +159,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         if symbols:
             print(VERDICT_NOTICE)
         return 0
+    if args.symbol:
+        try:
+            print(describe(live_runner(args.db, council_mode=args.council).make(args.symbol.upper())))
+        except Exception as exc:  # the dashboard shows the last line's reason; an unforeseen error's text is not vetted, so only its type is given
+            reason = redact(str(exc))[:300] if isinstance(exc, AthenaError) else f"unexpected error ({type(exc).__name__})"
+            print(json.dumps({"failed": reason}))
+            return 1
+        return 0
     runner = live_runner(args.db, council_mode=args.council)
     started = utc_now()
-    if args.symbol:
-        print(describe(runner.make(args.symbol.upper())))
-        return 0
     summary = runner.refresh_changed(args.changed, on_progress=print)
     print(write_report(summary, started, utc_now()))
     return 1 if summary["failed"] or summary["stopped"] else 0
