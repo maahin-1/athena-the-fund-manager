@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { POLL_MS } from '../src/chat';
+import { customBody, readCustomConns } from '../src/connections';
 import { ConnectionsView, openRouterUrl } from '../src/panels/connectionsview';
 import { CHECK_NOTICE, SUBSCRIPTION_WARNING } from '../src/settings';
 
@@ -46,7 +47,24 @@ const guide = () => ({
   steps: ['1. Put the settings named below in your local settings file (this page never asks for them).'],
 });
 
+const NOTE = 'Not supported: Athena cannot check that such a tool’s own tools (files, shell, network) are switched off. Use that vendor’s API above instead, or use Athena from that tool through MCP (docs/agents.md).';
+const customRoute = (over: Record<string, unknown> = {}) => ({
+  route: 'custom:ollama',
+  label: 'Ollama on this PC',
+  kind: 'custom',
+  usable: true,
+  state: 'connected',
+  base_url: 'http://127.0.0.1:11434/v1',
+  key: 'not set',
+  private_ok: true,
+  models: [{ model: 'llama3.1:8b', label: 'llama3.1:8b', cost: 'local', family: 'meta', family_name: 'Meta', line: 'Llama' }, { model: 'qwen2.5:14b', label: 'qwen2.5:14b', cost: 'local', family: 'unknown', family_name: 'Unknown', line: 'Unknown' }],
+  ...over,
+});
+const pickerView = (over: Record<string, unknown> = {}) => ({ roles: ['specialist', 'judge', 'chat'], routes: [], picks: { specialist: null, judge: null, chat: null }, custom_tools_note: NOTE, problem: null, ...over });
+
 let conn: Record<string, unknown>;
+let picker: Record<string, unknown>;
+let customAnswer: { status: number; body: unknown };
 let models: Record<string, unknown>;
 let brokers: Record<string, unknown>;
 let oauth: { status: number; body: unknown };
@@ -58,6 +76,8 @@ let opened: ReturnType<typeof vi.spyOn>;
 beforeEach(() => {
   vi.useFakeTimers();
   conn = connections();
+  picker = pickerView();
+  customAnswer = { status: 200, body: {} };
   models = modelsStatus();
   brokers = guide();
   oauth = { status: 200, body: { url: AUTH } };
@@ -78,6 +98,8 @@ beforeEach(() => {
       if (url === '/api/models/check') return respond(method === 'POST' ? 202 : 200, checkAnswer);
       if (url.startsWith('/api/models/keys/')) return method === 'PUT' ? respond(204, null) : respond(200, {});
       if (url === '/api/models/settings') return respond(200, {});
+      if (url === '/api/models/picker') return respond(200, picker);
+      if (url.startsWith('/api/models/custom/')) return method === 'PUT' && url.endsWith('/key') ? respond(204, null) : respond(customAnswer.status, customAnswer.body);
       return respond(404, {});
     }),
   );
@@ -462,5 +484,248 @@ describe('loading', () => {
     expect(seen).toHaveLength(1);
     await view.refresh();
     expect(seen).toHaveLength(2);
+  });
+});
+
+const R_SCHEME = 'A base URL starts with https://, or http://127.0.0.1 or http://localhost for a program on this computer.';
+const R_CRED = 'A base URL cannot hold a user name, password, ?query or #fragment. Put the key in the key field.';
+const R_PRIVATE = 'This address is on a private network. Use this computer (127.0.0.1 or localhost) or a public https address.';
+const R_V6 = 'An IPv6 address cannot be used yet; use a host name.';
+const R_LONG = 'A base URL is at most 200 ASCII characters with no spaces.';
+const R_LABEL = 'A label is 1 to 40 characters with no control characters.';
+const R_MODEL = 'A model id is 1 to 100 letters, digits and . _ : / [ ] -, starting with a letter or digit.';
+const R_COUNT = 'A connection lists 1 to 8 model ids.';
+const R_ID = 'A name is 1 to 24 lowercase letters, digits and -, starting with a letter.';
+const R_CLASH = 'That name belongs to a built-in provider or coding agent.';
+const R_FOUR = 'At most 4 other APIs can be added.';
+
+const fill = (sel: string, value: string): void => {
+  q<HTMLInputElement>(sel).value = value;
+};
+const fillForm = (over: Record<string, string> = {}): void => {
+  const v = { id: 'ollama', label: 'Ollama on this PC', url: 'http://127.0.0.1:11434/v1', models: 'llama3.1:8b, qwen2.5:14b', key: '', ...over };
+  fill('.conn-custom-id', v.id);
+  fill('.conn-custom-label', v.label);
+  fill('.conn-custom-url', v.url);
+  fill('.conn-custom-models', v.models);
+  fill('.conn-custom-key', v.key);
+};
+const customCalls = () => calls.filter((c) => c.url.startsWith('/api/models/custom/'));
+
+describe('other APIs (OpenAI-compatible)', () => {
+  it('custom API form PUTs and clears the key field', async () => {
+    await open();
+    fillForm({ key: 'sk-typed-123' });
+    q<HTMLButtonElement>('.conn-custom-save').click();
+    await settle();
+    expect(customCalls()).toEqual([
+      { method: 'PUT', url: '/api/models/custom/ollama', body: { label: 'Ollama on this PC', base_url: 'http://127.0.0.1:11434/v1', models: ['llama3.1:8b', 'qwen2.5:14b'] } },
+      { method: 'PUT', url: '/api/models/custom/ollama/key', body: { value: 'sk-typed-123' } },
+    ]);
+    expect(q<HTMLInputElement>('.conn-custom-key').value).toBe('');
+    expect(q<HTMLInputElement>('.conn-custom-key').type).toBe('password');
+    expect(document.body.innerHTML).not.toContain('sk-typed-123');
+  });
+
+  it('a refused save sends no key, clears the field and shows the server text', async () => {
+    customAnswer = { status: 400, body: { error: 'That name belongs to a built-in provider or coding agent.' } };
+    await open();
+    fillForm({ key: 'sk-typed-456' });
+    q<HTMLButtonElement>('.conn-custom-save').click();
+    await settle();
+    expect(customCalls().map((c) => `${c.method} ${c.url}`)).toEqual(['PUT /api/models/custom/ollama']);
+    expect(q<HTMLInputElement>('.conn-custom-key').value).toBe('');
+    expect(q('.conn-custom-problem').textContent).toBe('That name belongs to a built-in provider or coding agent.');
+    expect(document.body.innerHTML).not.toContain('sk-typed-456');
+  });
+
+  it('a saved key goes to its own route from the row and is cleared', async () => {
+    picker = pickerView({ routes: [customRoute()] });
+    await open();
+    const input = q<HTMLInputElement>('.conn-custom-row[data-custom="ollama"] .conn-custom-key-input');
+    input.value = 'sk-row-789';
+    q<HTMLButtonElement>('.conn-custom-row[data-custom="ollama"] .conn-custom-key-set').click();
+    await settle();
+    expect(customCalls()).toEqual([{ method: 'PUT', url: '/api/models/custom/ollama/key', body: { value: 'sk-row-789' } }]);
+    expect(q<HTMLInputElement>('.conn-custom-row[data-custom="ollama"] .conn-custom-key-input').value).toBe('');
+    expect(q('.conn-custom-row[data-custom="ollama"] .conn-custom-key-delete')).toBeNull(); // no key to delete yet
+    picker = pickerView({ routes: [customRoute({ key: 'set' })] });
+    await view!.refresh();
+    q<HTMLButtonElement>('.conn-custom-row[data-custom="ollama"] .conn-custom-key-delete').click();
+    await settle();
+    expect(customCalls().at(-1)).toEqual({ method: 'DELETE', url: '/api/models/custom/ollama/key', body: null });
+  });
+
+  it('key never filled from server data', async () => {
+    picker = pickerView({ routes: [customRoute({ key: 'sk-PLANTED', token: 'sk-PLANTED', value: 'sk-PLANTED', api_key: 'sk-PLANTED' }), customRoute({ route: 'custom:other', label: 'Other', key: 'set' })] });
+    await open();
+    const rows = [...document.querySelectorAll('.conn-custom-row')];
+    expect(rows).toHaveLength(2);
+    expect(rows[0]!.textContent).toContain('key not set'); // anything but exactly "set" reads as not set
+    expect(rows[1]!.textContent).toContain('key set');
+    const inputs = [...document.querySelectorAll<HTMLInputElement>('.conn-custom-key, .conn-custom-key-input')];
+    expect(inputs.length).toBe(3);
+    for (const input of inputs) {
+      expect(input.type).toBe('password');
+      expect(input.value).toBe('');
+      expect(input.getAttribute('value')).toBeNull();
+    }
+    expect(document.body.innerHTML).not.toContain('PLANTED');
+    expect(readCustomConns(picker)[0]).toEqual({ id: 'ollama', label: 'Ollama on this PC', baseUrl: 'http://127.0.0.1:11434/v1', models: ['llama3.1:8b', 'qwen2.5:14b'], key: 'not set' });
+  });
+
+  it('readCustomConns takes only well-formed custom rows', () => {
+    expect(readCustomConns(null)).toEqual([]);
+    expect(readCustomConns({ routes: 'x' })).toEqual([]);
+    const view = { routes: [{ route: 'openrouter', kind: 'api', models: [] }, { route: 'custom:', kind: 'custom' }, { route: 'custom:ok', kind: 'custom', label: 'Ok', base_url: 'https://api.example.com/v1', key: 'set', models: [{ model: 'm1' }, { model: 5 }, 'x'] }, { route: 'custom:nourl', kind: 'custom', label: 'No URL' }] };
+    expect(readCustomConns(view)).toEqual([{ id: 'ok', label: 'Ok', baseUrl: 'https://api.example.com/v1', models: ['m1'], key: 'set' }]);
+  });
+
+  it('other coding tools row shows reason, no input for a program', async () => {
+    await open();
+    const box = q('.conn-tools');
+    expect(box.textContent).toContain('Other coding tools (Codex, opencode, any command-line tool)');
+    expect(box.textContent).toContain(NOTE);
+    expect(box.textContent).toContain('docs/agents.md');
+    expect(box.querySelector('input, textarea, select, button, a')).toBeNull(); // nothing to type a program, path or flag into
+  });
+
+  it('the coding tools row explains the rule even when the server sent no note, and draws a note as text', async () => {
+    picker = { routes: [] };
+    await open();
+    expect(q('.conn-tools').textContent).toContain('Not supported');
+    expect(q('.conn-tools').textContent).toContain('docs/agents.md');
+    view?.dispose();
+    document.body.replaceChildren();
+    picker = pickerView({ custom_tools_note: '<b>x</b><img src=x onerror=alert(1)>' });
+    await open();
+    expect(q('.conn-tools').textContent).toContain('<b>x</b><img src=x onerror=alert(1)>');
+    expect(document.querySelector('.conn-tools b, .conn-tools img')).toBeNull();
+  });
+
+  it('delete asks the server and repaints', async () => {
+    picker = pickerView({ routes: [customRoute()] });
+    await open();
+    expect(q('.conn-custom-row[data-custom="ollama"]').textContent).toContain('http://127.0.0.1:11434/v1');
+    expect(q('.conn-custom-row[data-custom="ollama"]').textContent).toContain('llama3.1:8b, qwen2.5:14b');
+    const before = gets('/api/models/picker');
+    picker = pickerView({ routes: [] }); // the server no longer lists it
+    q<HTMLButtonElement>('.conn-custom-row[data-custom="ollama"] .conn-custom-delete').click();
+    await settle();
+    expect(customCalls()).toEqual([{ method: 'DELETE', url: '/api/models/custom/ollama', body: null }]);
+    expect(gets('/api/models/picker')).toBeGreaterThan(before);
+    expect(q('.conn-custom-row')).toBeNull();
+  });
+
+  it('a refused delete shows the server text and keeps the row', async () => {
+    picker = pickerView({ routes: [customRoute()] });
+    customAnswer = { status: 500, body: { error: 'the settings file could not be written' } };
+    await open();
+    q<HTMLButtonElement>('.conn-custom-row[data-custom="ollama"] .conn-custom-delete').click();
+    await settle();
+    expect(q('.conn-custom-problem').textContent).toBe('the settings file could not be written');
+    expect(q('.conn-custom-row[data-custom="ollama"]')).not.toBeNull();
+  });
+
+  it('Edit puts a saved connection in the form without a key and keeps its name fixed', async () => {
+    picker = pickerView({ routes: [customRoute({ key: 'set' })] });
+    await open();
+    q<HTMLButtonElement>('.conn-custom-row[data-custom="ollama"] .conn-custom-edit').click();
+    expect(q<HTMLInputElement>('.conn-custom-id').value).toBe('ollama');
+    expect(q<HTMLInputElement>('.conn-custom-id').disabled).toBe(true);
+    expect(q<HTMLInputElement>('.conn-custom-url').value).toBe('http://127.0.0.1:11434/v1');
+    expect(q<HTMLInputElement>('.conn-custom-models').value).toBe('llama3.1:8b, qwen2.5:14b');
+    expect(q<HTMLInputElement>('.conn-custom-key').value).toBe('');
+  });
+
+  it('a form the page can refuse sends nothing', async () => {
+    await open();
+    fillForm({ url: 'http://example.com/v1', key: 'sk-never-sent' });
+    q<HTMLButtonElement>('.conn-custom-save').click();
+    await settle();
+    expect(customCalls()).toEqual([]);
+    expect(q('.conn-custom-problem').textContent).toBe(R_SCHEME);
+    expect(q<HTMLInputElement>('.conn-custom-key').value).toBe('');
+    fillForm({ id: 'openai' });
+    q<HTMLButtonElement>('.conn-custom-save').click();
+    await settle();
+    expect(q('.conn-custom-problem').textContent).toBe(R_CLASH);
+    expect(customCalls()).toEqual([]);
+  });
+
+  it('a fifth connection is refused locally', async () => {
+    picker = pickerView({ routes: ['a', 'b', 'c', 'd'].map((id) => customRoute({ route: `custom:${id}`, label: id })) });
+    await open();
+    fillForm({ id: 'fifth' });
+    q<HTMLButtonElement>('.conn-custom-save').click();
+    await settle();
+    expect(q('.conn-custom-problem').textContent).toBe(R_FOUR);
+    expect(customCalls()).toEqual([]);
+  });
+
+  it('local refusal for http non-local url matches section 6 text', () => {
+    const body = (url: string, label = 'L', models = 'm1') => customBody(label, url, models);
+    const refused: [string, string][] = [
+      ['http://example.com/v1', R_SCHEME],
+      ['ftp://example.com', R_SCHEME],
+      ['example.com/v1', R_SCHEME],
+      ['http://127.0.0.2/v1', R_PRIVATE],
+      ['https://u:p@example.com/v1', R_CRED],
+      ['https://example.com/v1?x=1', R_CRED],
+      ['https://example.com/v1#frag', R_CRED],
+      ['http://[::1]:11434/v1', R_V6],
+      ['https://[2001:db8::1]/v1', R_V6],
+      ['https://10.0.0.1/v1', R_PRIVATE],
+      ['https://192.168.1.1/v1', R_PRIVATE],
+      ['https://172.16.0.1/v1', R_PRIVATE],
+      ['https://169.254.169.254/v1', R_PRIVATE],
+      ['https://0.0.0.0/v1', R_PRIVATE],
+      ['http://10.0.0.1/v1', R_PRIVATE],
+      ['https://printer.local/v1', R_PRIVATE],
+      ['https://a.internal/v1', R_PRIVATE],
+      ['https://a.lan/v1', R_PRIVATE],
+      ['https://x.home.arpa/v1', R_PRIVATE],
+      ['https://x.intranet/v1', R_PRIVATE],
+      ['https://x.localhost/v1', R_PRIVATE],
+      [`https://example.com/${'a'.repeat(200)}`, R_LONG],
+      ['https://exa mple.com/v1', R_LONG],
+      ['https://exämple.com/v1', R_LONG],
+      ['', R_LONG],
+    ];
+    for (const [url, text] of refused) expect(body(url), url).toBe(text);
+    // the text never repeats what was typed
+    for (const [url, text] of refused) if (url.length > 8) expect(text, url).not.toContain(url);
+    const ok = ['https://api.example.com/v1', 'http://127.0.0.1:11434/v1', 'http://localhost:1234/v1', 'https://api.example.com:8443/v1/'];
+    for (const url of ok) expect(body(url), url).toEqual({ label: 'L', base_url: url, models: ['m1'] });
+    expect(customBody('  Padded  ', ' https://api.example.com/v1 ', ' a , b ,, c ')).toEqual({ label: 'Padded', base_url: 'https://api.example.com/v1', models: ['a', 'b', 'c'] });
+  });
+
+  it('label and model id refusals use the section 6 text', () => {
+    const u = 'https://api.example.com/v1';
+    expect(customBody('', u, 'm')).toBe(R_LABEL);
+    expect(customBody('x'.repeat(41), u, 'm')).toBe(R_LABEL);
+    expect(customBody('bad\u0007label', u, 'm')).toBe(R_LABEL);
+    expect(customBody('x'.repeat(40), u, 'm')).not.toBe(R_LABEL);
+    expect(customBody('L', u, '')).toBe(R_COUNT);
+    expect(customBody('L', u, ' , ')).toBe(R_COUNT);
+    expect(customBody('L', u, 'a,b,c,d,e,f,g,h,i')).toBe(R_COUNT);
+    expect(customBody('L', u, 'a,b,c,d,e,f,g,h')).not.toBe(R_COUNT);
+    expect(customBody('L', u, 'a b')).toBe(R_MODEL);
+    expect(customBody('L', u, '-bad')).toBe(R_MODEL);
+    expect(customBody('L', u, 'x'.repeat(101))).toBe(R_MODEL);
+    expect(customBody('L', u, 'x'.repeat(100))).toEqual({ label: 'L', base_url: u, models: ['x'.repeat(100)] });
+    expect(customBody('L', u, 'llama3.1:8b, org/model[v2]')).toEqual({ label: 'L', base_url: u, models: ['llama3.1:8b', 'org/model[v2]'] });
+    expect([R_ID].length).toBe(1); // the name text is shown by the form (see the form tests)
+  });
+
+  it('a bad name is refused with the section 6 text', async () => {
+    await open();
+    for (const id of ['A', 'a_b', '-a', 'a'.repeat(25), '']) {
+      fillForm({ id });
+      q<HTMLButtonElement>('.conn-custom-save').click();
+      await settle();
+      expect(q('.conn-custom-problem').textContent, id).toBe(R_ID);
+    }
+    expect(customCalls()).toEqual([]);
   });
 });
