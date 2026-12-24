@@ -16,7 +16,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from athena.llm.agent_client import AGENTS, MODEL_ID, AgentClient, Runner, agent_version, run_process, self_check
+from athena.llm.acks import ACKS_PATH
+from athena.llm.agent_client import (
+    AGENTS,
+    MODEL_ID,
+    PROBE_RESULTS,
+    AgentClient,
+    Runner,
+    agent_version,
+    profile_digest,
+    run_process,
+    self_check,
+)
 from athena.llm.envfile import DEFAULT_ENV_FILE, PROJECT_ROOT, read_setting
 
 if TYPE_CHECKING:  # `custom` imports this module (for PROVIDER_NAMES), so it is imported inside the functions that need it
@@ -341,11 +352,31 @@ def _load_checks(path: Path) -> dict[str, Any]:
         return {}
 
 
-def record_check(name: str, executable: str, version: str, path: Path = CHECKS_PATH) -> None:
-    """Note that the agent at ``executable``, at this ``version``, passed ``self_check``."""
+def record_check(name: str, executable: str, version: str, path: Path = CHECKS_PATH, *, profile: str) -> None:
+    """Note that the agent at ``executable``, at this ``version`` and with this ``profile`` (``profile_digest``), passed
+    ``self_check``. A new record replaces the whole earlier one, a sandbox probe included."""
     path = Path(path)
-    record = {"path": os.path.realpath(executable), "version": version, "checked_at": datetime.now(timezone.utc).isoformat()}
+    record = {"path": os.path.realpath(executable), "version": version, "profile": profile,
+              "checked_at": datetime.now(timezone.utc).isoformat()}
     _write_object(path, {**_load_checks(path), name: record})
+
+
+MSG_NO_CHECK = "no passed check is on record for that agent, so no probe was stored"
+MSG_BAD_PROBE = "a probe holds a result and a time, each as text"
+
+
+def record_probe(name: str, probe: dict[str, str], path: Path = CHECKS_PATH) -> None:
+    """Keep the result of a sandbox probe (``sandbox_probe``) in the agent's check record. It is information only:
+    ``check_passed`` does not read it. Raises ``ValueError``, with a fixed text and writing nothing, when the agent has
+    no check on record or the probe is not ``{"result": <one of PROBE_RESULTS>, "at": <text>}``."""
+    path = Path(path)
+    if not (isinstance(probe, dict) and probe.get("result") in PROBE_RESULTS and isinstance(probe.get("at"), str)):
+        raise ValueError(MSG_BAD_PROBE)
+    checks = _load_checks(path)
+    record = checks.get(name)
+    if not isinstance(record, dict):
+        raise ValueError(MSG_NO_CHECK)
+    _write_object(path, {**checks, name: {**record, "probe": {"result": probe["result"], "at": probe["at"]}}})
 
 
 def forget_check(name: str, path: Path = CHECKS_PATH) -> None:
@@ -356,18 +387,26 @@ def forget_check(name: str, path: Path = CHECKS_PATH) -> None:
 
 
 def check_passed(name: str, executable: str, path: Path = CHECKS_PATH, runner: Runner = run_process) -> bool:
-    """Whether a passed check is on record for this agent, this executable and the version it reports now. The agent is
-    started (for ``--version``) only when the name and the executable already match."""
+    """Whether a passed check is on record for this agent, this executable, the profile in code now and the version it
+    reports now. A record with no profile, or another one, does not pass: a change to the flags needs a new check. The
+    agent is started (for ``--version``) only when the name, the executable and the profile already match."""
     record = _load_checks(Path(path)).get(name)
     if not isinstance(record, dict) or record.get("path") != os.path.realpath(executable):
+        return False
+    try:
+        profile = profile_digest(name)
+    except ValueError:  # a record of an agent that no longer exists
+        return False
+    if record.get("profile") != profile:
         return False
     version = agent_version(name, executable, runner)
     return bool(version) and record.get("version") == version
 
 
-def run_check(name: str, executable: str, path: Path = CHECKS_PATH, runner: Runner = run_process) -> tuple[bool, str, str]:
+def run_check(name: str, executable: str, path: Path = CHECKS_PATH, runner: Runner = run_process,
+              acks_path: Path = ACKS_PATH) -> tuple[bool, str, str]:
     """``self_check`` the agent and record the outcome: ``(passed, reason, version)``. A failed check removes an earlier
-    pass.
+    pass. ``acks_path`` is where a contained agent's acknowledgement is kept.
 
     This sends one prompt to the agent.
     """
@@ -375,9 +414,9 @@ def run_check(name: str, executable: str, path: Path = CHECKS_PATH, runner: Runn
     if not version:
         passed, reason = False, f"{name}: the command did not answer --version, so no prompt was sent"
     else:
-        passed, reason = self_check(AgentClient(name, path=executable, runner=runner))
+        passed, reason = self_check(AgentClient(name, path=executable, runner=runner), acks_path)
     if passed:
-        record_check(name, executable, version, path)
+        record_check(name, executable, version, path, profile=profile_digest(name))
     else:
         forget_check(name, path)
     return passed, reason, version

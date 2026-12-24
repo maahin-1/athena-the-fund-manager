@@ -14,7 +14,7 @@ from athena.contracts import AllSourcesFailed, AthenaError
 from athena.llm import envelope
 from athena.llm import router as routing
 from athena.llm import store
-from athena.llm.agent_client import AgentClient, RunResult
+from athena.llm.agent_client import AgentClient, RunResult, profile_digest
 from athena.llm.budget import BudgetExceeded, Meter, MeteredLLM
 from athena.llm.cache import CachedLLM, ReplyCache
 from athena.llm.cache import key as cache_key
@@ -81,7 +81,7 @@ def unchecked(monkeypatch, tmp_path):
 
 @pytest.fixture
 def installed(unchecked, paths):
-    store.record_check("claude-code", str(unchecked), VERSION, paths["checks_path"])
+    store.record_check("claude-code", str(unchecked), VERSION, paths["checks_path"], profile=profile_digest("claude-code"))
     return unchecked
 
 
@@ -155,7 +155,7 @@ def test_a_switched_off_provider_makes_its_pick_unusable(build):
 @pytest.mark.parametrize("agent,checked", [("claude-code", False), (None, True)], ids=["no-passed-check", "not-chosen"])
 def test_claude_code_pick_needs_passed_check(build, unchecked, paths, agent, checked):
     if checked:
-        store.record_check("claude-code", str(unchecked), VERSION, paths["checks_path"])
+        store.record_check("claude-code", str(unchecked), VERSION, paths["checks_path"], profile=profile_digest("claude-code"))
     kept = {"claude-code": True}
 
     ignored = build({"specialist": Pick("claude-code", "sonnet", True)}, agent=agent, enabled=kept).client_for("specialist")
