@@ -34,7 +34,7 @@ class Trade:
     entry_price: float
     exit_price: float
     net_return: float  # after costs on both sides
-    reason: str  # "signal", "stop", "trailing_stop", "target" or "time"
+    reason: str  # "signal", "stop", "trailing_stop", "target", "time" or "end_of_window" (still open at the last close)
 
 
 @dataclass(frozen=True)
@@ -151,8 +151,9 @@ def run_backtest(
     bought = config.initial_cash / (first.open * (1 + cost))
     benchmark = [bought * c.close for c in candles[first_index:]]
     benchmark[-1] = bought * candles[-1].close * (1 - cost)  # liquidated at the end, so costs match the strategy's
-    if shares > 0:
-        equity[-1] = cash + shares * candles[-1].close * (1 - cost)
+    if shares > 0:  # sold at the last close with the exit cost, and listed, so the trades add up to the total return
+        close_position(candles[-1].close, candles[-1].day, "end_of_window")
+        equity[-1] = cash
     return BacktestResult(
         rule.name, config, tuple(c.day for c in candles[first_index:]), tuple(equity), tuple(in_market),
         tuple(trades), tuple(benchmark),

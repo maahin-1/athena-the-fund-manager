@@ -58,7 +58,16 @@ def test_an_open_position_is_liquidated_at_the_end_with_the_exit_cost():
     candles = candles_from_bars(climbing())
     shares = 100.0 / (candles[21].open * 1.005)
     assert result.equity[-1] == pytest.approx(shares * candles[-1].close * 0.995)
-    assert result.trades == ()  # still open: only closed trades are listed
+    assert [t.reason for t in result.trades] == ["end_of_window"]  # listed as a trade, at the same exit cost
+
+
+def test_the_position_open_at_the_end_is_recorded_as_a_trade():
+    result = run_backtest(climbing(), ALWAYS_IN, Config(warmup_bars=20, window_bars=60, stop_atr_multiple=None, cost_bps_per_side=50.0))
+    candles = candles_from_bars(climbing())
+    (trade,) = result.trades
+    assert (trade.reason, trade.exit_day, trade.exit_price) == ("end_of_window", candles[-1].day, candles[-1].close)
+    assert result.equity[-1] == pytest.approx(100.0 * (1 + trade.net_return))
+    assert result.in_market[-1] is True
 
 
 def test_a_protective_stop_fills_at_the_stop_price_when_the_day_trades_through_it():
@@ -194,7 +203,8 @@ def test_no_fill_no_benchmark_and_no_equity_point_before_the_start_index():
         assert len(result.equity) == len(result.in_market) == len(result.benchmark) == len(candles) - start
         assert all(trade.entry_day > candles[start].day and trade.exit_day > candles[start].day for trade in result.trades)
     held = run_backtest(bars, ALWAYS_IN, SMALL, start_index=start)
-    assert held.in_market[0] is False and held.trades == () and held.equity[0] == 100.0  # decided at the close of the first day
+    assert held.in_market[0] is False and held.equity[0] == 100.0  # decided at the close of the first day
+    assert [(t.entry_day, t.reason) for t in held.trades] == [(candles[start + 1].day, "end_of_window")]
     assert run_backtest(bars, NEVER, SMALL, start_index=start).benchmark[-1] == pytest.approx(100.0 * candles[-1].close / candles[start].open)
 
 
@@ -215,7 +225,9 @@ def test_a_start_index_inside_the_warm_up_or_past_the_last_bar_but_one_is_refuse
         run_backtest(bars, IN_OUT, SMALL, start_index=19)
     with pytest.raises(InsufficientData, match="start index 59 .*60 bars"):
         run_backtest(bars, IN_OUT, SMALL, start_index=59)
-    assert len(run_backtest(bars, IN_OUT, SMALL, start_index=58).days) == 2  # the last bar but one is the latest that can still trade
+    latest = run_backtest(bars, IN_OUT, SMALL, start_index=58)  # the last bar but one is the latest that can still trade
+    (only,) = latest.trades  # bought at the last bar's open and still held at its close
+    assert len(latest.days) == 2 and (only.entry_day, only.exit_day, only.reason) == (latest.days[-1], latest.days[-1], "end_of_window")
 
 
 def test_a_later_bar_never_changes_an_earlier_decision_whatever_the_start_index():

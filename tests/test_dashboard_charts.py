@@ -87,10 +87,12 @@ def test_equity_chart_draws_both_curves_and_marks_each_trade_on_the_strategy_cur
     traces = traces_by_name(equity_chart(result, "SBIN trend"))
     assert list(traces) == ["Strategy", "Buy and hold", "Entry", "Exit"]
     assert list(traces["Strategy"].y) == list(result.equity) and list(traces["Buy and hold"].y) == list(result.benchmark)
-    trade = result.trades[0]
+    closed, still_open = result.trades  # the position open at the end is a trade too, so it is marked
+    assert still_open.reason == "end_of_window" and still_open.exit_day == result.days[-1]
     level = dict(zip(result.days, result.equity))
-    assert list(traces["Entry"].x) == [trade.entry_day] and list(traces["Entry"].y) == [level[trade.entry_day]]
-    assert list(traces["Exit"].x) == [trade.exit_day] and list(traces["Exit"].y) == [level[trade.exit_day]]
+    entries, exits = [closed.entry_day, still_open.entry_day], [closed.exit_day, still_open.exit_day]
+    assert list(traces["Entry"].x) == entries and list(traces["Entry"].y) == [level[day] for day in entries]
+    assert list(traces["Exit"].x) == exits and list(traces["Exit"].y) == [level[day] for day in exits]
 
 
 def test_equity_chart_for_a_rule_that_never_trades_has_empty_marker_traces():

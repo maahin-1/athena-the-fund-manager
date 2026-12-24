@@ -114,7 +114,8 @@ def test_bars_the_checked_layer_adjusted_for_a_recorded_bonus_replay_like_the_tr
     runs = run_rules(checked("SBIN"), ["trend", "persona"], market.riskfree, market.index)
     for adjusted, real in zip(runs, true):
         assert adjusted.summary.benchmark_total_return == pytest.approx(real.summary.benchmark_total_return)
-    assert runs[0].result.trades == () and all(run.blinded_identical for run in runs)
+    assert [t.reason for t in runs[0].result.trades] == ["end_of_window"]  # the bonus stopped nothing out: held to the end
+    assert all(run.blinded_identical for run in runs)
 
 
 def test_the_report_prints_the_worlds_price_notes_on_the_lines_before_the_blinding_check():
