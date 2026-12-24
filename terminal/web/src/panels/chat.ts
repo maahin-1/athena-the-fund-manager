@@ -1,4 +1,4 @@
-import { badgeText, CHAT_FOOTER, DEFAULT_WIDE_PX, FIRST_POLL_MS, FIRST_POLL_WINDOW_MS, liveCardId, messageToSend, MESSAGE_MAX, noticeFor, POLL_MS, readHistory, readJob, stepText, STRIP_PX, type ChatCard, type ChatEntry, type JobStatus, type ModelBadge } from '../chat';
+import { badgeText, CHAT_FOOTER, DEFAULT_WIDE_PX, FIRST_POLL_MS, FIRST_POLL_WINDOW_MS, liveCardId, LOST_CONTACT, MAX_POLL_FAILURES, messageToSend, MESSAGE_MAX, noticeFor, POLL_MS, readHistory, RETRY_POLL_MS, readJob, stepText, STRIP_PX, type ChatCard, type ChatEntry, type JobStatus, type ModelBadge } from '../chat';
 import { readConnections, type ConnectionsData } from '../connections';
 import { HELP_TEXT, renderHelp } from '../helptext';
 import { el, Panel, type AppContext } from './base';
@@ -46,6 +46,8 @@ export class ChatPanel extends Panel {
   private nextRead: NextRead = 'pending';
   private answered: { route: 'model' | 'fast'; model: ModelBadge | null } | null = null; // how the last answer was made
   private timer: ReturnType<typeof setTimeout> | null = null;
+  private pollFailures = 0; // polls of the running turn that failed or could not be read, in a row
+  private lost = false; // too many failed polls in a row: the page stopped asking and says so
   private turnStart = 0; // when the running turn began (ms); polls are quicker in its first seconds
   private readonly head = el('div', 'chat-head');
   private readonly badgeButton = el('button', 'chat-badge');
@@ -209,15 +211,30 @@ export class ChatPanel extends Panel {
       const r = await fetch('/api/chat/job');
       if (r.ok) status = readJob(await readBody(r));
     } catch {
-      /* the next poll, or the next message, tells */
+      /* counted below */
     }
     if (this.disposed) return;
     if (status) this.takeJob(status);
+    else this.pollFailed();
+  }
+
+  /** A poll failed or its answer could not be read. While a turn is known to run, ask again after a growing wait; after MAX_POLL_FAILURES in a row stop and say so. */
+  private pollFailed(): void {
+    if (!this.running) return; // no turn known to run: there is nothing to keep asking about
+    this.pollFailures += 1;
+    if (this.pollFailures >= MAX_POLL_FAILURES) {
+      this.lost = true;
+      this.paint();
+      return;
+    }
+    this.schedule(RETRY_POLL_MS[Math.min(this.pollFailures, RETRY_POLL_MS.length) - 1]);
   }
 
   /** The newest word on the running turn. A turn that is running is polled again; one that has ended reloads the history that holds its reply. */
   private takeJob(status: JobStatus): void {
     const was = this.running;
+    this.pollFailures = 0;
+    this.lost = false;
     this.job = status;
     if (status.state === 'done') {
       if (status.route === 'fast') this.answered = { route: 'fast', model: null };
@@ -236,13 +253,14 @@ export class ChatPanel extends Panel {
     await this.loadHistory();
   }
 
-  private schedule(): void {
-    if (this.disposed || this.timer) return;
+  /** The next poll, after `wait` ms (the usual wait when none is given). Only one timer ever waits. */
+  private schedule(wait?: number): void {
+    if (this.disposed || this.lost || this.timer) return;
     const early = Date.now() - this.turnStart < FIRST_POLL_WINDOW_MS;
     this.timer = setTimeout(() => {
       this.timer = null;
       void this.loadJob();
-    }, early ? FIRST_POLL_MS : POLL_MS);
+    }, wait ?? (early ? FIRST_POLL_MS : POLL_MS));
   }
 
   /** Post one message. Enter sends; an empty or too long message is not sent. */
@@ -321,7 +339,7 @@ export class ChatPanel extends Panel {
 
   /** The short name in the strip: the model line, or what stands in for one. */
   private lineLabel(): string {
-    if (this.running && this.nextRead === 'ok') return this.next?.line ?? 'no model'; // the model that will answer, not how the last answer was made
+    if (this.running) return this.nextRead === 'ok' ? this.next?.line ?? 'no model' : ''; // the model that will answer, never how the last answer was made; unknown, the strip says just "working"
     if (this.answered) return this.answered.route === 'fast' ? 'answered directly' : this.answered.model?.line ?? 'no model';
     if (this.nextRead === 'ok') return this.next?.line ?? 'no model';
     return 'model unknown';
@@ -362,13 +380,15 @@ export class ChatPanel extends Panel {
     const model = el('span', 'chat-strip-model');
     const stripDot = el('span', `chat-badge-dot${this.badgeOk() ? ' ok' : ''}`);
     stripDot.setAttribute('aria-hidden', 'true');
-    model.append(stripDot, el('span', 'chat-strip-line', this.lineLabel()));
+    const line = this.lineLabel();
+    model.append(stripDot);
+    if (line) model.append(el('span', 'chat-strip-line', line));
     this.strip.replaceChildren(model); // the model line and the working state, nothing else
     if (this.running) this.strip.append(el('span', 'chat-strip-v chat-strip-working', 'working'));
     this.working.hidden = !this.running;
     this.working.textContent = this.running ? (this.job ? stepText(this.job) : 'working') : '';
-    this.status.classList.toggle('pf-bad', this.problem !== '' || this.notes.length > 0);
-    this.status.textContent = [this.problem, ...this.notes].filter(Boolean).join(' · ');
+    this.status.classList.toggle('pf-bad', this.problem !== '' || this.notes.length > 0 || this.lost);
+    this.status.textContent = [this.problem, ...this.notes, this.lost ? LOST_CONTACT : ''].filter(Boolean).join(' · ');
     this.paintClearAsk();
     this.paintLog();
   }

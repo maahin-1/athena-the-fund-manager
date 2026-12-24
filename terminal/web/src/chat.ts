@@ -6,6 +6,11 @@ export const POLL_MS = 1500;
 /** The chat panel asks for the running turn this often during the first FIRST_POLL_WINDOW_MS of it (a quick answer shows sooner), then every POLL_MS. */
 export const FIRST_POLL_MS = 400;
 export const FIRST_POLL_WINDOW_MS = 4000;
+/** After a poll of a running turn fails or cannot be read, the next one waits these long (the first, the second, then the last every time). */
+export const RETRY_POLL_MS: readonly number[] = [1500, 3000, 5000];
+/** This many failed polls in a row and the page stops asking and says so. */
+export const MAX_POLL_FAILURES = 12;
+export const LOST_CONTACT = 'lost contact with the dashboard; reload the page';
 /** The most steps one message gets (the Python loop's `MAX_STEPS`). */
 export const MAX_STEPS = 8;
 /** The longest message the server takes (characters). */

@@ -47,6 +47,9 @@ const server = {
   job: { ...idle } as Record<string, unknown>,
   post: { status: 202, body: { job: 2 } } as { status: number; body: unknown },
   connections: { status: 200, body: connectionsBody(null) as unknown } as { status: number; body: unknown },
+  jobFails: 0, // the next this many job reads throw (a network failure) before the job is answered again
+  jobGarbage: false, // the job read answers 200 with a body this page cannot read
+  connectionsHang: false, // /api/connections never answers
 };
 let calls: { method: string; url: string; body: unknown }[] = [];
 
@@ -56,6 +59,9 @@ beforeEach(() => {
   server.job = { ...idle };
   server.post = { status: 202, body: { job: 2 } };
   server.connections = { status: 200, body: connectionsBody(null) };
+  server.jobFails = 0;
+  server.jobGarbage = false;
+  server.connectionsHang = false;
   calls = [];
   vi.stubGlobal(
     'fetch',
@@ -63,9 +69,18 @@ beforeEach(() => {
       const method = init?.method ?? 'GET';
       calls.push({ method, url, body: init?.body ? JSON.parse(String(init.body)) : null });
       if (url === '/api/chat/history') return respond(200, method === 'DELETE' ? { deleted: 1 } : server.history);
-      if (url === '/api/chat/job') return respond(200, server.job);
+      if (url === '/api/chat/job') {
+        if (server.jobFails > 0) {
+          server.jobFails -= 1;
+          throw new TypeError('network down');
+        }
+        return server.jobGarbage ? respond(200, { nonsense: true }) : respond(200, server.job);
+      }
       if (url === '/api/chat' || url === '/api/chat/confirm') return respond(server.post.status, server.post.body);
-      if (url === '/api/connections') return respond(server.connections.status, server.connections.body);
+      if (url === '/api/connections') {
+        if (server.connectionsHang) return new Promise<Response>(() => {});
+        return respond(server.connections.status, server.connections.body);
+      }
       return respond(404, {});
     }),
   );
@@ -505,5 +520,192 @@ describe('the model badge, tabs and strip', () => {
     expect(foot.textContent).toContain(CHAT_FOOTER); // the footer line stays
     tab(p, 'chat').click();
     expect(q<HTMLButtonElement>(p, '.chat-clear-btn').hidden).toBe(false);
+  });
+});
+
+const LOST = 'lost contact with the dashboard; reload the page';
+const jobs = (): number => calls.filter((c) => c.url === '/api/chat/job').length;
+const statusLine = (p: ChatPanel): string => q(p, '.chat-status').textContent ?? '';
+const RUNNING = { ...idle, id: 5, state: 'running', step: { n: 1, tool: null, say: '' } };
+
+describe('a poll that fails while a turn runs', () => {
+  it('one failed poll is tried again and the reply then shows', async () => {
+    server.job = { ...RUNNING };
+    const p = await open(); // found running after a reload
+    const base = jobs();
+    server.jobFails = 1;
+    await settle(FIRST_POLL_MS); // this poll throws
+    expect(jobs()).toBe(base + 1);
+    expect(text(p)).toContain('working');
+    server.history = { entries: [entry({ text: 'back again' })], problem: '' };
+    server.job = { ...idle, id: 5, state: 'done', reply: 'back again' };
+    await settle(1499);
+    expect(jobs()).toBe(base + 1); // the retry waits 1500 ms
+    await settle(1);
+    expect(jobs()).toBe(base + 2);
+    expect(text(p)).toContain('back again');
+    expect(text(p)).not.toContain('working');
+    expect(statusLine(p)).toBe('');
+    expect(q<HTMLTextAreaElement>(p, '.chat-input').disabled).toBe(false);
+  });
+
+  it('a reply this page cannot read is retried the same way', async () => {
+    server.job = { ...RUNNING };
+    const p = await open();
+    const base = jobs();
+    server.jobGarbage = true;
+    await settle(FIRST_POLL_MS);
+    expect(jobs()).toBe(base + 1);
+    server.jobGarbage = false;
+    server.history = { entries: [entry({ text: 'readable now' })], problem: '' };
+    server.job = { ...idle, id: 5, state: 'done', reply: 'readable now' };
+    await settle(POLL_MS);
+    expect(text(p)).toContain('readable now');
+  });
+
+  it('the retry waits 1500, then 3000, then 5000 ms and stays at 5000', async () => {
+    server.job = { ...RUNNING };
+    await open();
+    const base = jobs();
+    server.jobFails = 1000;
+    await settle(FIRST_POLL_MS);
+    expect(jobs()).toBe(base + 1);
+    for (const [i, wait] of [1500, 3000, 5000, 5000, 5000].entries()) {
+      await settle(wait - 1);
+      expect(jobs()).toBe(base + 1 + i);
+      await settle(1);
+      expect(jobs()).toBe(base + 2 + i);
+    }
+  });
+
+  it('12 failures in a row show a plain notice and polling stops', async () => {
+    server.job = { ...RUNNING };
+    const p = await open();
+    const base = jobs();
+    server.jobFails = 1000;
+    await settle(60000); // 12 failed polls take 400 + 1500 + 3000 + 5000 x 9 ms
+    expect(jobs()).toBe(base + 12);
+    expect(statusLine(p)).toContain(LOST);
+    expect(q(p, '.chat-status').classList.contains('pf-bad')).toBe(true);
+    expect(q(p, '.chat-status').children.length).toBe(0); // plain text
+    expect(vi.getTimerCount()).toBe(0); // nothing is left to fire
+    await settle(120000);
+    expect(jobs()).toBe(base + 12);
+  });
+
+  it('11 failures show no notice', async () => {
+    server.job = { ...RUNNING };
+    const p = await open();
+    const base = jobs();
+    server.jobFails = 11;
+    await settle(60000);
+    expect(statusLine(p)).not.toContain(LOST);
+    expect(jobs()).toBeGreaterThan(base + 11); // the 12th read was answered and polling goes on
+  });
+
+  it('a good poll resets the failure count and the wait', async () => {
+    server.job = { ...RUNNING };
+    const p = await open();
+    server.jobFails = 11;
+    await settle(60000);
+    server.jobFails = 11; // eleven more: 22 in all, but never 12 in a row
+    await settle(60000);
+    expect(statusLine(p)).not.toContain(LOST);
+    server.history = { entries: [entry({ text: 'still there' })], problem: '' };
+    server.job = { ...idle, id: 5, state: 'done', reply: 'still there' };
+    await settle(POLL_MS);
+    expect(text(p)).toContain('still there');
+  });
+
+  it('after a good poll the wait starts again at 1500 ms', async () => {
+    server.job = { ...RUNNING };
+    await open();
+    server.jobFails = 2;
+    await settle(FIRST_POLL_MS + 1500); // two failures: the next retry would wait 3000
+    await settle(3000); // answered: running
+    const base = jobs();
+    server.jobFails = 2;
+    await settle(POLL_MS); // fails once
+    expect(jobs()).toBe(base + 1);
+    await settle(1499);
+    expect(jobs()).toBe(base + 1);
+    await settle(1);
+    expect(jobs()).toBe(base + 2); // 1500 ms, not 3000
+  });
+
+  it('a read that starts while a retry is waiting does not make a second timer', async () => {
+    server.job = { ...RUNNING };
+    const p = await open();
+    server.jobFails = 1;
+    await settle(FIRST_POLL_MS);
+    const waiting = vi.getTimerCount();
+    const read = (p as unknown as { loadJob(): Promise<void> }).loadJob.bind(p);
+    server.jobFails = 3;
+    await read();
+    await read();
+    await read(); // all fail
+    expect(vi.getTimerCount()).toBe(waiting);
+    await read(); // answered: still running
+    expect(vi.getTimerCount()).toBe(waiting);
+  });
+
+  it('dispose clears the waiting retry', async () => {
+    server.job = { ...RUNNING };
+    const p = await open();
+    server.jobFails = 1000;
+    await settle(FIRST_POLL_MS);
+    const waiting = vi.getTimerCount();
+    p.dispose();
+    expect(vi.getTimerCount()).toBe(waiting - 1);
+    const base = jobs();
+    await settle(60000);
+    expect(jobs()).toBe(base);
+  });
+
+  it('a failed first read with no turn known to run does not start polling', async () => {
+    server.jobFails = 1;
+    await open();
+    const base = jobs();
+    await settle(60000);
+    expect(jobs()).toBe(base);
+  });
+});
+
+describe('the strip while a turn runs and the next model is not known', () => {
+  const shrunkRig = (): Rig => rig({ 'chat-1': { type: 'chat', group: 'none', shrunk: true } });
+  const fastThenRunning = async (p: ChatPanel): Promise<void> => {
+    server.job = { ...idle, id: 2, state: 'running' };
+    enter(type(p, 'price of SBIN'));
+    await settle();
+    server.history = { entries: [entry({ role: 'user', text: 'price of SBIN' }), entry({ text: 'SBIN closed at 800.' })], problem: '' };
+    server.job = { ...idle, id: 2, state: 'done', reply: 'SBIN closed at 800.', steps: 1, route: 'fast', model: null };
+    await settle(POLL_MS);
+    expect(q(p, '.chat-strip').textContent).toBe('answered directly');
+    server.job = { ...idle, id: 3, state: 'running' };
+    enter(type(p, 'is SBIN a good buy'));
+    await settle();
+  };
+
+  it('with /api/connections failed the strip says just working, not the old route glued to it', async () => {
+    server.connections = { status: 502, body: { error: 'the connections could not be reached now' } };
+    const p = await open(shrunkRig());
+    await fastThenRunning(p);
+    expect(q(p, '.chat-strip').textContent).toBe('working');
+  });
+
+  it('with /api/connections still pending the strip says just working', async () => {
+    server.connectionsHang = true;
+    const p = await open(shrunkRig());
+    await fastThenRunning(p);
+    expect(q(p, '.chat-strip').textContent).toBe('working');
+  });
+
+  it('the answered route shows again once the turn has ended', async () => {
+    server.connections = { status: 502, body: { error: 'x' } };
+    const p = await open(shrunkRig());
+    await fastThenRunning(p);
+    server.job = { ...idle, id: 3, state: 'done', reply: 'Maybe.', steps: 1, route: 'fast', model: null };
+    await settle(POLL_MS);
+    expect(q(p, '.chat-strip').textContent).toBe('answered directly');
   });
 });
