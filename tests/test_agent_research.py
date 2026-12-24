@@ -71,6 +71,10 @@ def world(tmp_path, monkeypatch) -> World:
             state.screen_kinds.append(kinds)
             return state.screen
 
+        def screen_rows_for(self, symbols, columns=None):  # as the real one: only the asked rows, cut to ``columns`` (a missing one is None)
+            wanted = set(symbols)
+            return [row if columns is None else {name: row.get(name) for name in columns} for row in state.screen if row.get("symbol") in wanted]
+
     monkeypatch.setattr(market, "Warehouse", FakeWarehouse)
     return state
 

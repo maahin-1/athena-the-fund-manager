@@ -7,25 +7,56 @@ the page can see it, and is kept only with the card that sends it.
 """
 from __future__ import annotations
 
+import importlib
 import json
 import secrets
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-from athena.agent import paths, schema, t_backtest, t_research, t_trade, tools
+from athena.agent import paths, schema, t_research, tools
 from athena.agent.envelope import dumps, fail
 from athena.chat import fast, history, policy, protocol
 from athena.chat.history import CHAT_DIR, ChatSettings, Entry, Pending
 from athena.chat.toolcache import ToolCache, cached_call
 from athena.contracts import AthenaError
-from athena.llm.agent_client import AGENTS
-from athena.llm.budget import BUDGET_PATH, USAGE_PATH, BudgetExceeded, BudgetUnavailable, Meter
-from athena.llm.router import HEALTH_PATH, ChatClient, build_router
+
+if TYPE_CHECKING:
+    from athena.llm.router import ChatClient
 
 Emit = Callable[[dict], None]
+
+# Names this module offers but imports only when first used: a plain price question is answered with no model, and must not pay for
+# the model router (and the http libraries it brings), the trading tools or the backtester (pandas and talib).
+_LAZY: dict[str, tuple[str, str | None]] = {
+    "t_backtest": ("athena.agent.t_backtest", None), "t_trade": ("athena.agent.t_trade", None),
+    "AGENTS": ("athena.llm.agent_client", "AGENTS"),
+    "BUDGET_PATH": ("athena.llm.budget", "BUDGET_PATH"), "USAGE_PATH": ("athena.llm.budget", "USAGE_PATH"),
+    "BudgetExceeded": ("athena.llm.budget", "BudgetExceeded"), "BudgetUnavailable": ("athena.llm.budget", "BudgetUnavailable"),
+    "Meter": ("athena.llm.budget", "Meter"),
+    "HEALTH_PATH": ("athena.llm.router", "HEALTH_PATH"), "ChatClient": ("athena.llm.router", "ChatClient"),
+    "build_router": ("athena.llm.router", "build_router"),
+}
+
+
+def _lazy(name: str) -> Any:
+    """The module global ``name``: what a test put there, else imported now and kept."""
+    found = globals().get(name)
+    if found is None:
+        module, attribute = _LAZY[name]
+        value = importlib.import_module(module)
+        found = globals()[name] = value if attribute is None else getattr(value, attribute)
+    return found
+
+
+def __getattr__(name: str) -> Any:
+    """``loop.build_router``, ``loop.t_trade`` and the other lazy names still resolve (``from athena.chat.loop import Meter`` works)."""
+    if name in _LAZY:
+        return _lazy(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 CEILING = "The monthly model ceiling is reached; see athena models status."
 NO_MODEL = "No model is set up for the chat. Add a provider key or a coding agent in Settings."
@@ -99,9 +130,9 @@ class _LazyChat:
         if self._client is None:
             try:
                 # absolute: the ceiling, the ledger and the health list must not depend on the directory the job started in
-                meter = Meter(usage_path=paths.ROOT / USAGE_PATH, budget_path=paths.ROOT / BUDGET_PATH)
-                router = build_router(meter=meter, cache=None, health_path=paths.ROOT / HEALTH_PATH, private=self._settings.broker_tools,
-                                      allow_free_private=self._settings.allow_free_private)
+                meter = _lazy("Meter")(usage_path=paths.ROOT / _lazy("USAGE_PATH"), budget_path=paths.ROOT / _lazy("BUDGET_PATH"))
+                router = _lazy("build_router")(meter=meter, cache=None, health_path=paths.ROOT / _lazy("HEALTH_PATH"), private=self._settings.broker_tools,
+                                               allow_free_private=self._settings.allow_free_private)
                 self._client = router.client_for("chat")
             except AthenaError as exc:
                 raise _NoModel(str(exc)) from None
@@ -163,14 +194,14 @@ class _Turn:
         if not policy.is_offered(name, self.settings.broker_tools):
             return fail(f"{name[:_NAME_CHARS]} is not available in the chat", "use one of the listed tools")
         if name == "trade_cancel" and not self.paper_mode():  # live is preview only; an unreadable mode is not taken for paper. trade_kill stays: it only makes things safer
-            return fail(CANCEL_AT_CONSOLE, t_trade.CONFIRM_AT_CONSOLE)
+            return fail(CANCEL_AT_CONSOLE, _lazy("t_trade").CONFIRM_AT_CONSOLE)
         return schema.unknown_arguments(name, args)
 
     def paper_mode(self) -> bool:
         """Whether the trading mode is paper, read from ``brokers_status`` (limits only: no broker login)."""
         status = self.call("brokers_status", {})
         data = status.get("data") if status.get("ok") is True else None
-        return isinstance(data, dict) and data.get("mode") == t_trade.PAPER_MODE
+        return isinstance(data, dict) and data.get("mode") == _lazy("t_trade").PAPER_MODE
 
     def record(self, name: str, args: dict, result: dict, secret: str | None = None, refused: bool = False) -> None:
         """Keep a tool's answer for the model and the page, without ``secret`` wherever it turns up."""
@@ -202,6 +233,7 @@ class _Turn:
         if not isinstance(data, dict):
             return None
         lines = [str(line) for line in data["lines"]] if isinstance(data.get("lines"), list) else []
+        t_trade = _lazy("t_trade")
         if data.get("mode") == t_trade.LIVE_MODE and t_trade.CONFIRM_AT_CONSOLE not in self.notes:
             self.notes.append(t_trade.CONFIRM_AT_CONSOLE)
         if not (token and data.get("mode") == t_trade.PAPER_MODE and data.get("ok_to_send") is True):
@@ -221,8 +253,8 @@ class _Turn:
         while self.steps < budget:
             try:
                 answer = self.llm.complete(system, protocol.build_user(self.entries))
-                banner = str(getattr(self.llm, "last_source", "")).split(":", 1)[0] in AGENTS  # only a coding agent prints status lines
-            except (BudgetExceeded, BudgetUnavailable):
+                banner = str(getattr(self.llm, "last_source", "")).split(":", 1)[0] in _lazy("AGENTS")  # only a coding agent prints status lines
+            except (_lazy("BudgetExceeded"), _lazy("BudgetUnavailable")):
                 return self.done(done + CEILING, "ceiling")
             except _NoModel:
                 return self.done(done + NO_MODEL + (NO_FREE_MODELS if self.settings.broker_tools else ""), "no_model")
@@ -242,9 +274,9 @@ class _Turn:
                 described = [schema.describe(tools.REGISTRY[name])]
                 title, limit = _TITLES.get(name, f"Run {name}?"), _LINE_CHARS
                 if name == "backtest":  # the symbols, the dates and the time it may take, in words, before the raw arguments
-                    described.append(t_backtest.backtest_card_line(args))
+                    described.append(_lazy("t_backtest").backtest_card_line(args))
                 elif name == "strategies_save":  # what is saved and what it overwrites, and the strategy itself in full: the person approves what they can read
-                    described += t_backtest.strategies_save_card_line(args)
+                    described += _lazy("t_backtest").strategies_save_card_line(args)
                     limit = _SAVE_LINE_CHARS
                     title = _REPLACE_TITLE if args.get("replace") is True else title
                 lines = [*described, *_argument_lines(args)]
@@ -430,6 +462,7 @@ def run_message(text: str, *, llm: ChatClient, call: Callable[[str, dict], dict]
             turn.record(answer.tool, answer.args, answer.result)
             turn.step(0, answer.tool, FAST_SAY)
             return turn.done(answer.reply)
+    tools.load_all()  # every tool the model may name is registered now: the fast path above loads only what a quote needs
     return turn.run(protocol.MAX_STEPS)
 
 

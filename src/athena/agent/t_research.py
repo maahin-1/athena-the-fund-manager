@@ -20,10 +20,6 @@ from athena.agent.capture import as_data, run_main
 from athena.agent.envelope import fail, ok, rated
 from athena.agent.tools import Param, Tool, clean_symbol, redact, register
 from athena.contracts import UnknownInstrument
-from athena.fundamentals import page as fundamentals_page
-from athena.fundamentals import store as fundamentals_store
-from athena.reference import store as reference_store
-from athena.valuation import page as valuation_page
 from athena.warehouse import warehouse as market
 from athena.warehouse.screen import SCREEN_COLUMNS
 
@@ -42,6 +38,19 @@ SCREEN_SORT_COLUMNS = tuple(name for name, sql_type in SCREEN_COLUMNS.items() if
 FUNDAMENTALS_FILL = "python -m athena.fundamentals.ingest"
 REFERENCE_FILL = "python -m athena.reference load"
 WAREHOUSE_FILL = "python -m athena.warehouse.build"
+
+
+_LAZY = {"fundamentals_page": "athena.fundamentals.page", "fundamentals_store": "athena.fundamentals.store",
+         "reference_store": "athena.reference.store", "valuation_page": "athena.valuation.page"}  # imported at the first use, not at import
+
+
+def __getattr__(name: str) -> Any:
+    """``t_research.valuation_page`` and the other three still name their module; it is imported when asked for."""
+    if name in _LAZY:
+        import importlib
+
+        return importlib.import_module(_LAZY[name])
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class _NoData(Exception):
@@ -153,6 +162,9 @@ def _warehouse_price(symbol: str) -> list[str]:
 
 
 def _fundamentals(args: dict) -> dict:
+    from athena.fundamentals import page as fundamentals_page  # heavy imports, only a fundamentals call needs them: a quote does not
+    from athena.fundamentals import store as fundamentals_store
+
     symbol = _symbol(args)
     basis = _basis(args)
     store = fundamentals_store.DEFAULT_PATH
@@ -162,6 +174,10 @@ def _fundamentals(args: dict) -> dict:
 
 
 def _valuation(args: dict) -> dict:
+    from athena.fundamentals import store as fundamentals_store
+    from athena.reference import store as reference_store
+    from athena.valuation import page as valuation_page
+
     symbol = _symbol(args)
     basis = _basis(args)
     store, reference = fundamentals_store.DEFAULT_PATH, reference_store.DEFAULT_PATH
@@ -362,7 +378,7 @@ def _resolver(universe: list[dict], confirm_related: bool = True) -> Any:
 def _quote(args: dict) -> dict:
     symbols = _symbol_list(args, QUOTE_MAX, "quote", required=True)
     with _warehouse() as warehouse:
-        rows = {row.get("symbol"): row for row in warehouse.screen_rows()}
+        rows = {row.get("symbol"): row for row in warehouse.screen_rows_for(symbols, QUOTE_FIELDS)}  # the asked rows only, not the whole market
     found = [{field: _iso(rows[symbol].get(field)) for field in QUOTE_FIELDS} for symbol in symbols if symbol in rows]
     missing = [symbol for symbol in symbols if symbol not in rows]
     if not found:
