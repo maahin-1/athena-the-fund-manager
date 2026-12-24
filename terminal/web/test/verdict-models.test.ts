@@ -2,7 +2,7 @@
 import { describe, expect, it } from 'vitest';
 import { readHistory } from '../src/chat';
 import type { AnalysisData } from '../src/panels/analysis';
-import { readModelsUsed, modelsUsedText } from '../src/modelsused';
+import { readModelsUsed, modelsUsedOfText, modelsUsedText } from '../src/modelsused';
 import { readVerdict } from '../src/verdictdata';
 import { modelsUsedLine } from '../src/verdictview';
 
@@ -82,5 +82,56 @@ describe('models used', () => {
     expect(h.entries[3].modelsUsed).toEqual([]);
     expect(h.entries[4].modelsUsed).toEqual([]);
     expect(h.entries[5].card?.modelsUsed.map((r) => r.role)).toEqual(['judge']);
+  });
+});
+
+describe('models used out of cut chat text', () => {
+  const CUT = '\n[cut: the rest is not shown]';
+  const cutAt = (whole: string, n: number): string => whole.slice(0, n) + CUT;
+
+  it('a 24,000-character result cut at 8000 with the marker still shows the line', () => {
+    const whole = JSON.stringify({ models_used: [row(), judge()], report: 'x'.repeat(24000) });
+    expect(whole.length).toBeGreaterThan(24000);
+    const text = cutAt(whole, 8000);
+    expect(() => JSON.parse(text)).toThrow();
+    expect(modelsUsedOfText(text).map((r) => r.role)).toEqual(['specialist', 'judge']);
+    const nested = JSON.stringify({ ok: true, data: { models_used: [judge()], report: 'y'.repeat(24000) } });
+    expect(modelsUsedOfText(cutAt(nested, 8000)).map((r) => r.role)).toEqual(['judge']);
+  });
+
+  it('complete JSON, top level and under data, still reads', () => {
+    expect(modelsUsedOfText(JSON.stringify({ models_used: [row()] })).map((r) => r.role)).toEqual(['specialist']);
+    expect(modelsUsedOfText(JSON.stringify({ ok: true, data: { models_used: [judge()], report: 'x' } })).map((r) => r.role)).toEqual(['judge']);
+    expect(modelsUsedOfText(`  \n{ "models_used" :\n [ ${JSON.stringify(row())} ] , "a": 1}`).map((r) => r.role)).toEqual(['specialist']);
+  });
+
+  it('a malformed prefix shows nothing and never throws', () => {
+    const bad = [
+      '', 'models_used', '{', '{"models_used"', '{"models_used":', '{"models_used": ', '{"models_used": {}}', '{"models_used": "x"}', '{"models_used": [', '{"models_used": [{"role": "spec',
+      '{"models_used": [}', '{"models_used": [{"a": 1]}', '{"models_used": [1,]}', '[{"models_used": []}]', '{"models_used" [1]}', 'x {"models_used": [' + JSON.stringify(row()) + ']}',
+      '{"data": {"models_used": [' + JSON.stringify(row()) + '', '{"ok": true, "data": {"models_used": [{"role": "judge"',
+    ];
+    for (const text of bad) {
+      expect(() => modelsUsedOfText(text), text).not.toThrow();
+      expect(modelsUsedOfText(text), text).toEqual([]);
+    }
+  });
+
+  it('brackets, braces, quotes and escapes inside a string do not confuse the scanner', () => {
+    const tricky = row({ asked: 'claude-code:so]nn[et "x" \\ } {', answered: ['claude-code:so]nn[et "x" \\ } {'] });
+    const whole = JSON.stringify({ models_used: [tricky, judge()], report: 'z'.repeat(20000) });
+    const rows = modelsUsedOfText(cutAt(whole, 6000));
+    expect(rows.map((r) => r.role)).toEqual(['specialist', 'judge']);
+    expect(rows[0].asked).toBe('claude-code:so]nn[et "x" \\ } {');
+  });
+
+  it('models_used that is not the first key of a cut text shows nothing: no guessing', () => {
+    const late = JSON.stringify({ ok: true, data: { report: 'x'.repeat(30000), models_used: [row()] } });
+    expect(modelsUsedOfText(cutAt(late, 8000))).toEqual([]); // the list is after the cut, and a text before it is never searched
+    const lateTop = JSON.stringify({ report: 'x'.repeat(100), models_used: [row()], more: 'y'.repeat(100) });
+    expect(modelsUsedOfText(cutAt(lateTop, 150))).toEqual([]);
+    const trap = JSON.stringify({ report: 'see "models_used": [] and {"models_used": ' + JSON.stringify([row()]) + '}', pad: 'z'.repeat(9000) });
+    expect(modelsUsedOfText(cutAt(trap, 8000))).toEqual([]); // the words inside a string are not the key
+    expect(modelsUsedOfText(cutAt(JSON.stringify({ ok: true, data: { note: 'a', models_used: [row()], pad: 'z'.repeat(9000) } }), 8000))).toEqual([]); // not first under data (cut text)
   });
 });

@@ -65,7 +65,85 @@ export function modelsUsedText(rows: ModelUsed[]): { text: string; warn: boolean
   });
 }
 
-/** `models_used` out of a chat tool result: the result text is JSON, the list at the top or under `data`. Text that is not JSON (or was cut) gives nothing. */
+const WS = new Set([' ', '\t', '\n', '\r']);
+
+/** Skip white space; the index of the next character. */
+function skip(text: string, at: number): number {
+  let i = at;
+  while (i < text.length && WS.has(text[i]!)) i++;
+  return i;
+}
+
+/** The index just past the JSON string that starts at `at` (a quote), honouring escapes; -1 when it does not end. */
+function stringEnd(text: string, at: number): number {
+  if (text[at] !== '"') return -1;
+  for (let i = at + 1; i < text.length; i++) {
+    const c = text[i];
+    if (c === '\\') i++; // the escaped character, a quote among them, never ends the string
+    else if (c === '"') return i + 1;
+  }
+  return -1;
+}
+
+/** The index just past the balanced array that starts at `at` (a bracket); -1 when it is not closed. Brackets inside strings do not count. */
+function arrayEnd(text: string, at: number): number {
+  if (text[at] !== '[') return -1;
+  let depth = 0;
+  for (let i = at; i < text.length; i++) {
+    const c = text[i];
+    if (c === '"') {
+      const end = stringEnd(text, i);
+      if (end < 0) return -1;
+      i = end - 1;
+    } else if (c === '[' || c === '{') depth++;
+    else if (c === ']' || c === '}') {
+      depth--;
+      if (depth < 0) return -1;
+      if (depth === 0) return c === ']' ? i + 1 : -1;
+    }
+  }
+  return -1;
+}
+
+const SCALAR = /^(?:-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)/;
+
+/** The members of the object that starts at `at`, one by one, as far as `models_used` or `data` is the next key: it returns the `models_used` array text
+ * when that key comes first (after scalar members only, at the top), or goes into `data` once. Anything else gives null: no guessing where the list is. */
+function listSlice(text: string, at: number, top: boolean): string | null {
+  let i = skip(text, at);
+  if (text[i] !== '{') return null;
+  i = skip(text, i + 1);
+  for (;;) {
+    const keyEnd = stringEnd(text, i);
+    if (keyEnd < 0) return null;
+    let key: unknown;
+    try {
+      key = JSON.parse(text.slice(i, keyEnd));
+    } catch {
+      return null;
+    }
+    i = skip(text, keyEnd);
+    if (text[i] !== ':') return null;
+    i = skip(text, i + 1);
+    if (key === 'models_used') {
+      const end = arrayEnd(text, i);
+      return end < 0 ? null : text.slice(i, end);
+    }
+    if (!top) return null; // inside `data` the list is the first key, by the server's rule
+    if (key === 'data') return listSlice(text, i, false);
+    // a scalar member before `data` (the `ok` of the result); a long string is not skipped, since a cut one has no end
+    const num = SCALAR.exec(text.slice(i, i + 40));
+    const after = text[i] === '"' ? stringEnd(text, i) : num ? i + num[0].length : -1;
+    if (after < 0) return null;
+    i = skip(text, after);
+    if (text[i] !== ',') return null;
+    i = skip(text, i + 1);
+  }
+}
+
+/** `models_used` out of a chat tool result: the result text is JSON, the list at the top or under `data`. The page gets the text cut (with a marker after
+ * it) when the result is long, so a text that does not parse is read from its start: the list is the first key (the server's rule), and only that one
+ * balanced array is parsed. Text that is not in that shape gives nothing, and nothing here throws. */
 export function modelsUsedOfText(text: string): ModelUsed[] {
   if (!text.includes('models_used')) return [];
   try {
@@ -73,6 +151,12 @@ export function modelsUsedOfText(text: string): ModelUsed[] {
     if (!isObject(body)) return [];
     const top = readModelsUsed(body.models_used);
     return top.length > 0 || !isObject(body.data) ? top : readModelsUsed(body.data.models_used);
+  } catch {
+    /* cut or not JSON: try the start of it */
+  }
+  try {
+    const slice = listSlice(text, 0, true);
+    return slice === null ? [] : readModelsUsed(JSON.parse(slice));
   } catch {
     return [];
   }
