@@ -21,7 +21,7 @@ REVIEWED_HELP = [
     "- To your broker: logins and orders, from your own account.",
     "- To public websites (NSE, news sites, Wikipedia, SEBI, RBI): ordinary requests for public pages and files. NSE's terms restrict automated collection; you are responsible for how you use it.",
     "- Nothing is sent to the Athena authors. There is no telemetry.",
-    "**Coding agents as models.** If you pick Claude Code, Athena runs your own installed copy under your own account and that vendor's terms. Codex, Gemini CLI and other coding tools are not used as models: Athena runs a coding agent only when it can confirm that the agent's own tools (files, shell, network) are switched off. Some vendors do not allow subscription sign-ins to be used by other software; use an API key where the vendor asks for one.",
+    "**Coding agents as models.** If you pick Claude Code, Athena runs your own installed copy under your own account and that vendor's terms, with its own tools switched off. Codex and Gemini CLI can also be picked, after you tick a warning in Connections: their own tools (files, shell, network) cannot be switched off, so Athena runs them contained (an empty folder, no keys, their sandbox or a deny-all policy), refuses any answer in which they used a tool, and never sends them broker data. It cannot stop a tool from reading a file before the answer is refused. Other coding tools are not used as models. Some vendors do not allow subscription sign-ins to be used by other software; use an API key where the vendor asks for one.",
     "**Real orders.** Paper is the default. Real orders need a limits file you write, a static IP registered with your broker (required since 1 April 2026), and a confirmation you type at a console. Athena sends delivery limit orders only, one at a time. Do not run it for other people's accounts.",
     "**Keys.** Stored in `.athena/keys.json` on this computer, shown back only as \"set\" or \"not set\", and sent only to their own provider. Delete them from the settings panel.",
 ]
@@ -44,8 +44,8 @@ def _ts_string(path: Path, name: str) -> str:
 
 
 # Added by the owner's decision (21 December 2026), not part of the review: one sentence at the end of the coding agents paragraph, and a section on keys and settings.
-# The coding agents paragraph above was amended on 24 December 2026 with the model picker (the owner must review that wording): it no longer lists Codex and Gemini CLI
-# as models you can pick, and says other coding tools are not used.
+# The coding agents paragraph above was amended on 24 December 2026 (more-agents design section 8, wording A2) and AWAITS THE OWNER'S REVIEW: Codex and Gemini CLI
+# can now be picked, contained, after their warning is accepted; other coding tools are still not used.
 ADDED_SENTENCE = " Using a subscription this way may breach the vendor's terms and can get your account limited."
 ADDED_SECTION_HEAD = "**Adding a key and what each setting does.**"
 MODELS_SECTION_HEAD = "**Which model answers, and Connections.**"
@@ -127,11 +127,15 @@ def test_the_help_page_tells_what_the_jobs_panel_does_and_that_the_schedule_is_o
 def test_help_explains_connections_and_simple_answers() -> None:
     page = (ROOT / "docs" / "help.md").read_text(encoding="utf-8")
     models = page[page.index(MODELS_SECTION_HEAD) : page.index(CHOOSING_SECTION_HEAD)]
-    for word in ("Connections", "cannot be connected", "not detected", "Sign in", "Connect", "Google", "Gmail", "Codex", "Gemini CLI", "Antigravity", "never reads", "family", "API key", "coding agent"):
+    for word in ("Connections", "cannot be connected", "not detected", "Sign in", "Connect", "Google", "Gmail", "Codex", "Gemini CLI", "Antigravity", "never reads", "family", "API key", "coding agent",
+                 "I have read this", "Withdraw", "codex login", "your own terminal", "Probe the sandbox", "one probe of one path", "not established", "never been run",
+                 "read and accept the warning", "for Claude Code too", "funds, holdings or orders"):
         assert word in models, word
+    assert "Codex cannot be run" not in models
     choosing = page[page.index(CHOOSING_SECTION_HEAD) : page.index(QUICK_SECTION_HEAD)]
     for word in ("Analysts", "Judge", "Chat", "Automatic", "Other model id", "fall back if it fails", "Models:", "(fallback)", "up to 4", "https://", "127.0.0.1", "localhost", "\"set\" or \"not set\"",
-                 "funds, holdings and orders", "never gets them", "Codex, opencode", "MCP server", "docs/agents.md"):
+                 "funds, holdings and orders", "never gets them", "opencode", "MCP server", "docs/agents.md",
+                 "Refresh models", "built-in", "bundled with Codex", "Show other models", "HTTP proxy", "private network"):
         assert word in choosing, word
     quick = page[page.index(QUICK_SECTION_HEAD) : page.index(JOBS_SECTION_HEAD)]
     for word in ("not a live price", "last stored daily close", "Answer simple questions without a model", "Copy check command", "never logs in", "set", "not set"):

@@ -100,8 +100,9 @@ OTHER_TOOLS: dict[str, str] = {
     "reason": CUSTOM_TOOLS_NOTE,
 }
 NOTES: tuple[str, ...] = (
-    "Signing in with a Gmail or Google account connects OpenRouter only. A ChatGPT, Gemini or Google One subscription "
-    "cannot be connected from this app: those vendors offer no sign-in for other apps.",
+    "Connect with a Gmail or Google account connects OpenRouter only. A ChatGPT, Gemini or Google One subscription cannot "
+    "be connected as a model provider. A ChatGPT sign-in can be used through Codex: Sign in on its row runs codex login. "
+    "The Google sign-in for Gemini CLI is made in your own terminal: run gemini once and choose Sign in with Google.",
 )
 BROKER_STEPS: tuple[str, ...] = (
     "1. Put the settings named below in your local settings file (this page never asks for them).",

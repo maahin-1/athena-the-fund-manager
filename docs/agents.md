@@ -71,26 +71,72 @@ The command names follow the tool names: `trade_preview` is `athena trade previe
 
 Using a subscription this way may breach the vendor's terms and can get your account limited.
 
-It is off until you turn it on. Only `claude-code` can be used. `codex` is not supported because its `apply_patch` tool cannot be removed, and `gemini-cli` is not supported because no option that turns its tools off has been checked; `athena models status` says why. Other coding tools cannot be added (see [Other coding tools](#other-coding-tools)).
+Every agent is off until you turn it on. There are two kinds. `claude-code` runs with its own tools switched off. `codex` and `gemini-cli` are *contained*: their tools cannot be switched off, so Athena restricts them as far as each allows and refuses any reply in which one was used. Other coding tools cannot be added (see [Other coding tools](#other-coding-tools)). `athena models status` shows whether each is found, switched on and checked; the Connections tab also shows whether a contained agent's warning is accepted.
 
-1. Install the agent and sign in to it.
-2. Write `.athena/models.json` yourself (no tool writes it). Both fields are needed: `enabled` switches the agent on, `agent` chooses it.
+A pass of `athena models check` (the MCP tool `models_check`) is recorded in `.athena/agent_checks.json` for that program, its version and a digest of the options Athena starts it with. Athena does not use an agent without a matching record, so run the check again after the agent updates or after Athena changes those options. **After upgrading to this version every check passed earlier, Claude Code included, must be run once again**: the older records hold no digest. A check is not counted against the monthly request caps.
+
+#### Claude Code
+
+1. Install it and sign in (`claude auth login`, or Sign in in the Connections tab).
+2. Switch it on in the Connections tab, or write `.athena/models.json` yourself (no registry tool writes it). Both fields are needed: `enabled` switches the agent on, `agent` chooses it.
 
    ```json
    {"enabled": {"claude-code": true}, "agent": "claude-code"}
    ```
 
-3. Run `athena models check` (the MCP tool `models_check`). It runs the agent's `--version`, then sends one small prompt on your subscription to see that the agent has no tools and attaches no file. A pass is recorded in `.athena/agent_checks.json` for that program and version. Athena does not use the agent without a matching record, so check again after the agent updates. The check is not counted against the monthly request caps.
+3. Run `athena models check`. It runs `claude --version`, then sends one small prompt on your subscription to see that the agent has no tools and attaches no file.
 4. `athena models status` shows the agent as `checked`.
 
-A checked agent answers first for the analysts and the judge (`analyse`, `verdict --fresh`, and the other work that asks as a specialist). The background readers of filings and documents keep using the API providers whenever any provider key is set, and use the agent only when there is no key. A model picked for a role (next section) wins over this for that role only.
+A checked and chosen Claude Code answers first for the analysts and the judge (`analyse`, `verdict --fresh`, and the other work that asks as a specialist). The background readers of filings and documents keep using the API providers whenever any provider key is set, and use the agent only when there is no key. A model picked for a role (next section) wins over this for that role only.
+
+#### Contained agents: what Codex and Gemini CLI share
+
+- **Picks only.** A contained agent answers only where you pick it, for `specialist`, `judge` or `chat`. It never leads the tiers, never serves the background roles and is never `agent` in `models.json` (a hand-written one is ignored with a log line).
+- **Warning first.** Its row in Connections shows a warning; ticking "I have read this" stores the version of that text in `.athena/agent_acks.json`. Without it the agent cannot be switched on, checked or used, whatever `models.json` says. "Withdraw" removes the acceptance first, then switches the agent off, forgets its check and clears the picks that name it.
+- **Check.** `athena models check --agent codex` (or `gemini-cli`) sends one prompt asking the agent to repeat a random token. It passes only if the reply holds the token, no tool event was seen and the scratch folder holds only what Athena put there.
+- **Broker data.** With broker tools on, a contained agent is not used; the chat uses its usual models, or fails the turn when the pick has fallback off.
+- **Each run.** A new empty scratch folder, an environment cut to what the program needs to run and find its own login (no API key; proxy and certificate variables are passed on), a 120 second limit with the whole process tree killed, and the prompt on standard input only. The system prompt travels in the same input between fixed delimiters.
+- **Fail closed.** The reply is read from the agent's JSON events against a short allowlist. A tool, or an event or item of an unknown kind, refuses the reply; it is not retried and that model is skipped for 6 hours. Only the names of the event or item types are recorded, never their content.
+- **Sandbox probe (optional).** After a passed check, "Probe the sandbox" (`athena models check --agent codex --probe`) sends one more prompt asking the agent to read a random token from a file outside its scratch folder. The result is `read`, `blocked` (it tried a tool and the token did not come back) or `did_not_try`; a run that did not finish is reported as a failure. It gates nothing. One probe of one path is not a guarantee.
+
+#### Codex
+
+Sign in with `codex login` (the Connections tab's Sign in button runs it in a new window), where a ChatGPT sign-in can be used. The row's "signed in" comes from `codex login status`, of which only the exit code and the opening words are read.
+
+Athena starts it as:
+
+```
+codex exec --json --color never --sandbox read-only --ephemeral --skip-git-repo-check
+      --ignore-user-config --ignore-rules --no-subagents -C <scratch>
+      --disable <feature> ... [-m <model>] -
+```
+
+- The disabled features are `shell_tool`, `unified_exec`, `view_image`, `apps`, `plugins`, `browser_use`, `browser_use_external`, `computer_use`, `in_app_browser`, `image_generation`, `memories`, `hooks`, `multi_agent`, `goals`, `tool_suggest` and `daemon_auto_start`. `--search` is never passed. `CODEX_HOME` is passed on so that Codex finds its own login.
+- **What stays open.** `apply_patch` and code mode cannot be removed. Whether the read-only sandbox blocks reading files on Windows is not established, and Athena assumes it does not. Whatever a tool reads has reached OpenAI before Athena can refuse the reply.
+- **Live check.** The automated tests use fake programs and send nothing to Codex. Running Check in Connections is what shows that Codex works with these options on your computer.
+
+#### Gemini CLI
+
+There is no Sign in button: run `gemini` once in your own terminal and choose Sign in with Google. Athena passes it no Gemini or Google API key, and cannot tell whether it is signed in until Check.
+
+Athena starts it as:
+
+```
+gemini --output-format stream-json --approval-mode default
+       --admin-policy <scratch>/athena-deny.toml --allowed-mcp-server-names athena-none
+       [-m <model>] -p "Reply to the message above."
+```
+
+- `athena-deny.toml` holds two rules that deny every tool and every MCP tool. No MCP server has the name `athena-none`, so none is started.
+- **What stays open.** Extensions and your own Gemini settings may still load. The sandbox option is not used (it needs Docker or Podman). Whatever a tool reads has reached Google before Athena can refuse the reply.
+- **Live check: none. Gemini CLI was never run with Athena.** Every option above and the event names are taken from its documentation and are not verified against the program. If an option is wrong, the run is expected to fail rather than give a reply.
 
 ### Choosing models
 
 In the dashboard, Settings has "Models for the analysis": one menu for each of three roles, `specialist` (the analysts), `judge` and `chat`. Automatic is today's behaviour: the provider order, with a chosen and checked agent leading. The other roles (`resolver`, `reader`, `reader_retry` and the background roles) cannot be picked and keep their tiers.
 
-- **The lists.** `src/athena/llm/catalogue.py` holds a short fixed list per route: the models of `TIERS` for OpenRouter, NVIDIA and OpenAI, some OpenRouter ids of Anthropic and OpenAI models, and for Claude Code the aliases `default`, `opus`, `sonnet` and `haiku` and three pinned ids. Nothing is fetched. "Other model id" takes any id that fits `agent_client.MODEL_ID` (1 to 100 characters: letters, digits and `. _ : / [ ] -`, starting with a letter or digit). Athena never asks the vendor at save time whether the id exists.
-- **What is saved.** `picks` in `.athena/models.json`: `{"specialist": {"route": "claude-code", "model": "sonnet", "fallback": true}, ...}`. A `route` is `openrouter`, `nvidia`, `openai`, `claude-code` or `custom:<id>`. No registry tool writes it, so neither the chat's model nor an MCP agent can change a pick. A pick on a route that is not usable (a key not set or the provider switched off, an agent not checked, a deleted connection) is refused when saved from the dashboard.
+- **The lists.** Where a route can list its models without a model call, the menu shows the detected list (next section). Otherwise it shows the built-in list of `src/athena/llm/catalogue.py`: the models of `TIERS` for OpenRouter, NVIDIA and OpenAI, some OpenRouter ids of Anthropic and OpenAI models, for Claude Code the aliases `default`, `opus`, `sonnet` and `haiku` and three pinned ids, for Codex `default` and twelve ids, and for Gemini CLI `default`, `auto`, `pro`, `flash` and `flash-lite`; an other API with no detected list shows the ids you typed. "Other model id" takes any id that fits `agent_client.MODEL_ID` (1 to 100 characters: letters, digits and `. _ : / [ ] -`, starting with a letter or digit). Athena never asks the vendor at save time whether the id exists.
+- **What is saved.** `picks` in `.athena/models.json`: `{"specialist": {"route": "claude-code", "model": "sonnet", "fallback": true}, ...}`. A `route` is `openrouter`, `nvidia`, `openai`, `claude-code`, `codex`, `gemini-cli` or `custom:<id>`. No registry tool writes it, so neither the chat's model nor an MCP agent can change a pick. A pick on a route that is not usable (a key not set or the provider switched off, an agent not checked, a deleted connection) is refused when saved from the dashboard.
 - **How a pick is used.** The picked model is asked first. With `fallback` true, the role's usual models follow it; with `fallback` false the pick is the whole chain, and a pick that cannot be used makes the role fail with "Your <role> pick is not usable: <reason>. Pick another model or turn fallback on." A reply cached for one chain is not served for another chain. A reply that a fallback model gave is not stored under the pick.
 - **A model the vendor removed.** The model is marked degraded for 6 hours after a refusal that is not retryable (a 404, 401 or 403 among them), and the picker shows the reason beside the pick.
 - **Judge from another family.** When it is on, a judge pick of the same family as the analysts' is refused, both when the judge is picked and when the setting is switched on later while the picks conflict. When the analysts are on Automatic, their family is that of the first model of their usual chain. A family that is not known never counts as a conflict.
@@ -106,6 +152,23 @@ Routes, all needing the launch token (Dashboard safety, below):
 | `PUT /api/models/custom/:id/key` with `{"value"}`, `DELETE /api/models/custom/:id/key` | set or forget its key | 204 for the set, 200 for the delete; 413 for a body over 4 KiB |
 
 A malformed body or a refusal answers 400 with `error` and `hint` (a bad body is refused before Python is asked), a key or settings file that cannot be written answers 500, and a helper that cannot answer gives 503 with `reason`. No route returns a key.
+
+### Detected model lists
+
+`athena models refresh` (the MCP tool `models_refresh`; `--route R`, repeated, for some routes only) asks each route for its models and saves ids, groups, times and fixed error texts in `.athena/model_lists.json`. No prompt is sent and the file holds no key.
+
+| Route | Where the list comes from | Key sent |
+|---|---|---|
+| `openrouter` | `https://openrouter.ai/api/v1/models` | none (the list is public) |
+| `openai` | `https://api.openai.com/v1/models` | `OPENAI_API_KEY`, to that address only |
+| `nvidia` | `https://integrate.api.nvidia.com/v1/models` | `NVIDIA_API_KEY`, to that address only |
+| `custom:<id>` | `<base_url>/models` | that connection's own stored key, if set |
+| `codex` | `codex debug models`, and `codex debug models --bundled` if that fails | none from Athena |
+| `claude-code`, `gemini-cli` | not detectable: the built-in list | none |
+
+- The HTTP lists use no proxy and no `.netrc`, follow no redirect, are read up to 2 MiB within 15 seconds, and connect only to addresses checked at that moment. A host that resolves to a private address is refused, built-in providers included (an other API at `127.0.0.1` or `localhost` must resolve to this computer). This applies to the list fetches, not to the Codex list, which Codex reads itself.
+- At most 500 ids are kept for a route, each of the shape of a model id. A failed fetch keeps the older list and records why in fixed words. An agent's own folder (`~/.codex`, `~/.claude`, `~/.gemini`) is never opened.
+- A list is old after 24 hours. The dashboard asks again when a connection changes, when Settings or Connections opens with an old or missing list, and on "Refresh models". Opening the menus only reads the file.
 
 ### Other OpenAI-compatible APIs
 
@@ -129,7 +192,7 @@ Broker data: with broker tools on, a chat turn counts as private. A connection o
 
 ### Other coding tools
 
-Codex, opencode or any other command-line tool cannot be added as a model, and no field, route or helper operation accepts a program path, arguments or flags from the page. Athena runs a coding agent only when it knows that the agent's own tools (files, shell, network) are switched off and a check has passed. For `claude-code` that is a reviewed set of flags and a check of its `stream-json` events. For an unknown tool, flags typed by a person would decide the tool policy, and a check of a tool whose output Athena cannot read would show only that no file was written in its own folder, which is not proof that its tools are off. The Connections tab lists the row "Other coding tools (Codex, opencode, any command-line tool)" as not supported, with the two ways that do work:
+opencode or any other command-line tool cannot be added as a model, and no field, route or helper operation accepts a program path, arguments or flags from the page. Athena runs a coding agent only when the code holds a reviewed entry for it, with its tools switched off (Claude Code) or contained behind a warning (Codex, Gemini CLI), and a check has passed. For an unknown tool, flags typed by a person would decide the tool policy, and a check of a tool whose output Athena cannot read would show only that no file was written in its own folder, which is not proof that its tools are off. The Connections tab lists the row "Other coding tools (opencode, any command-line tool)" as not supported, with the two ways that do work:
 
 1. Use that vendor's API as an other API (above): for example OpenAI's own API for the GPT family, or a local server at `127.0.0.1`.
 2. Use Athena from that tool through the MCP server ([Set up an agent](#set-up-an-agent)).
@@ -148,7 +211,7 @@ The column has two tabs. Broker is the configured broker's funds and holdings (r
 
 Each start of the terminal makes a new random launch token. It is kept in memory only and is put in the page the server hands out (`/` and `/index.html`); the page sends it back with every call to `/api/`. Every `/api/` route needs it, whatever the method, except `GET` and `HEAD` of three public reads: `/api/status`, `/api/derivs/*` and `/api/fund/:symbol/export`. A request without it gets 403 with `code` `token`; reload the page, for instance after the terminal was restarted. `GET /api/derivs/quotes` without the token answers only the quotes already held: it subscribes nothing on the broker's stream (`scripts/derivs-market-check.py` takes the token from the page). The page itself is given to a navigation, to a program that is not a browser and to the page's own requests, not to another site's `fetch`, image or script tag; its Content-Security-Policy allows only the terminal's own scripts and socket, the chart library's one stylesheet, and `http`/`https` requests, which a price alert's webhook needs. The Host header is checked on every path, and the Origin on `/api/` and `/ws`. The token stops other web pages; it does not stop another program on this computer, which can read the page itself.
 
-The terminal has three routes for models, each needing the token. A warm helper of its own does the work.
+The terminal's routes for models all need the token. Status and keys are below; the picker's routes are under [Choosing models](#choosing-models), and the rest are with the chat's. A warm helper of its own does the work.
 
 | Route | Does | Answers |
 |---|---|---|
@@ -166,7 +229,7 @@ The dashboard has a chat column at the right edge. It starts as a strip; the arr
 - **Cards.** Anything that changes state or spends model calls (`analyse`, `backtest`, `strategies_save`, a fresh `verdict`, and with broker tools on `trade_cancel` and `trade_kill`, and placing a paper order) ends the turn with a confirm card. **Run** continues within the steps left; **Dismiss** calls no model. A card can be clicked only while the server says it is open (it lasts 15 minutes). `trade_confirm`, the dashboard switches, `models_check` and `agents_setup` are never offered to the model. A paper order token is kept only in `.athena/chat/pending.json`; it is in no prompt, no history line and no reply. In live mode there is no token: the chat says to confirm at a console.
 - **Broker tools are opt-in.** Off by default. Switching them on (settings, Chat) shows the notice that funds, holdings and orders go to the model provider you chose, and names the providers that would receive them. These broker tools run **without a click** once switched on: `brokers_status` (reads the limits, no login), `brokers_portfolio` (logs in to the broker and reads funds and holdings), `trade_book`, `trade_orders` and `trade_preview` (writes a paper token and an audit line; placing the order is a card). `trade_cancel` and `trade_kill` are cards. In live mode the chat does not cancel an order (live preview only): `trade_cancel` is refused and says to use a console; `trade_kill` stays allowed because it only makes things safer.
 - **Private data and free tiers.** With broker tools on, a turn counts as private: OpenRouter requests carry the no-training / zero-retention preferences, and the free tiers are left out unless you allow free models in settings. Free tiers here are OpenRouter's `:free` models and NVIDIA's API catalogue (its terms allow NVIDIA to use prompts, and it is meant for evaluation). With both left out and no OpenAI key or coding agent, the chat answers that no model is set up and says why.
-- **Settings.** The settings area keeps keys (shown only as "set" or "not set"), the provider order, the coding agent, the model picks for the analysts, the judge and the chat (see [Choosing models](#choosing-models)), the judge preference and the broker tools switch. A coding agent is switched on only with the vendor-terms warning acknowledged (Python checks this, not only the page). Check sends one prompt on your own subscription, so it needs the warning accepted too, unless the agent is already switched on (the route checks this: `acknowledged` in the request). Model and chat settings are written by helper operations, never by a registry tool, so neither the chat's model nor an MCP agent can change them.
+- **Settings.** The settings area keeps keys (shown only as "set" or "not set"), the provider order, the coding agent, the model picks for the analysts, the judge and the chat (see [Choosing models](#choosing-models)), the judge preference and the broker tools switch. Claude Code is switched on only with the vendor-terms warning acknowledged (Python checks this, not only the page). Its Check sends one prompt on your own subscription, so it needs the warning accepted too, unless the agent is already switched on (the route checks this: `acknowledged` in the request). Codex and Gemini CLI need their own stored acceptance instead, to be switched on or checked; `acknowledged` in a request does not count for them (Python and the server both check). Model and chat settings are written by helper operations, never by a registry tool, so neither the chat's model nor an MCP agent can change them.
 - **History** is one file per India day in `.athena/chat/YYYY-MM-DD.jsonl`, written by Python only, with every text redacted first. Clear deletes the day files and any waiting card. Replies are never cached and paid calls go through the meter and the monthly ceiling.
 - **Wording.** Everything a model, a tool or a card says is drawn as plain text (no markdown, no images, no links). A reply that relays a rating shows the verdict notice under it. The footer reads "Answers are written by a language model and can be wrong. Not investment advice." The first-run screen and the help page ([help.md](help.md)) use the compliance review's wording; `terminal/web/src/helptext.ts` carries the same text and `tests/test_help_text.py` keeps the two equal.
 
@@ -180,7 +243,10 @@ Routes (all need the launch token; the page sends it):
 | `GET /api/chat/history`, `DELETE /api/chat/history` | today's entries (a card carries `id`, `kind`, `title`, `lines`, `open`); clear (409 while a turn runs) |
 | `GET /api/chat/settings`, `PUT /api/chat/settings` | `broker_tools`, `allow_free_private` |
 | `PUT /api/models/settings` | enabled providers and agents, order, agent, judge, `acknowledged` |
-| `POST /api/models/check` `{"agent","acknowledged"}`, `GET /api/models/check` | check a coding agent (one at a time; 400 without `acknowledged` unless the agent is switched on), and read the result |
+| `POST /api/models/check` `{"agent","acknowledged","probe"?}`, `GET /api/models/check` | check a coding agent (one at a time; for Claude Code 400 without `acknowledged` unless it is switched on; for Codex and Gemini CLI 400 without the stored acceptance), or with `probe` run the sandbox probe, and read the result |
+| `PUT /api/models/agents/:name/ack` `{"version"}`, `DELETE /api/models/agents/:name/ack` | accept or withdraw the warning of `codex` or `gemini-cli` (body at most 1 KiB; the version must be the one in the code) |
+| `POST /api/models/agents/:name/login` | open the agent's own sign-in window (Claude Code and Codex; once in 30 seconds) |
+| `POST /api/models/refresh` `{"routes"}`, `GET /api/models/refresh` | fetch the model lists of `"all"` or of 1 to 12 routes (202, or 409 while a refresh runs), and read the result |
 | `GET /api/setup` | `model_ready`, `broker`, `mode` (the first-run screen reads it) |
 | `GET /api/jobs/table` | the Jobs panel's view: each job's switch, gap, last run, next run and last error, the supervisor, the schedule (`pending` until it has been read) and the last checks; 502 with `error` and `hint`; 503 with `reason` |
 | `PUT /api/jobs/:name` `{"enabled"?, "every_hours"?}` | switch a job or change its gap (0.25 to 744) through the one writer of the jobs file: 200 with `job`; 400 (unknown job, a bad body, a jobs file that cannot be used); 500 (the file could not be written); 503 with `reason` and `may_have_run` |

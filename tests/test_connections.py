@@ -352,7 +352,9 @@ def test_antigravity_is_listed_as_not_supported_with_the_mcp_pointer():
 def test_the_notes_say_a_subscription_cannot_be_connected():
     data = connections.status()
     joined = " ".join(data["notes"])
-    assert "ChatGPT" in joined and "cannot" in joined
+    assert "ChatGPT" in joined and "cannot be connected as a model provider" in joined
+    assert "codex login" in joined and "your own terminal" in joined  # how the two contained agents are signed in
+    assert "offer no sign-in" not in joined  # stale since Codex can use a ChatGPT sign-in
     assert not any("Codex cannot be used" in note for note in data["notes"])  # Codex can be used now, contained
     assert "terms" in data["warning"]
 
