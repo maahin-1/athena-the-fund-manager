@@ -252,6 +252,22 @@ def test_guarded_post_refuses_nat64_and_ipv4_mapped_addresses(answer):
     assert post.calls == []
 
 
+@pytest.mark.parametrize("answer", ["::a00:5", "::808:808", "::1", "::"])
+def test_guarded_post_refuses_the_old_ipv4_compatible_form_and_the_unspecified_ones(answer):
+    """``::a00:5`` (``::/96``) counts as global on Python 3.13; it is reserved and must be refused with ``::1`` and ``::``."""
+    post = FakePost()
+    guarded = guarded_post("https://api.example.com/v1", resolver=lambda host: [answer], post=post)
+    with pytest.raises(ProviderError) as caught:
+        guarded("https://api.example.com/v1/chat/completions")
+    assert str(caught.value) == PRIVATE_NOW and post.calls == []
+
+
+def test_an_ordinary_public_ipv6_address_still_passes():
+    post = FakePost()
+    guarded_post("https://api.example.com/v1", resolver=lambda host: ["2606:4700::1111"], post=post)("https://api.example.com/v1/chat/completions")
+    assert len(post.calls) == 1
+
+
 def test_a_mapped_global_address_still_passes():
     post = FakePost()
     guarded_post("https://api.example.com/v1", resolver=lambda host: ["::ffff:93.184.216.34"], post=post)("https://api.example.com/v1/chat/completions")

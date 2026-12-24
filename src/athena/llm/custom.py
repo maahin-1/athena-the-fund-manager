@@ -192,7 +192,7 @@ def _checked_addresses(host: str, resolver: Resolver) -> list[str]:
     if host in _LOCAL_HOSTS:
         ok = all(a.is_loopback for a in parsed)  # type: ignore[union-attr]
     else:
-        ok = all(a.is_global and not _is_nat64(a) for a in parsed)  # type: ignore[union-attr]
+        ok = all(a.is_global and not a.is_reserved and not _is_nat64(a) for a in parsed)  # type: ignore[union-attr]
     if not ok:
         raise ProviderError(_MSG_PRIVATE_NOW, retryable=False)
     return [a.split("%", 1)[0] for a in answers]
