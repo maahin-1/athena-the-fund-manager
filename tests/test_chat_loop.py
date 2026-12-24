@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from athena.agent import t_trade, tools
-from athena.chat import history, loop, protocol
+from athena.chat import history, job, loop, protocol
 from athena.chat.history import ChatSettings, Pending
 from athena.chat.loop import run_confirmed, run_message
 from athena.contracts import AllSourcesFailed, AthenaError
@@ -19,6 +19,8 @@ IST = timezone(timedelta(hours=5, minutes=30))
 NOW = datetime(2026, 12, 21, 10, 0, tzinfo=IST)
 TOKEN = "PAPERTOKEN-7f3a9c1d5b2e8a40"
 NOTICE = "Software-generated rating, not investment advice."
+TOO_LONG = "That is too long to show in full on a confirm card, so I will not ask you to approve it. Save it from the Strategy panel instead."
+TOO_LONG_PLAIN = "That is too long to show in full on a confirm card, so I will not ask you to approve it."
 ORDER = {"symbol": "SBIN", "side": "BUY", "quantity": 5, "price": 800.0, "reason": "a test"}
 
 
@@ -724,7 +726,79 @@ def test_a_strategies_save_card_shows_what_will_be_saved_and_what_it_replaces(ch
     panel = chat.send("replace typed", FakeLLM(say("strategies_save", name="Typed", strategy=json.dumps(PRESET_DATA["rsi_reversion"]), replace=True)))
     assert "typed in the dashboard panel" in "\n".join(panel.card.lines) and "will be refused" in "\n".join(panel.card.lines)
     wide = chat.send("long", FakeLLM(say("strategies_save", name="Wide", strategy=long_tree)))
-    assert any(line.startswith("strategy: ") and len(line) > 900 for line in wide.card.lines)  # the argument is shown whole, not cut at 500
+    assert f"strategy: {json.dumps(long_tree)}" in "".join(wide.card.lines)  # the argument is split into pieces, never cut
+    assert job.page_card(wide.card)["lines"] == wide.card.lines  # and the page keeps every piece as it is
+
+
+def test_a_strategy_too_long_to_show_gets_no_card(chat, tmp_path, monkeypatch):
+    from athena.strategies import saved
+    from athena.strategies.presets import PRESET_DATA
+
+    monkeypatch.setattr(saved, "SAVED_PATH", tmp_path / "strategies.json")
+    empty = json.dumps({**PRESET_DATA["golden_cross"], "padding": ""})
+    strategy = json.dumps({**PRESET_DATA["golden_cross"], "padding": "y" * (11_000 - len(empty))})
+    assert len(strategy) == 11_000
+    llm, call = FakeLLM(say("strategies_save", name="Long", strategy=strategy)), FakeCall()
+
+    result = chat.send("save it", llm, call)
+
+    assert (result.reply, result.card, result.stopped, result.steps) == (TOO_LONG, None, "error", 1)
+    assert call.made == [] and len(llm.sent) == 1
+    assert history.open_cards(chat.root, NOW) == set() and chat.files("pending.json") == ""
+    assert [e.role for e in chat.entries()] == ["user", "assistant"]
+
+
+def test_an_order_card_too_long_to_show_is_not_made(chat):
+    long = preview()
+    long["data"]["lines"] = ["BUY 5 SBIN " + "z" * 11_000]
+    call = FakeCall(trade_preview=long)
+
+    result = chat.send("buy", FakeLLM(say("trade_preview", **ORDER)), call, broker_tools=True)
+
+    assert (result.reply, result.card, result.stopped) == (TOO_LONG_PLAIN, None, "error")
+    assert [name for name, _ in call.made] == ["trade_preview"]
+    assert chat.files("pending.json") == "" and TOKEN not in chat.files()
+
+
+@pytest.mark.parametrize("step,message", [(say("strategies_save", name="Long", strategy="y" * 11_000), TOO_LONG),
+                                          (say("jobs_off", name="y" * 11_000), TOO_LONG_PLAIN),
+                                          (say("trade_preview", **ORDER), TOO_LONG_PLAIN)],
+                         ids=["strategy", "tool", "order"])
+def test_a_card_too_long_after_a_click_still_says_what_ran(chat, tmp_path, monkeypatch, step, message):
+    from athena.strategies import saved
+
+    monkeypatch.setattr(saved, "SAVED_PATH", tmp_path / "strategies.json")
+    first = chat.send("go", FakeLLM(say("analyse", symbol="SBIN")))
+    long = preview()
+    long["data"]["lines"] = ["z" * 11_000]
+    call = FakeCall(trade_preview=long)
+
+    result = chat.click(first.card.id, FakeLLM(step), call, broker_tools=True)
+
+    assert (result.reply, result.card, result.stopped) == ("analyse ran (done). " + message, None, "error")
+    assert call.made[0] == ("analyse", {"symbol": "SBIN"})
+    assert history.open_cards(chat.root, NOW) == set()
+
+
+def test_card_lines_are_split_not_cut():
+    assert loop.card_lines(["a" * 1200, "b"]) == ["a" * 500, "a" * 500, "a" * 200, "b"]
+    assert loop.card_lines(["a" * 500 * 20]) == ["a" * 500] * 20
+    assert loop.card_lines(["a" * 500 * 20 + "a"]) is None
+    out = loop.card_lines(["\U0001F600" * 500])
+    assert "".join(out) == "\U0001F600" * 500
+    assert all(history.cut(line, job.LINE_CHARS, job.LINE_ESCAPED) == line for line in out)
+
+
+def test_card_lines_are_redacted_before_they_are_split():
+    key = "sk-" + "Q7" * 20  # across the 500th character: neither half alone looks like a key
+
+    out = loop.card_lines(["a" * 480 + " " + key])
+
+    assert "".join(out) == "a" * 480 + " <redacted>"
+
+
+def test_the_cards_bounds_are_the_ones_the_page_applies():
+    assert (loop._LINE_CHARS, loop._LINE_ESCAPED, loop._CARD_LINES) == (job.LINE_CHARS, job.LINE_ESCAPED, job.CARD_LINES)
 
 
 def test_a_moved_start_is_said_once_for_the_model_with_each_symbol_once(monkeypatch):
