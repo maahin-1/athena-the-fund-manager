@@ -98,12 +98,14 @@ def build_packets(
     chosen = set(symbols) if symbols is not None else None
     rows: list[tuple[str, str, date, list[str], dict[str, Any]]] = []
     screen: list[dict[str, Any]] = []
-    entries = warehouse.universe()
+    built = warehouse.packet_times()
+    never = datetime.min.replace(tzinfo=timezone.utc)
+    entries = sorted(warehouse.universe(), key=lambda entry: (built.get(entry["symbol"], never), entry["symbol"]))  # oldest first, so a stopped build does not starve the same stocks
     began = clock()
     for seen, entry in enumerate(entries):
         if should_stop():
             summary["stopped"], summary["reason"] = True, TIME_BUDGET
-            on_progress(f"packets: stopped at the time budget after {seen} of {len(entries)}; the next run starts again from the top")
+            on_progress(f"packets: stopped at the time budget after {seen} of {len(entries)}; the next run starts with the oldest")
             break
         if seen and seen % PROGRESS_EVERY == 0:
             on_progress(f"packets: {seen} of {len(entries)} looked at, {(clock() - began) / 60:.1f} min so far")
