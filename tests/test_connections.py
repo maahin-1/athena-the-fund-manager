@@ -7,7 +7,8 @@ import pytest
 from athena import connections
 from athena.agent.envelope import dumps
 from athena.brokers.registry import BROKERS
-from athena.llm import store
+from athena.llm import router, store
+from athena.llm.agent_client import RunResult
 
 SECRET = "sk-or-v1-SECRETSECRETSECRET"
 
@@ -120,6 +121,29 @@ def test_a_checked_switched_on_chosen_agent_is_connected(monkeypatch):
     row = agent(connections.status(), "claude-code")
     assert row["state"] == "connected" and row["enabled"] is True and row["chosen"] is True
     assert row["models"][0]["model"] == "default" and row["models"][0]["line"] == "Claude"
+
+
+def test_one_status_runs_the_agent_version_command_once(monkeypatch, seams):
+    exe = "C:/bin/claude.exe"
+    monkeypatch.setattr(connections, "find_agent", lambda name, path=None: exe if name == "claude-code" else None)
+    monkeypatch.setattr(connections, "check_passed", store.check_passed)
+    monkeypatch.setattr(router, "find_agent", lambda name, path=None: exe if name == "claude-code" else None)  # the router finds it too
+    store.record_check("claude-code", exe, "9.9.9", connections.CHECKS_PATH)
+    save({"claude-code": True}, agent="claude-code")
+    started = []
+
+    def runner(argv, stdin, cwd, env, timeout):
+        started.append(list(argv))
+        return RunResult(0, b"9.9.9\n", False)
+
+    monkeypatch.setattr(connections, "AGENT_RUNNER", runner)
+
+    data = connections.status()
+
+    assert agent(data, "claude-code")["state"] == "connected" and data["chat_model"] is not None
+    assert len([argv for argv in started if argv[-1] == "--version"]) == 1
+    connections.status()
+    assert len(started) == 2  # a new call asks again: the memo lives for one status only
 
 
 def test_can_sign_in_follows_login_args(monkeypatch):

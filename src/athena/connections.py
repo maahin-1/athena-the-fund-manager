@@ -121,14 +121,14 @@ def _providers(settings: ModelSettings, keys: dict[str, bool]) -> list[dict[str,
     return rows
 
 
-def _agent_row(name: str, settings: ModelSettings) -> dict[str, Any]:
+def _agent_row(name: str, settings: ModelSettings, runner: Callable[..., Any] = AGENT_RUNNER) -> dict[str, Any]:
     spec, path = AGENTS[name], find_agent(name)
     enabled, chosen = settings.enabled.get(name) is True, settings.agent == name
     state = "not_supported"
     if spec.supported:
         if path is None:
             state = "not_detected"
-        elif not check_passed(name, path, CHECKS_PATH, AGENT_RUNNER):
+        elif not check_passed(name, path, CHECKS_PATH, runner):
             state = "needs_check"
         else:
             state = "connected" if enabled and chosen else "ready"
@@ -142,12 +142,12 @@ def _agent_row(name: str, settings: ModelSettings) -> dict[str, Any]:
     }
 
 
-def _chat_model() -> dict[str, str] | None:
+def _chat_model(runner: Callable[..., Any] = AGENT_RUNNER) -> dict[str, str] | None:
     """The first model the chat would ask, as ``t_status._judge_note`` builds the router: no model call. None when no model is set up."""
     chat, _ = load_chat_settings(CHAT_SETTINGS_PATH)
     try:
         router = build_router(env_file=ENV_FILE, environ=ENVIRON, settings_path=SETTINGS_PATH, keys_path=KEYS_PATH, health_path=None,
-                              checks_path=CHECKS_PATH, agent_runner=AGENT_RUNNER, private=chat.broker_tools,
+                              checks_path=CHECKS_PATH, agent_runner=runner, private=chat.broker_tools,
                               allow_free_private=chat.allow_free_private)
         names = router.client_for("chat").names
     except (AthenaError, ValueError, OSError):  # a damaged keys or settings file: no model to show, not a failed page
@@ -155,17 +155,31 @@ def _chat_model() -> dict[str, str] | None:
     return badge_dict(describe(names[0])) if names else None
 
 
+def _once_per_call(runner: Callable[..., Any]) -> Callable[..., Any]:
+    """``runner`` that answers a repeated command from the first answer, so one status never starts ``--version`` twice."""
+    seen: dict[tuple[Any, ...], Any] = {}
+
+    def run(argv: Sequence[str], stdin: bytes, *rest: Any, **kwargs: Any) -> Any:
+        key = (tuple(argv), stdin)
+        if key not in seen:
+            seen[key] = runner(argv, stdin, *rest, **kwargs)
+        return seen[key]
+
+    return run
+
+
 def status() -> dict[str, Any]:
     """Providers, agents, other tools, notes, the subscription warning and the chat model. No key value is in it."""
+    runner = _once_per_call(AGENT_RUNNER)  # read now, so a replaced seam is honoured; the memo lives for this call only
     settings = load_settings(SETTINGS_PATH) or ModelSettings({}, (), None, False)
     keys, keys_problem = _key_states()
     return {
         "providers": _providers(settings, {} if keys_problem else keys),
-        "agents": [_agent_row(name, settings) for name in AGENTS],
+        "agents": [_agent_row(name, settings, runner) for name in AGENTS],
         "others": [dict(row) for row in OTHERS],
         "notes": list(NOTES),
         "warning": SUBSCRIPTION_WARNING,
-        "chat_model": _chat_model(),
+        "chat_model": _chat_model(runner),
         "settings_problem": settings.problem or keys_problem or None,
     }
 
