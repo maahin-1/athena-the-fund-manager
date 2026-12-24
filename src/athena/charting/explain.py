@@ -242,6 +242,7 @@ def explain(request: Mapping[str, Any], llm: LLMClient | None, attempts: int = 2
             parsed = _parse(llm.complete(SYSTEM, user + feedback))
         except Exception as exc:  # a model that errors or answers in the wrong shape is tried once more, then left out
             errors = [f"the reply could not be read ({type(exc).__name__})"]
+            getattr(llm, "forget_last", lambda: None)()  # a reply that could not be read must not be served again from the cache
             feedback = "\n\nYour previous reply could not be read as the JSON object asked for. Reply again with only that object."
             continue
         read, errors = check_reply(parsed, facts)
@@ -250,6 +251,7 @@ def explain(request: Mapping[str, Any], llm: LLMClient | None, attempts: int = 2
             out["cited"] = sorted(set(re.findall(r"\[(F\d+)\]", read)), key=lambda x: int(x[1:]))
             out["model"] = ", ".join(getattr(llm, "names", [])) or "a model"
             return out
+        getattr(llm, "forget_last", lambda: None)()  # nor one the checks rejected
         feedback = "\n\nYour previous reply was rejected: " + "; ".join(errors) + ". Reply again, fixing this."
     out["notes"].append("the model's reading did not pass the checks (" + "; ".join(errors) + "): the facts sheet is the answer")
     return out

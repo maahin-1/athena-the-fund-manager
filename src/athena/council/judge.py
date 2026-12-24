@@ -102,6 +102,7 @@ def decide(sheet: Mapping[str, Any], debate: Mapping[str, Any] | None, llm: Clie
                 "would_change_my_mind": parsed["would_change_my_mind"], "look_again_days": parsed["look_again_days"], "limited": note,
                 "support": CITED if parsed["relied_on"] else INSUFFICIENT,
             }
+        getattr(llm, "forget_last", lambda: None)()  # a rejected reply must not be served again from the cache
         envelope.note_validation("council:judge", errors)
         feedback = "\n\nYour previous reply was rejected: " + "; ".join(errors) + ". Reply again, fixing this."
     return {"failed": "; ".join(errors)}
