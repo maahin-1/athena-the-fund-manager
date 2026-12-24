@@ -19,7 +19,7 @@ export interface PanelState {
   shrunk?: boolean; // the Portfolio panel is shrunk to its profit-or-loss strip, the Chat panel to its strip (`collapsed` is the Details panel's list of shut sections)
   tab?: 'broker' | 'paper'; // the Portfolio panel's chosen tab
   wide?: number; // the Portfolio or Chat column's width in pixels before it was shrunk, so opening it again gives that width back
-  view?: 'chat' | 'settings' | 'help'; // what the Chat column shows: the conversation, the settings area or the help text
+  view?: 'chat' | 'connections' | 'settings' | 'help'; // what the Chat column shows: the conversation, the Connections area, the settings area or the help text
 }
 
 /** Where a panel goes when a layout is built from a recipe (the presets) rather than from a saved dock. */

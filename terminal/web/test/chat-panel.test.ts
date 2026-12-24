@@ -11,6 +11,9 @@ import { ChatPanel } from '../src/panels/chat';
 const respond = (status: number, body: unknown): Response => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 const CARD_ID = '0123456789abcdef';
 const idle = { id: 1, state: 'idle', seconds: 0, step: null, reply: null, card: null, disclaimer: false, steps: 0, error: null };
+const NEMO = { source: 'openrouter:nvidia/nemotron-3-ultra-550b-a55b:free', provider: 'openrouter', model: 'nvidia/nemotron-3-ultra-550b-a55b:free', family: 'nvidia', family_name: 'NVIDIA', line: 'Nemotron', route: 'api' };
+const CLAUDE = { source: 'claude-code:default', provider: 'claude-code', model: 'default', family: 'anthropic', family_name: 'Anthropic', line: 'Claude', route: 'agent' };
+const connectionsBody = (chatModel: unknown) => ({ providers: [], agents: [], others: [], notes: [], warning: null, chat_model: chatModel, settings_problem: null });
 const entry = (over: Record<string, unknown> = {}) => ({ at: '2026-12-21T10:00:00Z', role: 'assistant', text: 'hi', disclaimer: false, ...over });
 
 class FakeSocket implements SocketLike {
@@ -39,7 +42,12 @@ function rig(states: Record<string, PanelState> = { 'chat-1': { type: 'chat', gr
 }
 
 /** A fake server: each call is answered from the current values of `server`. */
-const server = { history: { entries: [] as unknown[], problem: '' }, job: { ...idle } as Record<string, unknown>, post: { status: 202, body: { job: 2 } } as { status: number; body: unknown } };
+const server = {
+  history: { entries: [] as unknown[], problem: '' },
+  job: { ...idle } as Record<string, unknown>,
+  post: { status: 202, body: { job: 2 } } as { status: number; body: unknown },
+  connections: { status: 200, body: connectionsBody(null) as unknown } as { status: number; body: unknown },
+};
 let calls: { method: string; url: string; body: unknown }[] = [];
 
 beforeEach(() => {
@@ -47,6 +55,7 @@ beforeEach(() => {
   server.history = { entries: [], problem: '' };
   server.job = { ...idle };
   server.post = { status: 202, body: { job: 2 } };
+  server.connections = { status: 200, body: connectionsBody(null) };
   calls = [];
   vi.stubGlobal(
     'fetch',
@@ -56,6 +65,7 @@ beforeEach(() => {
       if (url === '/api/chat/history') return respond(200, method === 'DELETE' ? { deleted: 1 } : server.history);
       if (url === '/api/chat/job') return respond(200, server.job);
       if (url === '/api/chat' || url === '/api/chat/confirm') return respond(server.post.status, server.post.body);
+      if (url === '/api/connections') return respond(server.connections.status, server.connections.body);
       return respond(404, {});
     }),
   );
@@ -91,6 +101,8 @@ const enter = (box: HTMLElement, shift = false): KeyboardEvent => {
   box.dispatchEvent(e);
   return e;
 };
+const tab = (p: ChatPanel, view: string): HTMLButtonElement => q<HTMLButtonElement>(p, `.chat-tab[data-view="${view}"]`);
+const badge = (p: ChatPanel): string => q(p, '.chat-badge-text').textContent ?? '';
 const posts = () => calls.filter((c) => c.method === 'POST');
 
 describe('the chat panel', () => {
@@ -243,28 +255,28 @@ describe('the chat panel', () => {
     expect(r.sizeColumn).toHaveBeenLastCalledWith('chat-1', DEFAULT_WIDE_PX);
   });
 
-  it('Settings switches the view and Back returns to the conversation', async () => {
+  it('the Settings tab switches the view and the Chat tab returns to the conversation', async () => {
     const r = rig();
     const p = await open(r);
-    q(p, '.chat-settings-btn').click();
+    tab(p, 'settings').click();
     await settle();
     expect(r.states['chat-1']!.view).toBe('settings');
     expect(q(p, '.chat-main').hidden).toBe(true);
     expect(q(p, '.settings')).not.toBeNull();
-    q(p, '.chat-settings-btn').click();
+    tab(p, 'chat').click();
     expect(r.states['chat-1']!.view).toBe('chat');
     expect(q(p, '.chat-main').hidden).toBe(false);
     expect(q(p, '.settings')).toBeNull(); // dropped, so no key field outlives it
   });
 
-  it('Help shows the help text in the column and Back returns', async () => {
+  it('the Help tab shows the help text in the column and the Chat tab returns', async () => {
     const r = rig();
     const p = await open(r);
-    q(p, '.chat-help-btn').click();
+    tab(p, 'help').click();
     expect(r.states['chat-1']!.view).toBe('help');
     expect(q(p, '.chat-side').textContent).toContain('Using Athena safely');
     expect(q(p, '.chat-main').hidden).toBe(true);
-    q(p, '.chat-help-btn').click();
+    tab(p, 'chat').click();
     expect(r.states['chat-1']!.view).toBe('chat');
   });
 
@@ -274,8 +286,7 @@ describe('the chat panel', () => {
     expect(q(p, '.chat-side').hidden).toBe(false);
     expect(q(p, '.chat-side').textContent).toContain('Using Athena safely');
     expect(q(p, '.chat-side').textContent).toContain('may breach the vendor');
-    q(p, '.chat-help-btn').click(); // Back
-    q(p, '.chat-settings-btn').click();
+    tab(p, 'settings').click();
     expect(q(p, '.settings')).not.toBeNull();
     expect(q(p, '.help-text')).toBeNull();
   });
@@ -283,6 +294,164 @@ describe('the chat panel', () => {
   it('the strip says working while a turn runs', async () => {
     server.job = { ...idle, state: 'running' };
     const p = await open(rig({ 'chat-1': { type: 'chat', group: 'none', shrunk: true } }));
-    expect(q(p, '.chat-strip').textContent).toBe('Chatworking');
+    expect(q(p, '.chat-strip').textContent).toBe('no modelworking'); // the model line and the working state, and nothing else
+  });
+});
+
+describe('the model badge, tabs and strip', () => {
+  it('the badge shows the next model from /api/connections', async () => {
+    server.connections.body = connectionsBody(NEMO);
+    const p = await open();
+    expect(calls.some((c) => c.method === 'GET' && c.url === '/api/connections')).toBe(true);
+    expect(badge(p)).toBe('next: Nemotron · NVIDIA · API key (openrouter)');
+    expect(q(p, '.chat-badge-dot').classList.contains('ok')).toBe(true);
+  });
+
+  it('with no model set up the badge says so and its dot is not green', async () => {
+    server.connections.body = connectionsBody(null);
+    const p = await open();
+    expect(badge(p)).toBe('no model set up');
+    expect(q(p, '.chat-badge-dot').classList.contains('ok')).toBe(false);
+  });
+
+  it('a connections answer that cannot be read does not claim that no model is set up', async () => {
+    server.connections = { status: 502, body: { error: 'the connections could not be reached now' } };
+    const p = await open();
+    expect(badge(p)).not.toContain('no model set up');
+    expect(badge(p)).toBe('the model could not be read');
+    expect(q(p, '.chat-badge-dot').classList.contains('ok')).toBe(false);
+  });
+
+  it('the badge shows the model that answered after a done job', async () => {
+    server.connections.body = connectionsBody(NEMO);
+    const p = await open();
+    server.job = { ...idle, id: 2, state: 'running', step: { n: 1, tool: null, say: '' } };
+    enter(type(p, 'what is SBIN'));
+    await settle();
+    expect(badge(p)).toBe('next: Nemotron · NVIDIA · API key (openrouter)'); // still the next model while the turn runs
+    server.history = { entries: [entry({ role: 'user', text: 'what is SBIN' }), entry({ text: 'A bank.' })], problem: '' };
+    server.job = { ...idle, id: 2, state: 'done', reply: 'A bank.', steps: 2, route: 'model', model: CLAUDE };
+    await settle(POLL_MS);
+    expect(badge(p)).toBe('Claude · Anthropic · coding agent (claude-code)'); // not prefixed: this is the one that answered
+    expect(q(p, '.chat-badge-dot').classList.contains('ok')).toBe(true);
+  });
+
+  it('a fast answer shows answered directly', async () => {
+    server.connections.body = connectionsBody(null); // no model at all: the direct answer still works
+    const p = await open();
+    server.job = { ...idle, id: 2, state: 'running' };
+    enter(type(p, 'price of SBIN'));
+    await settle();
+    server.history = { entries: [entry({ role: 'user', text: 'price of SBIN' }), entry({ text: 'SBIN closed at 800.' })], problem: '' };
+    server.job = { ...idle, id: 2, state: 'done', reply: 'SBIN closed at 800.', steps: 1, route: 'fast', model: null };
+    await settle(POLL_MS);
+    expect(badge(p)).toBe('answered directly · no model');
+    expect(q(p, '.chat-badge-dot').classList.contains('ok')).toBe(true); // green: the fast path can answer
+  });
+
+  it('a done job with no readable badge keeps the next-model line', async () => {
+    server.connections.body = connectionsBody(NEMO);
+    server.job = { ...idle, id: 3, state: 'done', reply: 'x', steps: 1, route: 'model', model: { source: 5 } };
+    const p = await open();
+    expect(badge(p)).toBe('next: Nemotron · NVIDIA · API key (openrouter)');
+  });
+
+  it('tabs switch views and keep state.view', async () => {
+    const r = rig();
+    const p = await open(r);
+    const list = q(p, '.chat-tabs');
+    expect(list.getAttribute('role')).toBe('tablist');
+    const tabs = [...list.querySelectorAll<HTMLButtonElement>('button[role="tab"]')];
+    expect(tabs.map((t) => t.textContent)).toEqual(['Chat', 'Connections', 'Settings', 'Help']);
+    expect(tabs.map((t) => t.getAttribute('aria-selected'))).toEqual(['true', 'false', 'false', 'false']);
+    for (const view of ['connections', 'settings', 'help', 'chat']) {
+      tab(p, view).click();
+      await settle();
+      expect(r.states['chat-1']!.view).toBe(view);
+      expect(tabs.map((t) => t.getAttribute('aria-selected') === 'true')).toEqual(['chat', 'connections', 'settings', 'help'].map((v) => v === view));
+      expect(q(p, '.chat-main').hidden).toBe(view !== 'chat');
+      expect(q(p, '.chat-side').hidden).toBe(view === 'chat');
+      expect(q(p, '.conn') !== null).toBe(view === 'connections');
+      expect(q(p, '.settings') !== null).toBe(view === 'settings');
+      expect(q(p, '.help-text') !== null).toBe(view === 'help');
+    }
+    expect(r.changed).toHaveBeenCalled();
+    // the saved view is where a new panel starts
+    tab(p, 'connections').click();
+    p.dispose();
+    document.body.replaceChildren();
+    const again = await open(rig(r.states));
+    expect(tab(again, 'connections').getAttribute('aria-selected')).toBe('true');
+    expect(q(again, '.conn')).not.toBeNull();
+  });
+
+  it('leaving a tab reads the next model again, so a changed order shows', async () => {
+    server.connections.body = connectionsBody(NEMO);
+    const p = await open();
+    tab(p, 'settings').click();
+    await settle();
+    server.connections.body = connectionsBody(CLAUDE);
+    tab(p, 'chat').click();
+    await settle();
+    expect(badge(p)).toBe('next: Claude · Anthropic · coding agent (claude-code)');
+  });
+
+  it('the badge opens Connections', async () => {
+    const r = rig();
+    const p = await open(r);
+    q<HTMLButtonElement>(p, 'button.chat-badge').click();
+    await settle();
+    expect(r.states['chat-1']!.view).toBe('connections');
+    expect(q(p, '.conn')).not.toBeNull();
+    expect(tab(p, 'connections').getAttribute('aria-selected')).toBe('true');
+  });
+
+  it('the open-connections event expands a strip and shows Connections', async () => {
+    const r = rig({ 'chat-1': { type: 'chat', group: 'none', shrunk: true } });
+    const p = await open(r);
+    expect(p.element.classList.contains('chat-collapsed')).toBe(true);
+    document.dispatchEvent(new CustomEvent('athena:open-connections', { detail: { section: 'broker' } }));
+    await settle();
+    expect(r.states['chat-1']!.shrunk).toBe(false);
+    expect(r.sizeColumn).toHaveBeenLastCalledWith('chat-1', DEFAULT_WIDE_PX);
+    expect(p.element.classList.contains('chat-collapsed')).toBe(false);
+    expect(r.states['chat-1']!.view).toBe('connections');
+    expect(q(p, '.conn')).not.toBeNull();
+  });
+
+  it('the open-connections listener is removed on dispose', async () => {
+    const r = rig();
+    const p = await open(r);
+    p.dispose();
+    document.dispatchEvent(new CustomEvent('athena:open-connections', { detail: {} }));
+    await settle();
+    expect(r.states['chat-1']!.view).toBeUndefined();
+  });
+
+  it('the strip shows the model line', async () => {
+    server.connections.body = connectionsBody(NEMO);
+    const p = await open(rig({ 'chat-1': { type: 'chat', group: 'none', shrunk: true } }));
+    expect(q(p, '.chat-strip').textContent).toBe('Nemotron');
+    server.job = { ...idle, state: 'running' };
+    const busy = await open(rig({ 'chat-1': { type: 'chat', group: 'none', shrunk: true } }));
+    expect(q(busy, '.chat-strip').textContent).toBe('Nemotronworking');
+    server.connections.body = connectionsBody(null);
+    const none = await open(rig({ 'chat-1': { type: 'chat', group: 'none', shrunk: true } }));
+    expect(q(none, '.chat-strip').textContent).toContain('no model');
+  });
+
+  it('Clear sits in the footer and is hidden off the Chat tab', async () => {
+    const p = await open();
+    const foot = q(p, '.chat-foot');
+    expect(foot.querySelector('.chat-clear-btn')).not.toBeNull();
+    expect(foot.querySelector('.chat-footer')!.textContent).toBe(CHAT_FOOTER);
+    expect(q(p, '.chat-head .chat-clear-btn')).toBeNull();
+    expect(q<HTMLButtonElement>(p, '.chat-clear-btn').hidden).toBe(false);
+    tab(p, 'settings').click();
+    await settle();
+    expect(q<HTMLButtonElement>(p, '.chat-clear-btn').hidden).toBe(true);
+    expect(foot.textContent).toContain(CHAT_FOOTER); // the footer line stays
+    tab(p, 'chat').click();
+    expect(q<HTMLButtonElement>(p, '.chat-clear-btn').hidden).toBe(false);
   });
 });

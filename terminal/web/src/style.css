@@ -771,7 +771,15 @@ abbr.fact { text-decoration: underline dotted; cursor: help; }
 .chat-head { display: flex; align-items: center; gap: 6px; }
 .chat-title { font-weight: 600; margin-right: auto; }
 .chat-strip { display: none; align-items: baseline; gap: 6px; }
-.chat-strip-k { color: var(--fg-dim); }
+.chat-strip-model { display: inline-flex; align-items: center; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
+.chat-badge { display: flex; align-items: center; gap: 6px; width: 100%; text-align: left; background: var(--bg-panel); color: var(--fg); border: 1px solid var(--border); border-radius: 4px; padding: 3px 6px; font: inherit; cursor: pointer; }
+.chat-badge-text { min-width: 0; overflow-wrap: anywhere; }
+.chat-badge-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--fg-dim); }
+.chat-badge-dot.ok { background: var(--up); }
+.chat-tabs { display: flex; flex-wrap: wrap; gap: 2px; border-bottom: 1px solid var(--border); }
+.chat-tab { background: none; color: var(--fg-dim); border: 1px solid transparent; border-bottom: none; border-radius: 4px 4px 0 0; padding: 2px 8px; font: inherit; cursor: pointer; }
+.chat-tab[aria-selected='true'] { color: var(--fg); border-color: var(--border); background: var(--bg-panel); font-weight: 600; }
+.chat-foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .chat-strip-working { color: var(--label); font-weight: 600; }
 .chat-main { display: flex; flex-direction: column; gap: 4px; flex: 1; min-height: 0; }
 .chat-log { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; padding-right: 2px; }
@@ -798,7 +806,7 @@ abbr.fact { text-decoration: underline dotted; cursor: help; }
 .chat.chat-collapsed .chat-strip { display: flex; flex-wrap: wrap; gap: 0 6px; min-width: 0; order: 1; }
 .chat.chat-collapsed .chat-head { order: 2; }
 .chat.chat-collapsed .chat-head > :not(.chat-collapse) { display: none; }
-.chat.chat-collapsed .chat-main, .chat.chat-collapsed .chat-side, .chat.chat-collapsed .chat-footer { display: none !important; }
+.chat.chat-collapsed .chat-main, .chat.chat-collapsed .chat-side, .chat.chat-collapsed .chat-foot, .chat.chat-collapsed .chat-badge, .chat.chat-collapsed .chat-tabs { display: none !important; }
 /* settings area of the chat column */
 .settings { display: flex; flex-direction: column; gap: 8px; }
 .set-section { border: 1px solid var(--border); border-radius: 4px; padding: 6px; display: flex; flex-direction: column; gap: 4px; }

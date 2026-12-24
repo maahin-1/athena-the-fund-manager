@@ -436,6 +436,24 @@ describe('loading', () => {
     expect(text()).toContain('a key or settings file cannot be read');
   });
 
+  it('a section asked for before the data is drawn is shown when it is', async () => {
+    const scrolled: Element[] = [];
+    Element.prototype.scrollIntoView = function (this: Element) {
+      scrolled.push(this);
+    };
+    view = new ConnectionsView();
+    document.body.append(view.element);
+    view.showSection('broker'); // asked at once, as the chat column does on the open-connections event
+    expect(scrolled).toEqual([]);
+    await settle();
+    expect(scrolled).toHaveLength(1);
+    expect(scrolled[0]!.classList.contains('conn-broker')).toBe(true);
+    view.showSection('nonsense<script>');
+    await settle();
+    expect(scrolled).toHaveLength(1);
+    delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+  });
+
   it('every successful read is passed to the owner of the view', async () => {
     const seen: unknown[] = [];
     view = new ConnectionsView({ onData: (d) => seen.push(d) });

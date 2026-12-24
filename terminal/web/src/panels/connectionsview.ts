@@ -56,6 +56,7 @@ export class ConnectionsView {
   private readonly agentNotes = new Map<string, Note>();
   private disposed = false;
   private readonly keyInputs = new Map<string, HTMLInputElement>();
+  private pendingSection = '';
 
   constructor(private readonly options: ConnectionsOptions = {}) {
     this.paint();
@@ -67,10 +68,21 @@ export class ConnectionsView {
     this.paint();
   }
 
-  /** Bring a section into view (`broker`, `providers`, `agents`, `unsupported`, `notes`). */
+  /** Bring a section into view (`broker`, `providers`, `agents`, `unsupported`, `notes`): now when it is drawn, else as soon as it is. */
   showSection(name: string): void {
-    const target = this.element.querySelector<HTMLElement>(`.conn-${name.replace(/[^a-z]/g, '')}`);
-    target?.scrollIntoView?.({ block: 'start' });
+    this.pendingSection = name.replace(/[^a-z]/g, '');
+    this.flushSection();
+  }
+
+  private flushSection(): void {
+    if (!this.pendingSection) return;
+    const target = this.element.querySelector<HTMLElement>(`.conn-${this.pendingSection}`);
+    if (!target) {
+      if (this.data) this.pendingSection = ''; // drawn, and not there: nothing to wait for
+      return;
+    }
+    this.pendingSection = '';
+    target.scrollIntoView?.({ block: 'start' });
   }
 
   // ---- reading -------------------------------------------------------------------------------------------------------------------------
@@ -331,6 +343,7 @@ export class ConnectionsView {
     }
     if (d.problem) this.element.append(el('div', 'note pf-bad conn-settings-problem', d.problem));
     this.element.append(this.providersSection(d), this.agentsSection(d), this.unsupportedSection(d), this.brokerSection(), this.notesSection(d));
+    this.flushSection();
     focused?.focus(); // a repaint (the sign-in poll) must not take the cursor out of a key field
   }
 
