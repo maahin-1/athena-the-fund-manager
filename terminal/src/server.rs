@@ -1235,6 +1235,149 @@ async fn models_settings_put(State(state): State<AppState>, body: Bytes) -> Resp
     }
 }
 
+/// The helper's words for the three role picks, in the fixed order specialist, judge, chat: `<role>.route=`, `<role>.model=` and `<role>.fallback=` for each, nine in all. A role sent as null is Automatic: its route is `none`,
+/// and its model `none` and fallback `true` are ignored by the helper. Every field is checked here, and a refusal is fixed text that never repeats the body.
+fn picks_args(body: &[u8]) -> Result<Vec<String>, &'static str> {
+    use crate::models::{model_id_ok, route_ok, PICK_ROLES};
+    const SHAPE: &str = "the body must be JSON with specialist, judge and chat, each null or {route, model, fallback}";
+    const ROUTE: &str = "That route is not one this program knows.";
+    const MODEL: &str = "A model id is 1 to 100 letters, digits and . _ : / [ ] -, starting with a letter or digit.";
+    let map = json_object(body).ok_or(SHAPE)?;
+    if map.len() != PICK_ROLES.len() || PICK_ROLES.iter().any(|role| !map.contains_key(*role)) {
+        return Err(SHAPE);
+    }
+    let mut args = Vec::with_capacity(3 * PICK_ROLES.len());
+    for role in PICK_ROLES {
+        match &map[role] {
+            serde_json::Value::Null => args.extend([format!("{role}.route=none"), format!("{role}.model=none"), format!("{role}.fallback=true")]),
+            serde_json::Value::Object(pick) => {
+                if pick.len() != 3 {
+                    return Err(SHAPE);
+                }
+                let (Some(route), Some(model), Some(fallback)) = (pick.get("route").and_then(|v| v.as_str()), pick.get("model").and_then(|v| v.as_str()), pick.get("fallback").and_then(|v| v.as_bool())) else {
+                    return Err(SHAPE);
+                };
+                if !route_ok(route) {
+                    return Err(ROUTE);
+                }
+                if !model_id_ok(model) {
+                    return Err(MODEL);
+                }
+                args.extend([format!("{role}.route={route}"), format!("{role}.model={model}"), format!("{role}.fallback={fallback}")]);
+            }
+            _ => return Err(SHAPE),
+        }
+    }
+    Ok(args)
+}
+
+/// The helper's words for an other API: `id=`, `label=`, `base_url=` and one `model=` for each of 1 to 8 model ids (at most 11). Shapes only; the address rules and the count of connections are Python's.
+fn custom_args(id: &str, body: &[u8]) -> Result<Vec<String>, &'static str> {
+    use crate::models::{base_url_refusal, label_ok, model_id_ok, CUSTOM_MODELS_MAX};
+    const SHAPE: &str = "the body must be JSON with label, base_url and models (a list of model ids)";
+    const LABEL: &str = "A label is 1 to 40 characters with no control characters.";
+    const MODEL: &str = "A model id is 1 to 100 letters, digits and . _ : / [ ] -, starting with a letter or digit.";
+    const COUNT: &str = "A connection lists 1 to 8 model ids.";
+    if !crate::models::custom_id_ok(id) {
+        return Err(CUSTOM_ID_TEXT);
+    }
+    let map = json_object(body).ok_or(SHAPE)?;
+    if map.len() != 3 {
+        return Err(SHAPE);
+    }
+    let (Some(label), Some(base_url), Some(models)) = (map.get("label").and_then(|v| v.as_str()), map.get("base_url").and_then(|v| v.as_str()), map.get("models").and_then(|v| v.as_array())) else {
+        return Err(SHAPE);
+    };
+    if !label_ok(label) {
+        return Err(LABEL);
+    }
+    if let Some(why) = base_url_refusal(base_url) {
+        return Err(why);
+    }
+    if !(1..=CUSTOM_MODELS_MAX).contains(&models.len()) {
+        return Err(COUNT);
+    }
+    let mut args = vec![format!("id={id}"), format!("label={label}"), format!("base_url={base_url}")];
+    for model in models {
+        match model.as_str() {
+            Some(m) if model_id_ok(m) => args.push(format!("model={m}")),
+            _ => return Err(MODEL),
+        }
+    }
+    Ok(args)
+}
+
+const CUSTOM_ID_TEXT: &str = "A name is 1 to 24 lowercase letters, digits and -, starting with a letter.";
+
+/// The model picker's view: every route with its models and state, the picks, the other APIs. Nothing is cached and no model is called.
+async fn models_picker_get(State(state): State<AppState>) -> Response {
+    match state.models.ask(HelperOp::ModelsPicker, Vec::new()).await {
+        Ok(data) => Json(data).into_response(),
+        Err(fault) => chat_fault(fault, StatusCode::BAD_GATEWAY),
+    }
+}
+
+async fn models_picks_put(State(state): State<AppState>, body: Bytes) -> Response {
+    let args = match picks_args(&body) {
+        Ok(args) => args,
+        Err(error) => return models_bad_request(error.into()),
+    };
+    match state.models.ask(HelperOp::ModelsPicksSave, args).await {
+        Ok(data) => Json(data).into_response(),
+        Err(fault) => chat_fault(fault, StatusCode::BAD_REQUEST),
+    }
+}
+
+async fn models_custom_put(State(state): State<AppState>, Path(id): Path<String>, body: Bytes) -> Response {
+    let args = match custom_args(&id, &body) {
+        Ok(args) => args,
+        Err(error) => return models_bad_request(error.into()),
+    };
+    match state.models.ask(HelperOp::ModelsCustomSave, args).await {
+        Ok(data) => Json(data).into_response(),
+        Err(fault) => chat_fault(fault, StatusCode::BAD_REQUEST),
+    }
+}
+
+async fn models_custom_delete(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    if !crate::models::custom_id_ok(&id) {
+        return models_bad_request(CUSTOM_ID_TEXT.into());
+    }
+    match state.models.ask(HelperOp::ModelsCustomDelete, vec![format!("id={id}")]).await {
+        Ok(data) => Json(data).into_response(),
+        Err(fault) => chat_fault(fault, StatusCode::BAD_REQUEST),
+    }
+}
+
+/// Store the key of an other API. Read by hand like `models_key_put`: a JSON extractor's refusal quotes what it could not take, which here is a key. The answer is 204 and holds nothing.
+async fn models_custom_key_put(State(state): State<AppState>, Path(id): Path<String>, body: Bytes) -> Response {
+    use crate::models::{custom_id_ok, key_shape_ok};
+    if !custom_id_ok(&id) {
+        return models_bad_request(CUSTOM_ID_TEXT.into());
+    }
+    let map = json_object(&body);
+    let Some(value) = map.as_ref().and_then(|m| m.get("value")).and_then(|v| v.as_str()) else {
+        return models_bad_request("the body must be JSON with the key as the text field value".into());
+    };
+    if !key_shape_ok(value) {
+        return models_bad_request("a key is one word of 1 to 256 ASCII characters".into());
+    }
+    match state.models.ask(HelperOp::ModelsCustomKeySet, vec![format!("id={id}"), value.to_string()]).await {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(fault) => chat_fault(fault, StatusCode::BAD_REQUEST),
+    }
+}
+
+async fn models_custom_key_delete(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    if !crate::models::custom_id_ok(&id) {
+        return models_bad_request(CUSTOM_ID_TEXT.into());
+    }
+    match state.models.ask(HelperOp::ModelsCustomKeyDelete, vec![format!("id={id}")]).await {
+        Ok(data) => Json(data).into_response(),
+        Err(fault) => chat_fault(fault, StatusCode::BAD_REQUEST),
+    }
+}
+
 async fn models_check_post(State(state): State<AppState>, body: Bytes) -> Response {
     use crate::models::CheckStart;
     let map = json_object(&body);
@@ -1580,6 +1723,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/models/status", get(api_models_status))
         .route("/api/models/keys/:provider", axum::routing::put(models_key_put).delete(models_key_delete).layer(axum::extract::DefaultBodyLimit::max(KEY_BODY_MAX)))
         .route("/api/models/settings", axum::routing::put(models_settings_put).layer(axum::extract::DefaultBodyLimit::max(SETTINGS_BODY_MAX)))
+        .route("/api/models/picker", get(models_picker_get))
+        .route("/api/models/picks", axum::routing::put(models_picks_put).layer(axum::extract::DefaultBodyLimit::max(SETTINGS_BODY_MAX)))
+        .route("/api/models/custom/:id", axum::routing::put(models_custom_put).delete(models_custom_delete).layer(axum::extract::DefaultBodyLimit::max(SETTINGS_BODY_MAX)))
+        .route("/api/models/custom/:id/key", axum::routing::put(models_custom_key_put).delete(models_custom_key_delete).layer(axum::extract::DefaultBodyLimit::max(KEY_BODY_MAX)))
         .route("/api/models/check", get(models_check_get).post(models_check_post).layer(axum::extract::DefaultBodyLimit::max(SETTINGS_BODY_MAX)))
         .route("/api/connections", get(connections_get))
         .route("/api/brokers/guide", get(broker_guide_get))
@@ -2967,6 +3114,10 @@ for line in sys.stdin:
         ("/api/models/status", "/api/models/status", false),
         ("/api/models/keys/:provider", "/api/models/keys/openai", false),
         ("/api/models/settings", "/api/models/settings", false),
+        ("/api/models/picker", "/api/models/picker", false),
+        ("/api/models/picks", "/api/models/picks", false),
+        ("/api/models/custom/:id", "/api/models/custom/ollama", false),
+        ("/api/models/custom/:id/key", "/api/models/custom/ollama/key", false),
         ("/api/models/check", "/api/models/check", false),
         ("/api/connections", "/api/connections", false),
         ("/api/brokers/guide", "/api/brokers/guide", false),
@@ -3600,6 +3751,282 @@ for line in sys.stdin:
         stop.cancel();
     }
 
+    // ---- the model picker: the view, the picks, other OpenAI-compatible APIs and their keys ----
+
+    fn picker_ops(op: HelperOp) -> HelperResult {
+        envelope(match op {
+            HelperOp::ModelsPicker => r#"{"ok":true,"data":{"roles":["specialist","judge","chat"],"routes":[],"picks":{"specialist":null,"judge":null,"chat":null},"problem":null}}"#,
+            HelperOp::ModelsPicksSave => r#"{"ok":true,"data":{"picks":{"specialist":null,"judge":null,"chat":null}}}"#,
+            HelperOp::ModelsCustomSave => r#"{"ok":true,"data":{"id":"ollama","label":"Ollama","base_url":"http://127.0.0.1:11434/v1","models":["llama3.1:8b"],"key":"not set"}}"#,
+            HelperOp::ModelsCustomDelete => r#"{"ok":true,"data":{"id":"ollama","deleted":true,"picks_cleared":["judge"]}}"#,
+            HelperOp::ModelsCustomKeySet => r#"{"ok":true,"data":{"id":"ollama","key":"set"}}"#,
+            _ => r#"{"ok":true,"data":{"id":"ollama","key":"not set"}}"#,
+        })
+    }
+
+    const PICKER_ROUTES: [(&str, &str); 6] = [
+        ("GET", "/api/models/picker"),
+        ("PUT", "/api/models/picks"),
+        ("PUT", "/api/models/custom/ollama"),
+        ("DELETE", "/api/models/custom/ollama"),
+        ("PUT", "/api/models/custom/ollama/key"),
+        ("DELETE", "/api/models/custom/ollama/key"),
+    ];
+
+    const PICKS_NONE: &str = r#"{"specialist":null,"judge":null,"chat":null}"#;
+
+    #[tokio::test]
+    async fn picker_routes_need_token_and_same_origin() {
+        let (port, _state, stop, asked) = start_models(picker_ops).await;
+        let plain = reqwest::Client::new();
+        for (method, path) in PICKER_ROUTES {
+            let method = Method::from_bytes(method.as_bytes()).unwrap();
+            let url = format!("http://127.0.0.1:{port}{path}");
+            let body = serde_json::json!({"value": KEY}).to_string();
+            let none = plain.request(method.clone(), &url).header("content-type", "application/json").body(body.clone()).send().await.unwrap();
+            assert_eq!(none.status(), 403, "no token: {method} {path}");
+            assert_eq!(none.json::<serde_json::Value>().await.unwrap()["code"], "token", "{method} {path}");
+            let wrong = plain.request(method.clone(), &url).header(TOKEN_HEADER, "f".repeat(64)).body(body.clone()).send().await.unwrap();
+            assert_eq!(wrong.status(), 403, "wrong token: {method} {path}");
+            let cross = client().request(method.clone(), &url).header("Sec-Fetch-Site", "cross-site").body(body.clone()).send().await.unwrap();
+            assert_eq!(cross.status(), 403, "cross-site: {method} {path}");
+            let foreign = client().request(method.clone(), &url).header("Origin", "http://evil.test").body(body.clone()).send().await.unwrap();
+            assert_eq!(foreign.status(), 403, "foreign origin: {method} {path}");
+            assert!(!foreign.text().await.unwrap().contains(KEY), "{method} {path}");
+        }
+        assert_eq!(asked.lock().unwrap().len(), 0, "a refused request never reaches the helper");
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn picker_route_table() {
+        // the new paths are in ROUTES, private for every method
+        for (pattern, concrete) in [("/api/models/picker", "/api/models/picker"), ("/api/models/picks", "/api/models/picks"), ("/api/models/custom/:id", "/api/models/custom/ollama"), ("/api/models/custom/:id/key", "/api/models/custom/ollama/key")] {
+            assert!(ROUTES.iter().any(|r| r.0 == pattern && r.1 == concrete && !r.2), "{pattern}");
+            for method in [Method::GET, Method::HEAD, Method::POST, Method::PUT, Method::DELETE] {
+                assert_eq!(access(&method, concrete), Access::Private, "{method} {concrete}");
+            }
+        }
+        // and each is served by the right method only, with the right answer
+        let (port, _state, stop, asked) = start_models(picker_ops).await;
+        let r = page_request(port, Method::GET, "/api/models/picker").send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.json::<serde_json::Value>().await.unwrap()["roles"], serde_json::json!(["specialist", "judge", "chat"]));
+        let r = page_request(port, Method::PUT, "/api/models/custom/ollama").json(&serde_json::json!({"label": "Ollama", "base_url": "http://127.0.0.1:11434/v1", "models": ["llama3.1:8b"]})).send().await.unwrap();
+        assert_eq!((r.status().as_u16(), r.json::<serde_json::Value>().await.unwrap()["key"].clone()), (200, serde_json::json!("not set")));
+        let r = page_request(port, Method::DELETE, "/api/models/custom/ollama").send().await.unwrap();
+        assert_eq!((r.status().as_u16(), r.json::<serde_json::Value>().await.unwrap()["picks_cleared"].clone()), (200, serde_json::json!(["judge"])));
+        let r = page_request(port, Method::DELETE, "/api/models/custom/ollama/key").send().await.unwrap();
+        assert_eq!((r.status().as_u16(), r.json::<serde_json::Value>().await.unwrap()["key"].clone()), (200, serde_json::json!("not set")));
+        assert_eq!(page_request(port, Method::POST, "/api/models/picks").send().await.unwrap().status(), 405);
+        assert_eq!(page_request(port, Method::GET, "/api/models/custom/ollama").send().await.unwrap().status(), 405);
+        let ops: Vec<HelperOp> = asked.lock().unwrap().iter().map(|a| a.0).collect();
+        assert_eq!(ops, [HelperOp::ModelsPicker, HelperOp::ModelsCustomSave, HelperOp::ModelsCustomDelete, HelperOp::ModelsCustomKeyDelete]);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn picks_put_refuses_bad_bodies_before_the_helper() {
+        let (port, _state, stop, asked) = start_models(picker_ops).await;
+        let p = |route: &str, model: &str| serde_json::json!({"route": route, "model": model, "fallback": true});
+        let long_model = "a".repeat(101);
+        let bad: Vec<(String, String)> = vec![
+            ("not json".into(), "not json".into()),
+            ("an array".into(), "[]".into()),
+            ("a string".into(), r#""specialist""#.into()),
+            ("empty".into(), "{}".into()),
+            ("a role missing".into(), r#"{"specialist":null,"judge":null}"#.into()),
+            ("an unknown role".into(), r#"{"specialist":null,"judge":null,"chat":null,"boss":null}"#.into()),
+            ("a role as text".into(), r#"{"specialist":"openai","judge":null,"chat":null}"#.into()),
+            ("an unknown route".into(), serde_json::json!({"specialist": p("azure", "m"), "judge": null, "chat": null}).to_string()),
+            ("route none".into(), serde_json::json!({"specialist": p("none", "m"), "judge": null, "chat": null}).to_string()),
+            ("a bad custom id".into(), serde_json::json!({"specialist": null, "judge": p("custom:A", "m"), "chat": null}).to_string()),
+            ("a custom id that is a provider".into(), serde_json::json!({"specialist": null, "judge": p("custom:openai", "m"), "chat": null}).to_string()),
+            ("a bad model".into(), serde_json::json!({"specialist": null, "judge": null, "chat": p("openai", "-x")}).to_string()),
+            ("a model with a space".into(), serde_json::json!({"specialist": null, "judge": null, "chat": p("openai", "a b")}).to_string()),
+            ("a long model".into(), serde_json::json!({"specialist": null, "judge": null, "chat": p("openai", &long_model)}).to_string()),
+            ("a model that is a number".into(), r#"{"specialist":{"route":"openai","model":5,"fallback":true},"judge":null,"chat":null}"#.into()),
+            ("a fallback as text".into(), r#"{"specialist":{"route":"openai","model":"m","fallback":"true"},"judge":null,"chat":null}"#.into()),
+            ("a fallback missing".into(), r#"{"specialist":{"route":"openai","model":"m"},"judge":null,"chat":null}"#.into()),
+            ("a model missing".into(), r#"{"specialist":{"route":"openai","fallback":true},"judge":null,"chat":null}"#.into()),
+            ("a pick with an extra field".into(), r#"{"specialist":{"route":"openai","model":"m","fallback":true,"x":1},"judge":null,"chat":null}"#.into()),
+        ];
+        for (what, body) in bad {
+            let r = page_request(port, Method::PUT, "/api/models/picks").header("content-type", "application/json").body(body).send().await.unwrap();
+            assert_eq!(r.status(), 400, "{what}");
+            let text = r.text().await.unwrap();
+            assert!(serde_json::from_str::<serde_json::Value>(&text).unwrap()["error"].is_string(), "{what}: {text}");
+            assert!(!text.contains(&long_model), "{what}: the refusal repeats the value");
+        }
+        assert_eq!(asked.lock().unwrap().len(), 0, "the helper was not asked");
+        // and a good body is
+        let r = page_request(port, Method::PUT, "/api/models/picks").header("content-type", "application/json").body(PICKS_NONE).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(asked.lock().unwrap().len(), 1);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn picks_put_passes_words_in_fixed_order() {
+        let (port, _state, stop, asked) = start_models(picker_ops).await;
+        // the keys are sent in the opposite order, and one role is automatic
+        let body = r#"{"chat":{"route":"custom:ollama","model":"llama3.1:8b","fallback":false},"judge":null,"specialist":{"route":"claude-code","model":"sonnet","fallback":true}}"#;
+        let r = page_request(port, Method::PUT, "/api/models/picks").header("content-type", "application/json").body(body).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.json::<serde_json::Value>().await.unwrap(), serde_json::json!({"picks": {"specialist": null, "judge": null, "chat": null}}));
+        let sent = asked.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, HelperOp::ModelsPicksSave);
+        let words: Vec<&str> = sent[0].1.iter().map(String::as_str).collect();
+        assert_eq!(
+            words,
+            ["specialist.route=claude-code", "specialist.model=sonnet", "specialist.fallback=true", "judge.route=none", "judge.model=none", "judge.fallback=true", "chat.route=custom:ollama", "chat.model=llama3.1:8b", "chat.fallback=false"]
+        );
+        assert_eq!(words.len(), 9);
+        assert!(words.len() <= crate::helper::MAX_ARGS_IN_HELPER);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn picks_put_passes_the_helpers_refusal_a_store_fault_and_a_busy_helper_on() {
+        let (port, _state, stop, _asked) = start_models(|_| envelope(r#"{"ok":false,"error":"Codex is not connected: not supported","hint":"pick another"}"#)).await;
+        let r = page_request(port, Method::PUT, "/api/models/picks").header("content-type", "application/json").body(PICKS_NONE).send().await.unwrap();
+        assert_eq!(r.status(), 400);
+        assert_eq!(r.json::<serde_json::Value>().await.unwrap(), serde_json::json!({"error": "Codex is not connected: not supported", "hint": "pick another"}));
+        stop.cancel();
+        let (port, _state, stop, _asked) = start_models(|_| envelope(r#"{"ok":false,"error":"models.json cannot be written","hint":"check the folder","fault":"store"}"#)).await;
+        assert_eq!(page_request(port, Method::PUT, "/api/models/picks").header("content-type", "application/json").body(PICKS_NONE).send().await.unwrap().status(), 500);
+        assert_eq!(page_request(port, Method::GET, "/api/models/picker").send().await.unwrap().status(), 500);
+        stop.cancel();
+        let (port, _state, stop, _asked) = start_models(|_| HelperResult::Refused(crate::bounded::Refusal::QueueFull { capacity: 8 })).await;
+        for (method, path) in PICKER_ROUTES {
+            let method = Method::from_bytes(method.as_bytes()).unwrap();
+            let r = page_request(port, method.clone(), path).header("content-type", "application/json").body(PICKS_NONE).send().await.unwrap();
+            assert!(r.status() == 503 || r.status() == 400, "{method} {path}: {}", r.status());
+        }
+        assert_eq!(page_request(port, Method::GET, "/api/models/picker").send().await.unwrap().status(), 503);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn custom_put_passes_words_and_refuses_bad_bodies_before_the_helper() {
+        let (port, _state, stop, asked) = start_models(picker_ops).await;
+        let good = serde_json::json!({"label": "Ollama on this PC", "base_url": "http://127.0.0.1:11434/v1", "models": ["llama3.1:8b", "qwen2.5:7b"]});
+        let r = page_request(port, Method::PUT, "/api/models/custom/ollama").json(&good).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(
+            *asked.lock().unwrap(),
+            vec![(HelperOp::ModelsCustomSave, ["id=ollama", "label=Ollama on this PC", "base_url=http://127.0.0.1:11434/v1", "model=llama3.1:8b", "model=qwen2.5:7b"].map(String::from).to_vec())]
+        );
+        asked.lock().unwrap().clear();
+        let nine = vec!["m"; 9];
+        let eight = vec!["m"; 8];
+        let ok_url = "https://api.example.com/v1";
+        let cases: Vec<(&str, &str, serde_json::Value)> = vec![
+            ("openai", "a provider's name", serde_json::json!({"label": "L", "base_url": ok_url, "models": ["m"]})),
+            ("claude-code", "an agent's name", serde_json::json!({"label": "L", "base_url": ok_url, "models": ["m"]})),
+            ("Ollama", "an upper-case id", serde_json::json!({"label": "L", "base_url": ok_url, "models": ["m"]})),
+            ("a_b", "an underscore id", serde_json::json!({"label": "L", "base_url": ok_url, "models": ["m"]})),
+            ("aaaaaaaaaaaaaaaaaaaaaaaaa", "a 25 character id", serde_json::json!({"label": "L", "base_url": ok_url, "models": ["m"]})),
+            ("x", "an empty label", serde_json::json!({"label": "", "base_url": ok_url, "models": ["m"]})),
+            ("x", "a long label", serde_json::json!({"label": "l".repeat(41), "base_url": ok_url, "models": ["m"]})),
+            ("x", "a label with a newline", serde_json::json!({"label": "a\nb", "base_url": ok_url, "models": ["m"]})),
+            ("x", "a label that is a number", serde_json::json!({"label": 5, "base_url": ok_url, "models": ["m"]})),
+            ("x", "a url with credentials", serde_json::json!({"label": "L", "base_url": "https://user:SECRETWORD@h.test/v1", "models": ["m"]})),
+            ("x", "a url with a query", serde_json::json!({"label": "L", "base_url": "https://h.test/v1?k=SECRETWORD", "models": ["m"]})),
+            ("x", "a url over 200 characters", serde_json::json!({"label": "L", "base_url": format!("https://{}", "a".repeat(193)), "models": ["m"]})),
+            ("x", "an http url that is not this computer", serde_json::json!({"label": "L", "base_url": "http://example.com/v1", "models": ["m"]})),
+            ("x", "a missing url", serde_json::json!({"label": "L", "models": ["m"]})),
+            ("x", "no models", serde_json::json!({"label": "L", "base_url": ok_url, "models": []})),
+            ("x", "nine models", serde_json::json!({"label": "L", "base_url": ok_url, "models": nine})),
+            ("x", "a model that is a number", serde_json::json!({"label": "L", "base_url": ok_url, "models": [5]})),
+            ("x", "a bad model id", serde_json::json!({"label": "L", "base_url": ok_url, "models": ["ok", "-bad"]})),
+            ("x", "models as text", serde_json::json!({"label": "L", "base_url": ok_url, "models": "m"})),
+            ("x", "an extra field", serde_json::json!({"label": "L", "base_url": ok_url, "models": ["m"], "key": "SECRETWORD"})),
+            ("x", "an array body", serde_json::json!([])),
+        ];
+        for (id, what, body) in cases {
+            let r = page_request(port, Method::PUT, &format!("/api/models/custom/{id}")).json(&body).send().await.unwrap();
+            assert_eq!(r.status(), 400, "{what}");
+            let text = r.text().await.unwrap();
+            assert!(serde_json::from_str::<serde_json::Value>(&text).unwrap()["error"].is_string(), "{what}: {text}");
+            assert!(!text.contains("SECRETWORD"), "{what}: {text}");
+        }
+        // eight models are fine
+        let r = page_request(port, Method::PUT, "/api/models/custom/x").json(&serde_json::json!({"label": "L", "base_url": ok_url, "models": eight})).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(asked.lock().unwrap().len(), 1, "only the good body reached the helper");
+        assert_eq!(asked.lock().unwrap()[0].1.len(), 11);
+        // a bad id never reaches the helper on a delete or a key route either
+        for (method, path) in [(Method::DELETE, "/api/models/custom/openai"), (Method::DELETE, "/api/models/custom/A"), (Method::DELETE, "/api/models/custom/openai/key"), (Method::PUT, "/api/models/custom/codex/key")] {
+            let r = page_request(port, method.clone(), path).json(&serde_json::json!({"value": KEY})).send().await.unwrap();
+            assert_eq!(r.status(), 400, "{method} {path}");
+        }
+        assert_eq!(asked.lock().unwrap().len(), 1);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn custom_put_body_over_limit_is_413() {
+        let (port, _state, stop, asked) = start_models(picker_ops).await;
+        let body = serde_json::json!({"label": "L", "base_url": "https://h.test/v1", "models": ["m"], "pad": "x".repeat(8192)});
+        let r = page_request(port, Method::PUT, "/api/models/custom/ollama").json(&body).send().await.unwrap();
+        assert_eq!(r.status(), 413);
+        let r = page_request(port, Method::PUT, "/api/models/picks").header("content-type", "application/json").body(format!(r#"{{"specialist":null,"judge":null,"chat":null,"pad":"{}"}}"#, "x".repeat(8192))).send().await.unwrap();
+        assert_eq!(r.status(), 413);
+        assert_eq!(asked.lock().unwrap().len(), 0);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn custom_key_put_is_204_and_never_echoed() {
+        let (port, _state, stop, asked) = start_models(picker_ops).await;
+        let r = page_request(port, Method::PUT, "/api/models/custom/ollama/key").json(&serde_json::json!({"value": KEY})).send().await.unwrap();
+        assert_eq!(r.status(), 204);
+        assert!(!format!("{:?}", r.headers()).contains(KEY));
+        assert_eq!(r.text().await.unwrap(), "");
+        assert_eq!(*asked.lock().unwrap(), vec![(HelperOp::ModelsCustomKeySet, vec!["id=ollama".to_string(), KEY.to_string()])]);
+        // the pool's own record holds the operation's name only; the work status and the picker view never hold the key
+        for path in ["/api/models/picker", "/api/work"] {
+            let r = page_request(port, Method::GET, path).send().await.unwrap();
+            assert_eq!(r.status(), 200, "{path}");
+            assert!(!r.text().await.unwrap().contains(KEY), "{path}");
+        }
+        // a body that is not a key is refused with fixed text before the helper, and the text never repeats it
+        asked.lock().unwrap().clear();
+        let long = "a".repeat(300);
+        for body in [serde_json::json!({"value": "sk-bad 1234567890"}).to_string(), serde_json::json!({"value": long}).to_string(), serde_json::json!({"value": ""}).to_string(), serde_json::json!({"value": 1234567890}).to_string(), serde_json::json!({}).to_string(), serde_json::json!(KEY).to_string(), "not json sk-bad".to_string()] {
+            let r = page_request(port, Method::PUT, "/api/models/custom/ollama/key").header("content-type", "application/json").body(body.clone()).send().await.unwrap();
+            assert_eq!(r.status(), 400, "{body}");
+            let text = r.text().await.unwrap();
+            assert!(!text.contains("sk-") && !text.contains("aaaa") && !text.contains("1234567890"), "{text}");
+        }
+        assert_eq!(asked.lock().unwrap().len(), 0);
+        // 4 KiB is the limit of a key body
+        let r = page_request(port, Method::PUT, "/api/models/custom/ollama/key").json(&serde_json::json!({"value": KEY, "pad": "x".repeat(4096)})).send().await.unwrap();
+        assert_eq!(r.status(), 413);
+        assert!(!r.text().await.unwrap().contains(KEY));
+        stop.cancel();
+
+        // the helper's refusal, a fault and an unusable reply never carry the key either
+        fn refused(_: HelperOp) -> HelperResult {
+            envelope(r#"{"ok":false,"error":"That connection does not exist.","hint":"add it first"}"#)
+        }
+        fn faulted(_: HelperOp) -> HelperResult {
+            envelope(r#"{"ok":false,"error":"keys.json cannot be written","hint":"check the folder","fault":"store"}"#)
+        }
+        fn garbled(_: HelperOp) -> HelperResult {
+            envelope("Traceback sk-test-1234567890abcdef")
+        }
+        for (reply, expected) in [(refused as fn(HelperOp) -> HelperResult, 400), (faulted, 500), (garbled, 503)] {
+            let (port, _state, stop, _asked) = start_models(reply).await;
+            let r = page_request(port, Method::PUT, "/api/models/custom/ollama/key").json(&serde_json::json!({"value": KEY})).send().await.unwrap();
+            assert_eq!(r.status().as_u16(), expected);
+            assert!(!r.text().await.unwrap().contains(KEY));
+            stop.cancel();
+        }
+    }
+
     // ---- Connections: the status, the broker guide and a coding agent's sign-in ----
 
     fn connection_ops(op: HelperOp) -> HelperResult {
@@ -3972,7 +4399,7 @@ for line in sys.stdin:
         panic!("the turn did not finish");
     }
 
-    const NEW_ROUTES: [(&str, &str); 11] = [
+    const NEW_ROUTES: [(&str, &str); 17] = [
         ("POST", "/api/chat"),
         ("GET", "/api/chat/job"),
         ("POST", "/api/chat/confirm"),
@@ -3984,6 +4411,12 @@ for line in sys.stdin:
         ("POST", "/api/models/check"),
         ("GET", "/api/models/check"),
         ("GET", "/api/setup"),
+        ("GET", "/api/models/picker"),
+        ("PUT", "/api/models/picks"),
+        ("PUT", "/api/models/custom/ollama"),
+        ("DELETE", "/api/models/custom/ollama"),
+        ("PUT", "/api/models/custom/ollama/key"),
+        ("DELETE", "/api/models/custom/ollama/key"),
     ];
 
     #[tokio::test]
