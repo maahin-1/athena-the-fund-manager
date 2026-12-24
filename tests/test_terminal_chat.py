@@ -200,6 +200,15 @@ def test_an_order_change_that_creates_a_conflict_while_the_rule_is_on_is_refused
     assert run(terminal_chat.models_settings_save, "order=openai", capsys=capsys)["ok"] is False  # the page need not send the rule: it is on already
 
 
+def test_the_hint_does_not_tell_the_owner_to_leave_a_rule_off_that_is_already_on(capsys, tmp_path, chain_by_order):
+    _judge_openai(tmp_path, rule=True)
+    on = run(terminal_chat.models_settings_save, "order=openai", capsys=capsys)
+    assert on["ok"] is False and "leave the setting off" not in json.dumps(on) and "switch the setting off" in json.dumps(on)
+    store.save_settings(store.ModelSettings({}, (), None, False, picks={"judge": store.Pick("openai", "gpt-5.4", True)}), tmp_path / "models.json")
+    off = run(terminal_chat.models_settings_save, "judge_other_family=true", "order=openai", capsys=capsys)
+    assert off["ok"] is False and "leave the setting off" in json.dumps(off)  # turning the rule on: the old wording stands
+
+
 def test_a_save_that_removes_the_conflict_is_accepted_when_it_turns_the_rule_on(capsys, tmp_path, chain_by_order):
     _judge_openai(tmp_path, order=("openai",))
     assert run(terminal_chat.models_settings_save, "judge_other_family=true", capsys=capsys)["ok"] is False  # the saved order conflicts

@@ -146,7 +146,7 @@ def models_settings_save(argv: Sequence[str]) -> int:
     if saved.judge_other_family and saved.picks.get("judge") is not None:
         conflict = _family_conflict(saved)
         if conflict is not None and (not current.judge_other_family or _family_conflict(current) is None):
-            return _print(fail(conflict, "pick a judge of another family in the model picker, or leave the setting off"))
+            return _print(fail(conflict, "pick a judge of another family in the model picker, or switch the setting off" if current.judge_other_family else "pick a judge of another family in the model picker, or leave the setting off"))
     try:
         store.save_settings(saved, MODELS_PATH)
     except OSError as error:

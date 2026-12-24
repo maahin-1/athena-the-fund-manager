@@ -6,24 +6,43 @@ import { judgeConflict, readPicker, type Pick } from '../src/modelpicker';
 const PY = python.replace(/\r/g, '');
 
 /** The text of a Python literal that starts at `NAME = <open>` and ends at the matching close, with comments cut. */
-function literal(name: string, open: '{' | '('): string {
+function literalIn(text: string, name: string, open: '{' | '('): string {
   const close = open === '{' ? '}' : ')';
-  const at = PY.indexOf(`\n${name} = ${open}`);
+  const at = text.indexOf(`\n${name} = ${open}`);
   if (at < 0) throw new Error(`${name} not found in families.py`);
   const start = at + `\n${name} = `.length;
   let depth = 0;
-  for (let i = start; i < PY.length; i++) {
-    if (PY[i] === open) depth++;
-    else if (PY[i] === close && --depth === 0) return PY.slice(start, i + 1).replace(/#[^\n]*/g, '');
+  for (let i = start; i < text.length; i++) {
+    if (text[i] === open) depth++;
+    else if (text[i] === close && --depth === 0) return text.slice(start, i + 1).replace(/#[^\n]*/g, '');
   }
   throw new Error(`${name} is not closed`);
 }
-const dict = (name: string): Record<string, string> => {
+/** Entries are `"a": "b"` or `'a': 'b'` (or an UPPER_CASE constant key); a literal with an entry that cannot be read fails loudly. */
+const dictIn = (text: string, name: string): Record<string, string> => {
+  const body = literalIn(text, name, '{');
   const out: Record<string, string> = {};
-  for (const m of literal(name, '{').matchAll(/(?:"([^"]+)"|([A-Z_]+))\s*:\s*"([^"]+)"/g)) out[m[1] ?? (m[2] === 'UNKNOWN' ? 'unknown' : m[2]!)] = m[3]!;
+  for (const m of body.matchAll(/(?:(["'])(.+?)\1|([A-Z_]+))\s*:\s*(["'])(.+?)\4/g)) out[m[2] ?? (m[3] === 'UNKNOWN' ? 'unknown' : m[3]!)] = m[5]!;
+  if (Object.keys(out).length !== (body.match(/:/g) ?? []).length) throw new Error(`${name} has an entry the test cannot read`);
   return out;
 };
-const pairs = (name: string): [string, string][] => [...literal(name, '(').matchAll(/\(\s*"([^"]+)"\s*,\s*"([^"]+)"\s*\)/g)].map((m) => [m[1]!, m[2]!]);
+const pairsIn = (text: string, name: string): [string, string][] => {
+  const body = literalIn(text, name, '(');
+  const found = [...body.matchAll(/\(\s*(["'])(.+?)\1\s*,\s*(["'])(.+?)\3\s*\)/g)].map((m): [string, string] => [m[2]!, m[4]!]);
+  if (found.length !== (body.match(/\(/g) ?? []).length - 1) throw new Error(`${name} has an entry the test cannot read`);
+  return found;
+};
+const dict = (name: string): Record<string, string> => dictIn(PY, name);
+const pairs = (name: string): [string, string][] => pairsIn(PY, name);
+
+describe('the test reads a Python table whichever quotes it uses', () => {
+  it('sees single-quoted entries, and fails loudly on one it cannot read', () => {
+    const sample = "\nT = {\n    'a': 'one',\n    \"b\": \"two\",\n    UNKNOWN: 'u',\n}\nP = (\n    ('x', 'y'),\n    (\"z\", \"w\"),\n)\n";
+    expect(dictIn(sample, 'T')).toEqual({ a: 'one', b: 'two', unknown: 'u' });
+    expect(pairsIn(sample, 'P')).toEqual([['x', 'y'], ['z', 'w']]);
+    expect(() => dictIn("\nT = {\n    'a': 'one',\n    b: f'two',\n}\n", 'T')).toThrow('cannot read');
+  });
+});
 
 describe('the family rules are the Python rules', () => {
   it('the tables equal src/athena/llm/families.py', () => {
