@@ -261,8 +261,8 @@ class MeteredLLM:
     """A model client that reserves a unit before each call and refuses past the ceiling, or when the ceilings or the ledger cannot be trusted. It passes `names`, `last_source`, `last_usage` and
     `last_attempts` through, so it stands wherever the client did. Each logical request is also noted for the run being recorded, if there is one (`athena.llm.envelope`)."""
 
-    def __init__(self, inner: Any, tier: str, meter: Meter):
-        self._inner, self._tier, self._meter = inner, tier, meter
+    def __init__(self, inner: Any, tier: str, meter: Meter, role: str = ""):
+        self._inner, self._tier, self._meter, self._role = inner, tier, meter, role
 
     @property
     def names(self) -> list[str]:
@@ -283,7 +283,7 @@ class MeteredLLM:
 
     def complete(self, system: str, user: str) -> str:
         reservation = self._meter.reserve(self._tier)  # raises before any model is asked
-        seen = {"tier": self._tier, "logical_id": reservation.logical_id, "origin": "live", "prompt_sha256": envelope.digest(system), "input_sha256": envelope.digest(user), "chars_in": len(system) + len(user)}
+        seen = {"tier": self._tier, "role": self._role, "asked": (getattr(self._inner, "names", None) or [""])[0], "logical_id": reservation.logical_id, "origin": "live", "prompt_sha256": envelope.digest(system), "input_sha256": envelope.digest(user), "chars_in": len(system) + len(user)}
         try:
             reply = self._inner.complete(system, user)
         except Exception as exc:  # a KeyboardInterrupt or exit leaves the reservation as it is: counted until a person releases it
