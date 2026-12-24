@@ -33,6 +33,28 @@ describe('models used', () => {
     expect(line.querySelector('.models-warn')?.textContent).not.toContain('analysts');
   });
 
+  it('says once for each contained agent that answered that its tools could not be switched off', () => {
+    const codex = { answered: ['codex:default'], asked: 'codex:default', badge: { ...GPT, route: 'agent', model: 'default' }, contained: true };
+    const rows = readModelsUsed([
+      row(codex),
+      judge({ ...codex, answered: ['cache (codex:default)'], from_cache: 1 }),
+      judge({ role: 'chat', answered: ['gemini-cli:<b>x</b>'], fallback: true, contained: true }),
+    ]);
+    const line = modelsUsedLine(rows)!;
+    expect(line.textContent!.endsWith(' (Codex: tools could not be switched off; none were used) (Gemini CLI: tools could not be switched off; none were used)')).toBe(true);
+    expect(line.textContent!.split('(Codex:')).toHaveLength(2);
+    expect(line.querySelector('b')).toBeNull();
+    // the chat's tool result and card carry the same rows
+    const h = readHistory({ entries: [{ at: '', role: 'tool', text: JSON.stringify({ models_used: [row(codex)] }), tool: 'analyse', ok: true }], problem: '' })!;
+    expect(modelsUsedLine(h.entries[0].modelsUsed)!.textContent).toContain('(Codex: tools could not be switched off; none were used)');
+  });
+
+  it('says nothing about tools unless the row is marked contained', () => {
+    for (const rows of [[row()], [row({ answered: ['codex:default'] })], [row({ contained: 'yes' })], [row({ contained: false })]]) {
+      expect(modelsUsedLine(readModelsUsed(rows))!.textContent).not.toContain('switched off');
+    }
+  });
+
   it('cache hit shown as from cache', () => {
     const rows = readModelsUsed([row({ answered: ['cache (claude-code:sonnet)'], from_cache: 1 }), judge({ from_cache: 0 })]);
     const parts = modelsUsedText(rows);
