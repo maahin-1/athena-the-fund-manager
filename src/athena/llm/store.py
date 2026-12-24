@@ -10,13 +10,17 @@ import logging
 import os
 import tempfile
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, replace
+import re
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from athena.llm.agent_client import AGENTS, AgentClient, Runner, agent_version, run_process, self_check
+from athena.llm.agent_client import AGENTS, MODEL_ID, AgentClient, Runner, agent_version, run_process, self_check
 from athena.llm.envfile import DEFAULT_ENV_FILE, PROJECT_ROOT, read_setting
+
+if TYPE_CHECKING:  # `custom` imports this module (for PROVIDER_NAMES), so it is imported inside the functions that need it
+    from athena.llm.custom import CustomConnection
 
 SETTINGS_PATH = PROJECT_ROOT / ".athena" / "models.json"
 KEYS_PATH = PROJECT_ROOT / ".athena" / "keys.json"
@@ -28,16 +32,89 @@ _log = logging.getLogger(__name__)
 _warned_undecodable: set[str] = set()  # environment files already warned about: each is read once per key
 
 
+_CUSTOM_KEY_NAME = re.compile(r"CUSTOM_[A-Z][A-Z0-9_]{0,23}_API_KEY")  # what `custom.key_name` produces for an id
+_MSG_PICKS = "{name} holds a model pick or other API that cannot be used; it is left out"
+
+
+@dataclass(frozen=True)
+class Pick:
+    """The model the owner chose for one role: a route (a provider, ``claude-code`` or ``custom:<id>``) and a model id."""
+
+    route: str
+    model: str
+    fallback: bool = True
+
+
 @dataclass(frozen=True)
 class ModelSettings:
     """What the owner chose. ``problem`` is set when the file could not be used and these are the defaults, or when
-    it names a provider or agent that does not exist and that name has no effect."""
+    it names a provider or agent that does not exist and that name has no effect, or when a pick or other API was left
+    out."""
 
     enabled: dict[str, bool]
     order: tuple[str, ...]
     agent: str | None
     judge_other_family: bool
     problem: str = ""
+    picks: dict[str, Pick] = field(default_factory=dict)
+    custom: tuple[CustomConnection, ...] = ()
+
+
+def _parse_custom(data: object) -> tuple[tuple[CustomConnection, ...], bool]:
+    """The valid connections in ``data`` and whether anything was left out. Each is checked by the rules of
+    ``athena.llm.custom``; a bad one, a repeated id or one past the limit is left out, and nothing of it is kept."""
+    from athena.llm import custom
+
+    if not isinstance(data, list):
+        return (), True
+    kept: list[CustomConnection] = []
+    problem = False
+    for item in data:
+        try:
+            if not isinstance(item, dict) or len(kept) >= custom.CONNECTIONS_MAX:
+                raise ValueError
+            conn = custom.CustomConnection(
+                custom.check_id(item.get("id")),  # type: ignore[arg-type]
+                custom.check_label(item.get("label")),  # type: ignore[arg-type]
+                custom.check_base_url(item.get("base_url")),  # type: ignore[arg-type]
+                custom.check_models(item.get("models")),  # type: ignore[arg-type]
+            )
+            if any(conn.id == other.id for other in kept):
+                raise ValueError
+        except ValueError:
+            problem = True
+        else:
+            kept.append(conn)
+    return tuple(kept), problem
+
+
+def _route_known(route: object, custom_ids: set[str]) -> bool:
+    if not isinstance(route, str):
+        return False
+    if route.startswith("custom:"):
+        return route[len("custom:"):] in custom_ids
+    return route in PROVIDER_NAMES or route in AGENTS
+
+
+def _parse_picks(data: object, custom_ids: set[str]) -> tuple[dict[str, Pick], bool]:
+    """The usable picks in ``data`` and whether anything was left out. A pick with an unknown route, a route naming a
+    custom connection that does not exist, a model id of the wrong shape or a flag that is not true or false is left
+    out; the roles are checked by ``athena.llm.picks``."""
+    if not isinstance(data, dict):
+        return {}, True
+    kept: dict[str, Pick] = {}
+    problem = False
+    for role, item in data.items():
+        if not isinstance(role, str) or not isinstance(item, dict):
+            problem = True
+            continue
+        route, model, fallback = item.get("route"), item.get("model"), item.get("fallback", True)
+        if not (_route_known(route, custom_ids) and isinstance(model, str) and MODEL_ID.fullmatch(model)
+                and isinstance(fallback, bool)):
+            problem = True
+            continue
+        kept[role] = Pick(route, model, fallback)  # type: ignore[arg-type]
+    return kept, problem
 
 
 def _read_object(path: Path) -> dict[str, Any] | None:
@@ -105,24 +182,37 @@ def load_settings(path: Path = SETTINGS_PATH) -> ModelSettings | None:
                 and set(settings.order) <= set(PROVIDER_NAMES)
                 and (settings.agent is None or settings.agent in AGENTS)
             )
-            if known:
-                return settings
-            # the name is not repeated: it may be anything, a pasted key included
-            return replace(settings, problem=f"{path.name} names an unknown provider or agent, which has no effect")
+            # a name is never repeated: it may be anything, a pasted key included
+            problems = [] if known else [f"{path.name} names an unknown provider or agent, which has no effect"]
+            custom, custom_problem = _parse_custom(data["custom"]) if "custom" in data else ((), False)
+            picks, picks_problem = (
+                _parse_picks(data["picks"], {c.id for c in custom}) if "picks" in data else ({}, False)
+            )
+            if custom_problem or picks_problem:
+                problems.append(_MSG_PICKS.format(name=path.name))
+            return replace(settings, picks=picks, custom=custom, problem="; ".join(problems))
         problem = f"{path.name} holds a setting of the wrong type"
     return ModelSettings({}, (), None, False, problem=f"{problem}; using the defaults")
 
 
 def save_settings(settings: ModelSettings, path: Path = SETTINGS_PATH) -> None:
     """Write the settings; ``problem`` is a fact about one load and is not kept."""
-    data = asdict(settings)
-    del data["problem"]
+    data = {
+        "enabled": dict(settings.enabled),
+        "order": list(settings.order),
+        "agent": settings.agent,
+        "judge_other_family": settings.judge_other_family,
+        "picks": {role: {"route": p.route, "model": p.model, "fallback": p.fallback} for role, p in settings.picks.items()},
+        "custom": [
+            {"id": c.id, "label": c.label, "base_url": c.base_url, "models": list(c.models)} for c in settings.custom
+        ],
+    }
     _write_object(Path(path), data)
 
 
 def _check_name(name: str) -> None:
-    if name not in KEY_NAMES:
-        raise ValueError(f"unknown key name; expected one of {', '.join(KEY_NAMES)}")
+    if name not in KEY_NAMES and not _CUSTOM_KEY_NAME.fullmatch(name):
+        raise ValueError(f"unknown key name; expected one of {', '.join(KEY_NAMES)} or a name of an other API's key")
 
 
 def _load_keys(path: Path) -> dict[str, str]:
@@ -201,6 +291,36 @@ def delete_key(name: str, path: Path = KEYS_PATH) -> None:
     keys = _load_keys(path)
     if keys.pop(name, None) is not None:
         _write_object(path, keys)
+
+
+def _custom_name(conn_id: str) -> str:
+    """The key name for an other API's id. Raises ``ValueError`` (a fixed text) for an id that cannot be one."""
+    from athena.llm import custom
+
+    return custom.key_name(custom.check_id(conn_id))
+
+
+def set_custom_key(conn_id: str, value: str, path: Path = KEYS_PATH) -> None:
+    """Store the key of an other API, under ``CUSTOM_<ID>_API_KEY``; the rules and refusals are those of ``set_key``."""
+    set_key(_custom_name(conn_id), value, path)
+
+
+def delete_custom_key(conn_id: str, path: Path = KEYS_PATH) -> None:
+    delete_key(_custom_name(conn_id), path)
+
+
+def custom_key(conn_id: str, path: Path = KEYS_PATH) -> str:
+    """The stored key of an other API, or "". Only the key store is read, never the environment: a built-in key in the
+    environment must not reach a base URL the owner typed."""
+    try:
+        name = _custom_name(conn_id)
+    except ValueError:
+        return ""
+    return read_stored_key(name, path)
+
+
+def custom_key_set(conn_id: str, path: Path = KEYS_PATH) -> bool:
+    return bool(custom_key(conn_id, path))
 
 
 def key_status(
