@@ -8,7 +8,7 @@ from athena import connections
 from athena.agent.envelope import dumps
 from athena.brokers.registry import BROKERS
 from athena.llm import router, store
-from athena.llm.agent_client import RunResult
+from athena.llm.agent_client import RunResult, profile_digest
 
 SECRET = "sk-or-v1-SECRETSECRETSECRET"
 
@@ -150,7 +150,7 @@ def test_one_status_runs_the_agent_version_command_once(monkeypatch, seams):
     monkeypatch.setattr(connections, "find_agent", lambda name, path=None: exe if name == "claude-code" else None)
     monkeypatch.setattr(connections, "check_passed", store.check_passed)
     monkeypatch.setattr(router, "find_agent", lambda name, path=None: exe if name == "claude-code" else None)  # the router finds it too
-    store.record_check("claude-code", exe, "9.9.9", connections.CHECKS_PATH)
+    store.record_check("claude-code", exe, "9.9.9", connections.CHECKS_PATH, profile=profile_digest("claude-code"))
     save({"claude-code": True}, agent="claude-code")
     started = []
 
