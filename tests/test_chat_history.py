@@ -34,7 +34,7 @@ def written(root):
 
 def test_entries_round_trip_by_india_day(root):
     late = datetime(2026, 12, 20, 23, 30, tzinfo=timezone.utc)  # 05:00 the next morning in India
-    first = entry("first", at=late, args={"symbol": "SBIN"}, tool="research", ok=True, disclaimer=True)
+    first = entry("first", at=late, args={"symbol": "SBIN"}, tool="research", ok=True, disclaimer=True, refused=True)
     second = entry("second", role="card", at=late, card={"id": "a", "lines": ["x"]})
     history.append(first, root)
     history.append(second, root)
@@ -79,6 +79,16 @@ def test_clear_removes_the_day_files_and_pending(root):
     assert sorted(path.name for path in root.iterdir()) == ["settings.json"]
     assert history.clear(root) == 0
     assert history.clear(root / "never-made") == 0
+
+
+def test_clear_removes_the_tool_cache(root):
+    from athena.chat import toolcache
+
+    history.append(entry(), root)
+    (root / toolcache.FILE_NAME).write_text('{"entries": []}', encoding="utf-8")
+
+    assert history.clear(root) == 2
+    assert not (root / toolcache.FILE_NAME).exists()
 
 
 def test_a_pending_card_is_taken_once_and_expires(root):
@@ -147,6 +157,17 @@ def test_chat_settings_default_to_broker_tools_off(root):
         path.write_text(bad, encoding="utf-8")
         settings, problem = history.load_chat_settings(path)
         assert settings == ChatSettings() and "settings.json" in problem and bad not in problem
+
+
+def test_always_use_model_defaults_off_and_round_trips(root):
+    path = root / "settings.json"
+    assert ChatSettings().always_use_model is False and history.load_chat_settings(path)[0].always_use_model is False
+    history.save_chat_settings(ChatSettings(always_use_model=True), path)
+    assert history.load_chat_settings(path) == (ChatSettings(False, False, True), "")
+    path.write_text(json.dumps({"broker_tools": True}), encoding="utf-8")  # a file from before the setting existed
+    assert history.load_chat_settings(path) == (ChatSettings(True, False, False), "")
+    path.write_text(json.dumps({"always_use_model": "yes"}), encoding="utf-8")
+    assert history.load_chat_settings(path)[0] == ChatSettings() and "wrong type" in history.load_chat_settings(path)[1]
 
 
 def test_tests_cannot_write_the_owners_chat_folder():

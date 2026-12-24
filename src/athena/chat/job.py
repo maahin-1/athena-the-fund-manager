@@ -88,15 +88,19 @@ def run(raw: str, emit: Emit, root: Path | None = None, settings_path: Path | No
         return
     kind, fields = request
     try:
-        from athena.agent import tools
+        from athena.agent import t_research, tools
         from athena.chat import history, loop
+        from athena.chat.toolcache import FILE_NAME, ToolCache
+        from athena.llm import families
 
         root, settings_path = root or history.CHAT_DIR, settings_path or history.SETTINGS_PATH
         settings, _problem = history.load_chat_settings(settings_path)  # a file that cannot be used reads as the defaults
         options: dict[str, Any] = {"llm": loop.chat_llm(settings), "call": tools.call, "settings": settings, "root": root,
-                                   "emit": lambda event: emit({"event": "step", **event}), "now": lambda: datetime.now(timezone.utc)}
-        if kind == "message":
-            result = loop.run_message(fields["text"], **options)
+                                   "emit": lambda event: emit({"event": "step", **event}), "now": lambda: datetime.now(timezone.utc),
+                                   "cache": ToolCache(root / FILE_NAME)}
+        if kind == "message":  # looked up at the call, so a test (or a changed resolver) is seen
+            result = loop.run_message(fields["text"], **options, fast_path=not settings.always_use_model,
+                                      resolve=lambda name: t_research.resolve_symbol(name))
         else:
             result = loop.run_confirmed(fields["action"], fields["decision"], **options)
     except Exception as error:  # noqa: BLE001 - the turn's outcome is a line, never a traceback with a key in it
@@ -105,7 +109,9 @@ def run(raw: str, emit: Emit, root: Path | None = None, settings_path: Path | No
         emit({"event": "failed", "error": NOT_KEPT if known else FAILED})
         return
     reply = None if result.reply is None else history.cut(history.cleaned_value(_text(tools.redact(result.reply))), REPLY_CHARS, REPLY_ESCAPED)
-    emit({"event": "done", "reply": reply, "card": page_card(result.card), "disclaimer": result.disclaimer, "steps": result.steps})
+    model = families.badge_dict(families.describe(result.source)) if result.source else None
+    emit({"event": "done", "reply": reply, "card": page_card(result.card), "disclaimer": result.disclaimer, "steps": result.steps,
+          "route": result.route, "model": model})
 
 
 def protocol_stream() -> IO[str]:

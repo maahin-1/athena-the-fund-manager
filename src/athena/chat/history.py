@@ -24,6 +24,7 @@ from athena.llm.envfile import PROJECT_ROOT
 CHAT_DIR = PROJECT_ROOT / ".athena" / "chat"
 PENDING_PATH = CHAT_DIR / "pending.json"
 SETTINGS_PATH = CHAT_DIR / "settings.json"
+TOOL_CACHE_FILE = "tool-cache.json"  # the tool cache (``athena.chat.toolcache``) is kept in this folder; ``clear`` deletes it
 PENDING_TTL_SECONDS = 900
 INDIA = timezone(timedelta(hours=5, minutes=30))  # Asia/Kolkata has no summer time, and Windows has no zone database
 ROLES = ("user", "assistant", "tool", "card", "note")
@@ -49,6 +50,7 @@ class Entry:
     card: dict | None = None
     disclaimer: bool = False
     private: bool = False  # it holds, or may repeat, what a broker tool returned: not sent once broker tools are off
+    refused: bool = False  # a tool entry the chat refused to run (not offered, unknown arguments): its text stays, it is no passing failure
 
 
 @dataclass(frozen=True)
@@ -68,6 +70,7 @@ class Pending:
 class ChatSettings:
     broker_tools: bool = False
     allow_free_private: bool = False
+    always_use_model: bool = False  # off: a plain price question is answered from one quote call with no model
 
 
 # --- the files. Everything that touches the disk goes through these, so the tests can fence off the owner's folder ---
@@ -140,7 +143,7 @@ def _entry(line: str) -> Entry:
         isinstance(entry.at, str) and isinstance(entry.text, str) and entry.role in ROLES
         and isinstance(entry.tool, str | None) and isinstance(entry.args, dict | None)
         and isinstance(entry.ok, bool | None) and isinstance(entry.card, dict | None) and isinstance(entry.disclaimer, bool)
-        and isinstance(entry.private, bool)
+        and isinstance(entry.private, bool) and isinstance(entry.refused, bool)
     ):
         raise ValueError("not an entry")
     return entry
@@ -214,9 +217,10 @@ def today(root: Path = CHAT_DIR, now: datetime | None = None) -> tuple[list[Entr
 
 
 def clear(root: Path = CHAT_DIR) -> int:
-    """Delete the day files and the pending cards; how many files that was. The settings stay."""
+    """Delete the day files, the pending cards and the tool cache; how many files that was. The settings stay."""
     with _locked(root):
-        found = [path for path in _files(root) if path.name == PENDING_PATH.name or _DAY_FILE.fullmatch(path.name)]
+        found = [path for path in _files(root)
+                 if path.name in (PENDING_PATH.name, TOOL_CACHE_FILE) or _DAY_FILE.fullmatch(path.name)]
         for path in found:
             _remove(path)
     return len(found)

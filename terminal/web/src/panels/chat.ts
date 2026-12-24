@@ -1,11 +1,18 @@
-import { CHAT_FOOTER, DEFAULT_WIDE_PX, liveCardId, messageToSend, MESSAGE_MAX, noticeFor, POLL_MS, readHistory, readJob, stepText, STRIP_PX, type ChatCard, type ChatEntry, type JobStatus } from '../chat';
+import { badgeText, CHAT_FOOTER, DEFAULT_WIDE_PX, FIRST_POLL_MS, FIRST_POLL_WINDOW_MS, liveCardId, LOST_CONTACT, MAX_POLL_FAILURES, messageToSend, MESSAGE_MAX, noticeFor, POLL_MS, readHistory, RETRY_POLL_MS, readJob, stepText, STRIP_PX, type ChatCard, type ChatEntry, type JobStatus, type ModelBadge } from '../chat';
+import { readConnections, type ConnectionsData } from '../connections';
 import { HELP_TEXT, renderHelp } from '../helptext';
 import { el, Panel, type AppContext } from './base';
+import { ConnectionsView } from './connectionsview';
 import { SettingsView } from './settingsview';
 
 export { POLL_MS, STRIP_PX, DEFAULT_WIDE_PX };
 
-type View = 'chat' | 'settings' | 'help';
+type View = 'chat' | 'connections' | 'settings' | 'help';
+const VIEWS: readonly View[] = ['chat', 'connections', 'settings', 'help'];
+const TAB_LABELS: Record<View, string> = { chat: 'Chat', connections: 'Connections', settings: 'Settings', help: 'Help' };
+
+/** What was read of the model the next turn would ask: not read yet, read, or could not be read (which is not the same as "no model set up"). */
+type NextRead = 'pending' | 'ok' | 'failed';
 
 /** What the page says when the server refused or could not answer: the server's own `error` text when it sent one (a fixed line it wrote, drawn as text), else the status. */
 function failText(status: number, body: unknown): string {
@@ -32,9 +39,22 @@ export class ChatPanel extends Panel {
   private echo = ''; // the message just sent, shown until the history that holds it is loaded
   private notes: string[] = []; // what this page says about a refused click or a failed turn (not part of the stored chat)
   private confirmingClear = false;
-  private settings: SettingsView | null = null; // made when the settings area is opened, dropped when it is closed (a key field never outlives it)
+  private settings: SettingsView | null = null; // made when the settings area is opened, dropped when it is closed
+  private connections: ConnectionsView | null = null; // the same for the Connections area (a key field never outlives it)
+  private mounted: View | null = null; // which of the side views is built
+  private next: ModelBadge | null = null; // the model the next turn would ask, from /api/connections
+  private nextRead: NextRead = 'pending';
+  private answered: { route: 'model' | 'fast'; model: ModelBadge | null } | null = null; // how the last answer was made
   private timer: ReturnType<typeof setTimeout> | null = null;
+  private pollFailures = 0; // polls of the running turn that failed or could not be read, in a row
+  private lost = false; // too many failed polls in a row: the page stopped asking and says so
+  private turnStart = 0; // when the running turn began (ms); polls are quicker in its first seconds
   private readonly head = el('div', 'chat-head');
+  private readonly badgeButton = el('button', 'chat-badge');
+  private readonly badgeDot = el('span', 'chat-badge-dot');
+  private readonly badgeText = el('span', 'chat-badge-text');
+  private readonly tabs = el('div', 'chat-tabs');
+  private readonly tabButtons = new Map<View, HTMLButtonElement>();
   private readonly strip = el('div', 'chat-strip');
   private readonly main = el('div', 'chat-main');
   private readonly log = el('div', 'chat-log');
@@ -44,11 +64,17 @@ export class ChatPanel extends Panel {
   private readonly input = el('textarea', 'chat-input');
   private readonly send = el('button', 'btn chat-send', 'Send');
   private readonly collapse = el('button', 'gbtn chat-collapse');
-  private readonly settingsButton = el('button', 'btn chat-settings-btn', 'Settings');
-  private readonly helpButton = el('button', 'btn chat-help-btn', 'Help');
   private readonly clearButton = el('button', 'btn chat-clear-btn', 'Clear');
   private readonly side = el('div', 'chat-side');
+  private readonly foot = el('div', 'chat-foot');
   private readonly footer = el('div', 'note chat-footer', CHAT_FOOTER);
+  /** `athena:open-connections` (the portfolio's "Open Connections"): open the strip if it is one, and show Connections. */
+  private readonly onOpenConnections = (e: Event): void => {
+    const section = (e as CustomEvent<{ section?: unknown } | null>).detail?.section;
+    if (this.shrunk) this.expand();
+    this.showView('connections');
+    if (typeof section === 'string') this.connections?.showSection(section);
+  };
 
   constructor(id: string, ctx: AppContext) {
     super(id, ctx);
@@ -66,30 +92,35 @@ export class ChatPanel extends Panel {
   }
 
   private get view(): View {
-    return this.state.view === 'settings' || this.state.view === 'help' ? this.state.view : 'chat';
+    const view = this.state.view;
+    return view !== undefined && VIEWS.includes(view) ? view : 'chat';
   }
 
   protected build(): void {
     this.collapse.type = 'button';
-    this.collapse.addEventListener('click', () => {
-      const shrinking = !this.shrunk;
-      if (shrinking) {
-        const now = this.ctx.columnWidth(this.id);
-        if (now > STRIP_PX) this.state.wide = Math.round(now); // what opening it again gives back
-        this.ctx.sizeColumn(this.id, STRIP_PX);
-      } else this.ctx.sizeColumn(this.id, this.state.wide ?? DEFAULT_WIDE_PX);
-      this.state.shrunk = shrinking;
-      this.ctx.changed();
-      this.paint();
-    });
-    for (const b of [this.settingsButton, this.helpButton, this.clearButton, this.send]) b.type = 'button';
-    this.helpButton.addEventListener('click', () => this.showView(this.view === 'help' ? 'chat' : 'help'));
-    this.settingsButton.addEventListener('click', () => this.showView(this.view === 'settings' ? 'chat' : 'settings'));
+    this.collapse.addEventListener('click', () => (this.shrunk ? this.expand() : this.shrink()));
+    for (const b of [this.clearButton, this.send, this.badgeButton]) b.type = 'button';
+    this.badgeButton.title = 'Open Connections: which models Athena can use';
+    this.badgeButton.append(this.badgeDot, this.badgeText);
+    this.badgeButton.addEventListener('click', () => this.showView('connections'));
+    this.tabs.setAttribute('role', 'tablist');
+    this.tabs.setAttribute('aria-label', 'chat views');
+    for (const view of VIEWS) {
+      const tab = el('button', `chat-tab chat-tab-${view}`, TAB_LABELS[view]);
+      tab.type = 'button';
+      tab.setAttribute('role', 'tab');
+      tab.dataset.view = view;
+      tab.addEventListener('click', () => this.showView(view));
+      this.tabButtons.set(view, tab);
+      this.tabs.append(tab);
+    }
     this.clearButton.addEventListener('click', () => {
       this.confirmingClear = true;
       this.paint();
     });
-    this.head.append(el('span', 'chat-title', 'Chat'), this.settingsButton, this.helpButton, this.clearButton, this.collapse);
+    this.head.append(el('span', 'chat-title', 'Chat'), this.collapse);
+    this.foot.append(this.footer, this.clearButton);
+    document.addEventListener('athena:open-connections', this.onOpenConnections);
     this.input.rows = 2;
     this.input.maxLength = MESSAGE_MAX;
     this.input.placeholder = 'Ask about a stock or ask Athena to run something';
@@ -103,14 +134,30 @@ export class ChatPanel extends Panel {
     const form = el('div', 'chat-form');
     form.append(this.input, this.send);
     this.main.append(this.log, this.working, this.status, this.clearAsk, form);
-    this.body.append(this.head, this.strip, this.main, this.side, this.footer);
+    this.body.append(this.head, this.badgeButton, this.tabs, this.strip, this.main, this.side, this.foot);
     this.paint();
     void this.open();
   }
 
-  /** On open: today's history and the job, and a turn still running after a reload is polled again. */
+  private shrink(): void {
+    const now = this.ctx.columnWidth(this.id);
+    if (now > STRIP_PX) this.state.wide = Math.round(now); // what opening it again gives back
+    this.ctx.sizeColumn(this.id, STRIP_PX);
+    this.state.shrunk = true;
+    this.ctx.changed();
+    this.paint();
+  }
+
+  private expand(): void {
+    this.ctx.sizeColumn(this.id, this.state.wide ?? DEFAULT_WIDE_PX);
+    this.state.shrunk = false;
+    this.ctx.changed();
+    this.paint();
+  }
+
+  /** On open: today's history, the job and the model the next turn would ask. A turn still running after a reload is polled again. */
   private async open(): Promise<void> {
-    await Promise.all([this.loadHistory(), this.loadJob()]);
+    await Promise.all([this.loadHistory(), this.loadJob(), this.loadNext()]);
   }
 
   // ---- talking to the server -----------------------------------------------------------------------------------------------------------
@@ -135,23 +182,66 @@ export class ChatPanel extends Panel {
     this.paint();
   }
 
+  /** The model the next turn would ask, from the Connections status (no model call). A failed read is not "no model set up". */
+  private async loadNext(): Promise<void> {
+    let read: NextRead = 'failed';
+    let data: ConnectionsData | null = null;
+    try {
+      const r = await fetch('/api/connections');
+      if (r.ok) data = readConnections(await readBody(r));
+    } catch {
+      /* shown as not read */
+    }
+    if (this.disposed) return;
+    if (data) read = 'ok';
+    this.takeNext(data?.chatModel ?? null, read);
+  }
+
+  /** A newer word on the next model. When it is another model than the one read before, the last answer's badge gives way to it. */
+  private takeNext(model: ModelBadge | null, read: NextRead): void {
+    if (read === 'ok' && this.nextRead === 'ok' && this.next?.source !== model?.source) this.answered = null;
+    this.next = read === 'ok' ? model : this.next;
+    this.nextRead = read === 'ok' || this.nextRead === 'pending' ? read : this.nextRead;
+    this.paint();
+  }
+
   private async loadJob(): Promise<void> {
     let status: JobStatus | null = null;
     try {
       const r = await fetch('/api/chat/job');
       if (r.ok) status = readJob(await readBody(r));
     } catch {
-      /* the next poll, or the next message, tells */
+      /* counted below */
     }
     if (this.disposed) return;
     if (status) this.takeJob(status);
+    else this.pollFailed();
+  }
+
+  /** A poll failed or its answer could not be read. While a turn is known to run, ask again after a growing wait; after MAX_POLL_FAILURES in a row stop and say so. */
+  private pollFailed(): void {
+    if (!this.running) return; // no turn known to run: there is nothing to keep asking about
+    this.pollFailures += 1;
+    if (this.pollFailures >= MAX_POLL_FAILURES) {
+      this.lost = true;
+      this.paint();
+      return;
+    }
+    this.schedule(RETRY_POLL_MS[Math.min(this.pollFailures, RETRY_POLL_MS.length) - 1]);
   }
 
   /** The newest word on the running turn. A turn that is running is polled again; one that has ended reloads the history that holds its reply. */
   private takeJob(status: JobStatus): void {
     const was = this.running;
+    this.pollFailures = 0;
+    this.lost = false;
     this.job = status;
+    if (status.state === 'done') {
+      if (status.route === 'fast') this.answered = { route: 'fast', model: null };
+      else if (status.model) this.answered = { route: 'model', model: status.model }; // a badge that was not readable says nothing: the line before stays
+    }
     this.running = status.state === 'running';
+    if (this.running && !was) this.turnStart = Date.now() - Math.max(0, status.seconds) * 1000; // a turn found already running (after a reload) counts from when it began
     if (this.running) this.schedule();
     else if (was) void this.finish(status);
     this.paint();
@@ -163,12 +253,14 @@ export class ChatPanel extends Panel {
     await this.loadHistory();
   }
 
-  private schedule(): void {
-    if (this.disposed || this.timer) return;
+  /** The next poll, after `wait` ms (the usual wait when none is given). Only one timer ever waits. */
+  private schedule(wait?: number): void {
+    if (this.disposed || this.lost || this.timer) return;
+    const early = Date.now() - this.turnStart < FIRST_POLL_WINDOW_MS;
     this.timer = setTimeout(() => {
       this.timer = null;
       void this.loadJob();
-    }, POLL_MS);
+    }, wait ?? (early ? FIRST_POLL_MS : POLL_MS));
   }
 
   /** Post one message. Enter sends; an empty or too long message is not sent. */
@@ -200,6 +292,7 @@ export class ChatPanel extends Panel {
         }
         this.running = true;
         this.job = null;
+        this.turnStart = Date.now();
         this.schedule();
         void this.loadJob();
       } else if (r.status === 409) {
@@ -221,6 +314,7 @@ export class ChatPanel extends Panel {
     try {
       const r = await fetch('/api/chat/history', { method: 'DELETE' });
       if (!r.ok) this.notes.push(failText(r.status, await readBody(r)));
+      else this.answered = null; // the server forgot the last answer with the history
     } catch {
       this.notes.push('the server could not be reached');
     }
@@ -229,14 +323,32 @@ export class ChatPanel extends Panel {
   }
 
   private showView(view: View): void {
-    if (view !== 'settings' && this.settings) {
-      this.settings.dispose();
-      this.settings = null;
-      this.side.replaceChildren();
-    }
+    const was = this.view;
     this.state.view = view;
     this.ctx.changed();
     this.paint();
+    if (view === 'chat' && was !== 'chat') void this.loadNext(); // an order or a key changed elsewhere shows in the badge
+  }
+
+  /** What the badge says: the model that answered, else the model the next turn would ask. */
+  private badgeLabel(): string {
+    if (this.answered) return badgeText(this.answered.model, { route: this.answered.route });
+    if (this.nextRead === 'ok') return badgeText(this.next, { next: true });
+    return this.nextRead === 'failed' ? 'the model could not be read' : 'reading the model…';
+  }
+
+  /** The short name in the strip: the model line, or what stands in for one. */
+  private lineLabel(): string {
+    if (this.running) return this.nextRead === 'ok' ? this.next?.line ?? 'no model' : ''; // the model that will answer, never how the last answer was made; unknown, the strip says just "working"
+    if (this.answered) return this.answered.route === 'fast' ? 'answered directly' : this.answered.model?.line ?? 'no model';
+    if (this.nextRead === 'ok') return this.next?.line ?? 'no model';
+    return 'model unknown';
+  }
+
+  /** Green when a model or the direct path can answer. */
+  private badgeOk(): boolean {
+    if (this.answered) return this.answered.route === 'fast' || this.answered.model !== null;
+    return this.nextRead === 'ok' && this.next !== null;
   }
 
   // ---- drawing -------------------------------------------------------------------------------------------------------------------------
@@ -251,30 +363,54 @@ export class ChatPanel extends Panel {
     this.collapse.title = shrunk ? 'Show the chat' : 'Shrink to a strip';
     this.collapse.setAttribute('aria-label', shrunk ? 'expand chat' : 'collapse chat');
     this.collapse.setAttribute('aria-expanded', String(!shrunk));
-    this.settingsButton.textContent = view === 'settings' ? 'Back' : 'Settings';
-    this.settingsButton.hidden = view === 'help';
-    this.helpButton.textContent = view === 'help' ? 'Back' : 'Help';
-    this.helpButton.hidden = view === 'settings';
+    for (const [name, tab] of this.tabButtons) {
+      tab.setAttribute('aria-selected', String(name === view));
+      tab.classList.toggle('active', name === view);
+    }
+    this.badgeText.textContent = this.badgeLabel();
+    this.badgeDot.classList.toggle('ok', this.badgeOk());
     this.clearButton.title = 'Delete all saved chat history and any waiting card';
     this.clearButton.disabled = this.running;
     this.clearButton.hidden = view !== 'chat';
     this.main.hidden = view !== 'chat';
     this.side.hidden = view === 'chat';
-    if (view === 'help' && !this.side.querySelector('.help-text')) this.side.replaceChildren(renderHelp(HELP_TEXT)); // the same text as docs/help.md; built here, so a panel that opens on the help view (after a reload) has it too
-    if (view === 'settings' && !this.settings) {
-      this.settings = new SettingsView();
-      this.side.replaceChildren(this.settings.element);
-    }
+    this.mountSide(view);
     this.input.disabled = this.running || this.sending;
     this.send.disabled = this.running || this.sending;
-    this.strip.replaceChildren(el('span', 'chat-strip-k', 'Chat'));
+    const model = el('span', 'chat-strip-model');
+    const stripDot = el('span', `chat-badge-dot${this.badgeOk() ? ' ok' : ''}`);
+    stripDot.setAttribute('aria-hidden', 'true');
+    const line = this.lineLabel();
+    model.append(stripDot);
+    if (line) model.append(el('span', 'chat-strip-line', line));
+    this.strip.replaceChildren(model); // the model line and the working state, nothing else
     if (this.running) this.strip.append(el('span', 'chat-strip-v chat-strip-working', 'working'));
     this.working.hidden = !this.running;
     this.working.textContent = this.running ? (this.job ? stepText(this.job) : 'working') : '';
-    this.status.classList.toggle('pf-bad', this.problem !== '' || this.notes.length > 0);
-    this.status.textContent = [this.problem, ...this.notes].filter(Boolean).join(' · ');
+    this.status.classList.toggle('pf-bad', this.problem !== '' || this.notes.length > 0 || this.lost);
+    this.status.textContent = [this.problem, ...this.notes, this.lost ? LOST_CONTACT : ''].filter(Boolean).join(' · ');
     this.paintClearAsk();
     this.paintLog();
+  }
+
+  /** Build the side view that is asked for and drop the others: the settings and the Connections view hold fields, and a field never outlives its view. */
+  private mountSide(view: View): void {
+    const want = view === 'chat' ? null : view;
+    if (this.mounted === want) return;
+    this.mounted = want;
+    this.settings?.dispose();
+    this.connections?.dispose();
+    this.settings = null;
+    this.connections = null;
+    this.side.replaceChildren();
+    if (want === 'help') this.side.append(renderHelp(HELP_TEXT)); // the same text as docs/help.md; built here, so a panel that opens on the help view (after a reload) has it too
+    else if (want === 'settings') {
+      this.settings = new SettingsView();
+      this.side.append(this.settings.element);
+    } else if (want === 'connections') {
+      this.connections = new ConnectionsView({ onData: (data) => this.takeNext(data.chatModel, 'ok') });
+      this.side.append(this.connections.element);
+    }
   }
 
   private paintClearAsk(): void {
@@ -345,7 +481,9 @@ export class ChatPanel extends Panel {
   dispose(): void {
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
+    document.removeEventListener('athena:open-connections', this.onOpenConnections);
     this.settings?.dispose();
+    this.connections?.dispose();
     super.dispose();
   }
 }

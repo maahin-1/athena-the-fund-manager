@@ -145,7 +145,12 @@ def _search(command: str) -> str | None:
     return None
 
 
-def _launch(executable: str) -> list[str]:
+def reduced_environment() -> dict[str, str]:
+    """This process's environment cut to ``_PASSED_ON``: what a program needs to run and find the user's own login, no API key."""
+    return {k: v for k, v in os.environ.items() if k.upper() in _PASSED_ON}
+
+
+def launch_argv(executable: str) -> list[str]:
     """The argv that starts ``executable`` without a command interpreter. Raises ``ValueError`` when there is none."""
     path = Path(executable)
     suffix = path.suffix.lower()
@@ -168,6 +173,9 @@ def _launch(executable: str) -> list[str]:
             raise ValueError("node was not found")
         return [node, str(path)]
     return [str(path)]
+
+
+_launch = launch_argv  # the name the module used before it was public
 
 
 @dataclass(frozen=True)

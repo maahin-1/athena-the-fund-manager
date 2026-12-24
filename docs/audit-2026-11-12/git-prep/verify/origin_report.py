@@ -58,7 +58,18 @@ def summarise(rows: list, min_athena: int = 1, min_processes: int = 0, executabl
 
 
 def read_rows(path: Path) -> list:
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()] if path.exists() else []
+    """Every record of the log. A line that is not JSON is never skipped (a torn record may hide a process or a violation): it fails, naming the line, so the job log shows what was wrong."""
+    if not path.exists():
+        return []
+    rows = []
+    for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            rows.append(json.loads(line))
+        except json.JSONDecodeError as e:
+            raise ValueError(f"{path}: line {n} is not a JSON record (a torn or interleaved write?): {line[:120]!r}") from e
+    return rows
 
 
 def main() -> int:

@@ -4,7 +4,7 @@ import { Feed, type Quote, type SocketLike } from '../src/feed';
 import type { PanelState } from '../src/layout';
 import { LinkBus } from '../src/links';
 import type { AppContext } from '../src/panels/base';
-import { DEFAULT_WIDE_PX, NO_BROKER_TEXT, POLL_MS, PortfolioPanel, STRIP_PX } from '../src/panels/portfolio';
+import { DEFAULT_WIDE_PX, NO_BROKER_FALLBACK, POLL_MS, PortfolioPanel, STRIP_PX } from '../src/panels/portfolio';
 
 const SBIN = { symbol: 'SBIN', exchange: 'NSE', quantity: 10, average_price: 100 };
 const TCS = { symbol: 'TCS', exchange: 'NSE', quantity: 2, average_price: 3000 };
@@ -115,17 +115,142 @@ describe('the portfolio panel', () => {
     expect(p.element.querySelector('.pf-content b')).toBeNull(); // the reason is text, not markup
   });
 
-  it('shows how to connect a broker when broker is null, and the paper tab still works', async () => {
-    fetchMock.mockImplementation(async () => respond(200, answer({ broker: null })));
-    const r = rig();
-    const p = await open(r);
-    expect(text(p)).toContain(NO_BROKER_TEXT);
-    expect(p.element.querySelector('table')).toBeNull();
-    click(p, 'button[data-tab="paper"]');
-    expect(r.states['portfolio-1']!.tab).toBe('paper');
-    expect(r.changed).toHaveBeenCalled();
-    expect(p.element.querySelector('tr[data-symbol="INFY"]')).not.toBeNull();
-    expect(text(p)).not.toContain(NO_BROKER_TEXT);
+  describe('with no broker connected', () => {
+    // what the server says on GET /api/brokers/guide: names and set or not set; a planted `value` must go no further
+    const guide = {
+      configured: null,
+      mode: 'paper',
+      brokers: [
+        { key: 'zerodha', name: 'Zerodha', settings: [{ name: 'api_key', set: true, value: 'planted-secret-123' }, { name: 'api_secret', set: false }], docs_checked: true, live_tested: false, notes: 'a note <b>x</b>' },
+        { key: 'angelone', name: 'Angel One', settings: [{ name: 'client_code', set: false }], docs_checked: true, live_tested: true, notes: '' },
+      ],
+      steps: ['Choose a broker below.', 'Put its settings in the settings file.'],
+    };
+    const GUIDE_URL = '/api/brokers/guide';
+    const serve = (guideAnswer: () => Response | Promise<Response> = () => respond(200, guide)): void => {
+      fetchMock.mockImplementation(async (url: string) => (url === GUIDE_URL ? guideAnswer() : respond(200, answer({ broker: null }))));
+    };
+    const calls = (url: string): number => fetchMock.mock.calls.filter((c) => c[0] === url).length;
+
+    it('shows the guide, not the developer sentence', async () => {
+      serve();
+      const p = await open(rig());
+      await settle();
+      expect(p.element.querySelector('.broker-guide')).not.toBeNull();
+      expect(p.element.querySelectorAll('.bg-broker').length).toBe(2);
+      expect(text(p)).toContain('Choose a broker below.');
+      expect(text(p)).not.toContain('set `broker` in .athena/broker.json');
+      expect(text(p)).not.toContain('--broker NAME');
+      expect(p.element.querySelector('table')).toBeNull();
+    });
+
+    it('shows the settings by name with set or not set only', async () => {
+      serve();
+      const p = await open(rig());
+      await settle();
+      const zerodha = p.element.querySelector('.bg-broker[data-broker="zerodha"]')!;
+      const lines = [...zerodha.querySelectorAll('.bg-setting')].map((l) => l.textContent);
+      expect(lines).toEqual(['api_keyset', 'api_secretnot set']);
+      expect(text(p)).not.toContain('planted-secret-123');
+      expect(p.element.querySelector('.broker-guide input')).toBeNull(); // no field to type a value into
+      expect(p.element.querySelector('.broker-guide b')).toBeNull(); // the server's text is text, not markup
+      expect(text(p)).toContain('a note <b>x</b>');
+    });
+
+    it('Copy check command writes the fixed command for that broker', async () => {
+      const writeText = vi.fn(async () => {});
+      vi.stubGlobal('navigator', { clipboard: { writeText } });
+      serve();
+      const p = await open(rig());
+      await settle();
+      click(p, '.bg-broker[data-broker="angelone"] .bg-copy');
+      expect(writeText).toHaveBeenCalledTimes(1);
+      expect(writeText).toHaveBeenCalledWith('python -m athena.brokers check --broker angelone');
+      await settle();
+      expect(p.element.querySelector('.bg-copied')?.textContent).toContain('Copied');
+    });
+
+    it('Open Connections dispatches the event with section broker', async () => {
+      serve();
+      const p = await open(rig());
+      await settle();
+      const seen: unknown[] = [];
+      const on = (e: Event): void => void seen.push((e as CustomEvent).detail);
+      document.addEventListener('athena:open-connections', on);
+      try {
+        click(p, '.bg-open');
+      } finally {
+        document.removeEventListener('athena:open-connections', on);
+      }
+      expect(seen).toEqual([{ section: 'broker' }]);
+    });
+
+    it('Refresh fetches /api/portfolio once', async () => {
+      serve();
+      const p = await open(rig());
+      await settle();
+      expect(calls('/api/portfolio')).toBe(1);
+      click(p, '.bg-refresh');
+      await settle();
+      expect(calls('/api/portfolio')).toBe(2);
+      expect(calls(GUIDE_URL)).toBe(2); // the guide is read again with it
+      await vi.advanceTimersByTimeAsync(POLL_MS - 1);
+      expect(calls('/api/portfolio')).toBe(2); // and the 30 s cadence starts again from this fetch
+      await vi.advanceTimersByTimeAsync(1);
+      expect(calls('/api/portfolio')).toBe(3);
+    });
+
+    it('the guide survives a repaint, with what was said about the copy', async () => {
+      vi.stubGlobal('navigator', { clipboard: { writeText: async () => {} } });
+      serve();
+      const p = await open(rig());
+      await settle();
+      click(p, '.bg-copy');
+      await settle();
+      await vi.advanceTimersByTimeAsync(5_000); // the page repaints itself
+      expect(p.element.querySelector('.bg-copied')?.textContent).toContain('Copied');
+      expect(calls(GUIDE_URL)).toBe(1); // a repaint reads nothing
+    });
+
+    it('a guide that cannot be read falls back to one plain sentence', async () => {
+      serve(() => respond(500, { error: 'broken' }));
+      const p = await open(rig());
+      await settle();
+      expect(p.element.querySelector('.broker-guide')).toBeNull();
+      expect(text(p)).toContain(NO_BROKER_FALLBACK);
+      expect(p.element.querySelector('table')).toBeNull();
+      serve(() => respond(200, { nothing: 'useful' })); // not that shape
+      await vi.advanceTimersByTimeAsync(POLL_MS); // the next poll tries the guide again
+      await settle();
+      expect(text(p)).toContain(NO_BROKER_FALLBACK);
+      serve(); // it is readable now
+      await vi.advanceTimersByTimeAsync(POLL_MS);
+      await settle();
+      expect(p.element.querySelector('.broker-guide')).not.toBeNull();
+      expect(text(p)).not.toContain(NO_BROKER_FALLBACK);
+    });
+
+    it('the paper tab still works', async () => {
+      serve();
+      const r = rig();
+      const p = await open(r);
+      await settle();
+      click(p, 'button[data-tab="paper"]');
+      expect(r.states['portfolio-1']!.tab).toBe('paper');
+      expect(r.changed).toHaveBeenCalled();
+      expect(p.element.querySelector('tr[data-symbol="INFY"]')).not.toBeNull();
+      expect(p.element.querySelector('.broker-guide')).toBeNull();
+      expect(text(p)).not.toContain(NO_BROKER_FALLBACK);
+    });
+
+    it('asks for the guide only while the broker tab shows no broker', async () => {
+      fetchMock.mockImplementation(async (url: string) => (url === GUIDE_URL ? respond(200, guide) : respond(200, answer())));
+      const p = await open(rig());
+      await settle();
+      expect(calls(GUIDE_URL)).toBe(0); // a broker is connected: holdings, no guide
+      expect(p.element.querySelector('tr[data-symbol="SBIN"]')).not.toBeNull();
+      expect(p.element.querySelector('.broker-guide')).toBeNull();
+    });
   });
 
   it('shows the paper tab whatever the broker state is', async () => {

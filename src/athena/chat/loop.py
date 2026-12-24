@@ -7,24 +7,56 @@ the page can see it, and is kept only with the card that sends it.
 """
 from __future__ import annotations
 
+import importlib
 import json
 import secrets
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-from athena.agent import paths, schema, t_backtest, t_trade, tools
+from athena.agent import paths, schema, t_research, tools
 from athena.agent.envelope import dumps, fail
-from athena.chat import history, policy, protocol
+from athena.chat import fast, history, policy, protocol
 from athena.chat.history import CHAT_DIR, ChatSettings, Entry, Pending
+from athena.chat.toolcache import ToolCache, cached_call
 from athena.contracts import AthenaError
-from athena.llm.agent_client import AGENTS
-from athena.llm.budget import BUDGET_PATH, USAGE_PATH, BudgetExceeded, BudgetUnavailable, Meter
-from athena.llm.router import HEALTH_PATH, ChatClient, build_router
+
+if TYPE_CHECKING:
+    from athena.llm.router import ChatClient
 
 Emit = Callable[[dict], None]
+
+# Names this module offers but imports only when first used: a plain price question is answered with no model, and must not pay for
+# the model router (and the http libraries it brings), the trading tools or the backtester (pandas and talib).
+_LAZY: dict[str, tuple[str, str | None]] = {
+    "t_backtest": ("athena.agent.t_backtest", None), "t_trade": ("athena.agent.t_trade", None),
+    "AGENTS": ("athena.llm.agent_client", "AGENTS"),
+    "BUDGET_PATH": ("athena.llm.budget", "BUDGET_PATH"), "USAGE_PATH": ("athena.llm.budget", "USAGE_PATH"),
+    "BudgetExceeded": ("athena.llm.budget", "BudgetExceeded"), "BudgetUnavailable": ("athena.llm.budget", "BudgetUnavailable"),
+    "Meter": ("athena.llm.budget", "Meter"),
+    "HEALTH_PATH": ("athena.llm.router", "HEALTH_PATH"), "ChatClient": ("athena.llm.router", "ChatClient"),
+    "build_router": ("athena.llm.router", "build_router"),
+}
+
+
+def _lazy(name: str) -> Any:
+    """The module global ``name``: what a test put there, else imported now and kept."""
+    found = globals().get(name)
+    if found is None:
+        module, attribute = _LAZY[name]
+        value = importlib.import_module(module)
+        found = globals()[name] = value if attribute is None else getattr(value, attribute)
+    return found
+
+
+def __getattr__(name: str) -> Any:
+    """``loop.build_router``, ``loop.t_trade`` and the other lazy names still resolve (``from athena.chat.loop import Meter`` works)."""
+    if name in _LAZY:
+        return _lazy(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 CEILING = "The monthly model ceiling is reached; see athena models status."
 NO_MODEL = "No model is set up for the chat. Add a provider key or a coding agent in Settings."
@@ -35,6 +67,9 @@ STEP_LIMIT = f"I stopped at the step limit ({protocol.MAX_STEPS} steps) before f
 NO_CARD = "That card is no longer waiting: it has run, was dismissed or has expired. Ask again."
 EMPTY = "The model gave an empty answer."
 TOKEN_KEPT = "token kept for the confirm card"
+FAST_SAY = "looked up directly"
+SCREEN_TOO_LONG = "the whole market is too long to show; call screen with symbols, or with sort and limit, or call quote"
+SCREEN_SORT_ROWS = 25  # a sorted screen with no limit shows the model at most this many top rows
 _LINE_CHARS = 500
 _NAME_CHARS = 60
 _SAVE_LINE_CHARS = 30_000  # a card that saves a strategy shows it whole (a tree is at most 20,000 bytes), not cut at a line's usual length
@@ -70,6 +105,8 @@ class TurnResult:
     disclaimer: bool
     steps: int  # model calls made in this turn
     stopped: str | None  # why it ended early: "steps", "ceiling", "no_model", "error" or "expired"
+    route: Literal["model", "fast"] = "model"  # "fast": answered from one quote call, no model
+    source: str = ""  # which model answered (the client's ``last_source``); empty when none did
 
 
 class _NoModel(AthenaError):
@@ -93,9 +130,9 @@ class _LazyChat:
         if self._client is None:
             try:
                 # absolute: the ceiling, the ledger and the health list must not depend on the directory the job started in
-                meter = Meter(usage_path=paths.ROOT / USAGE_PATH, budget_path=paths.ROOT / BUDGET_PATH)
-                router = build_router(meter=meter, cache=None, health_path=paths.ROOT / HEALTH_PATH, private=self._settings.broker_tools,
-                                      allow_free_private=self._settings.allow_free_private)
+                meter = _lazy("Meter")(usage_path=paths.ROOT / _lazy("USAGE_PATH"), budget_path=paths.ROOT / _lazy("BUDGET_PATH"))
+                router = _lazy("build_router")(meter=meter, cache=None, health_path=paths.ROOT / _lazy("HEALTH_PATH"), private=self._settings.broker_tools,
+                                               allow_free_private=self._settings.allow_free_private)
                 self._client = router.client_for("chat")
             except AthenaError as exc:
                 raise _NoModel(str(exc)) from None
@@ -109,8 +146,9 @@ def chat_llm(settings: ChatSettings) -> ChatClient:
 
 class _Turn:
     def __init__(self, llm: ChatClient, call: Callable[[str, dict], dict], settings: ChatSettings, root: Path, emit: Emit,
-                 now: Callable[[], datetime]):
+                 now: Callable[[], datetime], cache: ToolCache | None = None):
         self.llm, self.call, self.settings, self.root, self.emit, self.now = llm, call, settings, root, emit, now
+        self.cache = cache
         entries = history.today(root, now())[0]
         if settings.broker_tools:
             self.entries = entries
@@ -120,6 +158,7 @@ class _Turn:
         # a rating anywhere in what the model is shown can be repeated, so the reply carries the notice
         self.disclaimer = any(entry.disclaimer for entry in self.entries)
         self.steps = 0
+        self.route: Literal["model", "fast"] = "model"
         self.notes: list[str] = []  # said under whatever reply ends the turn
 
     def add(self, role: str, text: str, **fields: object) -> None:
@@ -136,7 +175,11 @@ class _Turn:
     def done(self, reply: str, stopped: str | None = None) -> TurnResult:
         text = "\n\n".join([tools.redact(reply).strip() or EMPTY, *self.notes])
         self.add("assistant", text, disclaimer=self.disclaimer)
-        return TurnResult(text, None, self.disclaimer, self.steps, stopped)
+        return TurnResult(text, None, self.disclaimer, self.steps, stopped, self.route, self.source())
+
+    def source(self) -> str:
+        """Which model answered this turn; empty when no model was called."""
+        return str(getattr(self.llm, "last_source", "")) if self.steps > 0 and self.route == "model" else ""
 
     def ask(self, kind: Literal["tool", "paper_order"], tool: str, args: dict, title: str, lines: list[str], steps_left: int,
             secret: str | None = None, limit: int = _LINE_CHARS) -> TurnResult:
@@ -144,23 +187,23 @@ class _Turn:
         card = Card(secrets.token_hex(8), kind, tool, title, [tools.redact(line)[:limit] for line in lines])
         history.save_pending(Pending(card.id, kind, tool, args, steps_left, self.now().isoformat(), secret), self.root)
         self.add("card", card.title, tool=tool, args=args, card=asdict(card), disclaimer=self.disclaimer)
-        return TurnResult(None, card, self.disclaimer, self.steps, None)
+        return TurnResult(None, card, self.disclaimer, self.steps, None, self.route, self.source())
 
     def refusal(self, name: str, args: dict) -> dict | None:
         """Why the chat will not run this call; None when it may."""
         if not policy.is_offered(name, self.settings.broker_tools):
             return fail(f"{name[:_NAME_CHARS]} is not available in the chat", "use one of the listed tools")
         if name == "trade_cancel" and not self.paper_mode():  # live is preview only; an unreadable mode is not taken for paper. trade_kill stays: it only makes things safer
-            return fail(CANCEL_AT_CONSOLE, t_trade.CONFIRM_AT_CONSOLE)
+            return fail(CANCEL_AT_CONSOLE, _lazy("t_trade").CONFIRM_AT_CONSOLE)
         return schema.unknown_arguments(name, args)
 
     def paper_mode(self) -> bool:
         """Whether the trading mode is paper, read from ``brokers_status`` (limits only: no broker login)."""
         status = self.call("brokers_status", {})
         data = status.get("data") if status.get("ok") is True else None
-        return isinstance(data, dict) and data.get("mode") == t_trade.PAPER_MODE
+        return isinstance(data, dict) and data.get("mode") == _lazy("t_trade").PAPER_MODE
 
-    def record(self, name: str, args: dict, result: dict, secret: str | None = None) -> None:
+    def record(self, name: str, args: dict, result: dict, secret: str | None = None, refused: bool = False) -> None:
         """Keep a tool's answer for the model and the page, without ``secret`` wherever it turns up."""
         rated = bool(result.get("disclaimer"))
         if rated:  # first, so that a long result that is cut for the model keeps it
@@ -173,10 +216,14 @@ class _Turn:
             result = _research_for_the_model(result)
         elif name == "backtest":
             result = _backtest_for_the_model(result)
+        elif name == "screen":
+            result = _screen_for_the_model(result, args)
+        elif name == "quote":
+            result = _quote_for_the_model(result)
         text = dumps(result)
         if secret:
             text = text.replace(secret, TOKEN_KEPT)
-        self.add("tool", text, tool=name[:_NAME_CHARS], args=args or None, ok=result.get("ok") is True, disclaimer=rated)
+        self.add("tool", text, tool=name[:_NAME_CHARS], args=args or None, ok=result.get("ok") is True, disclaimer=rated, refused=refused)
 
     def preview(self, args: dict, result: dict, steps_left: int) -> TurnResult | None:
         """``trade_preview``: the token leaves the answer here. In paper mode an order that passed becomes a card."""
@@ -186,6 +233,7 @@ class _Turn:
         if not isinstance(data, dict):
             return None
         lines = [str(line) for line in data["lines"]] if isinstance(data.get("lines"), list) else []
+        t_trade = _lazy("t_trade")
         if data.get("mode") == t_trade.LIVE_MODE and t_trade.CONFIRM_AT_CONSOLE not in self.notes:
             self.notes.append(t_trade.CONFIRM_AT_CONSOLE)
         if not (token and data.get("mode") == t_trade.PAPER_MODE and data.get("ok_to_send") is True):
@@ -205,8 +253,8 @@ class _Turn:
         while self.steps < budget:
             try:
                 answer = self.llm.complete(system, protocol.build_user(self.entries))
-                banner = str(getattr(self.llm, "last_source", "")).split(":", 1)[0] in AGENTS  # only a coding agent prints status lines
-            except (BudgetExceeded, BudgetUnavailable):
+                banner = str(getattr(self.llm, "last_source", "")).split(":", 1)[0] in _lazy("AGENTS")  # only a coding agent prints status lines
+            except (_lazy("BudgetExceeded"), _lazy("BudgetUnavailable")):
                 return self.done(done + CEILING, "ceiling")
             except _NoModel:
                 return self.done(done + NO_MODEL + (NO_FREE_MODELS if self.settings.broker_tools else ""), "no_model")
@@ -221,14 +269,14 @@ class _Turn:
             self.step(used + self.steps, name, step.say)
             refused = self.refusal(name, args)
             if refused is not None:
-                self.record(name, args, refused)
+                self.record(name, args, refused, refused=True)
             elif policy.needs_confirm(name, args):
                 described = [schema.describe(tools.REGISTRY[name])]
                 title, limit = _TITLES.get(name, f"Run {name}?"), _LINE_CHARS
                 if name == "backtest":  # the symbols, the dates and the time it may take, in words, before the raw arguments
-                    described.append(t_backtest.backtest_card_line(args))
+                    described.append(_lazy("t_backtest").backtest_card_line(args))
                 elif name == "strategies_save":  # what is saved and what it overwrites, and the strategy itself in full: the person approves what they can read
-                    described += t_backtest.strategies_save_card_line(args)
+                    described += _lazy("t_backtest").strategies_save_card_line(args)
                     limit = _SAVE_LINE_CHARS
                     title = _REPLACE_TITLE if args.get("replace") is True else title
                 lines = [*described, *_argument_lines(args)]
@@ -238,7 +286,7 @@ class _Turn:
                 if card is not None:
                     return card
             else:
-                self.record(name, args, self.call(name, args))
+                self.record(name, args, cached_call(self.cache, self.call, name, args)[0])
         return self.done(done + STEP_LIMIT, "steps")
 
 
@@ -290,6 +338,70 @@ def _research_for_the_model(result: dict) -> dict:
     return {**result, "data": parts}
 
 
+def _fit_rows(result: dict, rows: list, extra: dict, total: int | None = None) -> dict:
+    """``result`` with as many of ``rows`` as fit in what the model is shown, and how many that is of how many there are, so that
+    a cut list is never taken for the whole answer."""
+    total = len(rows) if total is None else total
+
+    def build(shown: int) -> dict:
+        data = {**extra, "rows": rows[:shown], "rows_total": total, "rows_shown": shown}
+        if shown < total:
+            data["left_out"] = "more rows than fit; ask again with fewer symbols or a smaller limit for the rest"
+        return {**result, "data": data}
+
+    low, high = 1, len(rows)  # the most rows that fit, by halving: a handful of serialisations whatever the row count
+    if high <= low or len(dumps(build(high))) <= protocol.RESULT_CHARS:
+        return build(max(high, 1) if rows else 0)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if len(dumps(build(middle))) <= protocol.RESULT_CHARS:
+            low = middle
+        else:
+            high = middle - 1
+    return build(low)
+
+
+def _compact(row: object, columns: tuple[str, ...]) -> object:
+    """A table row cut to ``columns`` with its figures rounded; anything that is not a row as it is."""
+    if not isinstance(row, dict):
+        return row
+    return {name: round(row[name], 4) if isinstance(row[name], float) else row[name] for name in columns if name in row}
+
+
+def _screen_for_the_model(result: dict, args: dict | None = None) -> dict:
+    """A screen answer that fits is shown whole. One that does not and was asked for (symbols, a sort or a limit) is a compact
+    table: the quote columns and the sort column, as many rows as fit, and how many there are. A whole-market call, which
+    is the only one that is never short enough, is a row count and a hint."""
+    args = args or {}
+    data = result.get("data")
+    if result.get("ok") is not True or len(dumps(result)) <= protocol.RESULT_CHARS:
+        return result
+    rows = data if isinstance(data, list) else data.get("rows") if isinstance(data, dict) else None
+    count = len(rows) if isinstance(rows, list) else 0
+    if not any(args.get(name) for name in ("symbols", "sort", "limit")) or not isinstance(rows, list):
+        return {**result, "data": {"rows": count, "left_out": SCREEN_TOO_LONG}}
+    columns = (*t_research.QUOTE_FIELDS, *([args["sort"]] if isinstance(args.get("sort"), str) and args["sort"] not in t_research.QUOTE_FIELDS else []))
+    extra = {key: value for key, value in data.items() if key != "rows"} if isinstance(data, dict) else {}
+    first = next((row for row in rows if isinstance(row, dict)), {})
+    left = [name for name in first if name not in columns]
+    if left:  # said, so that the model does not take a missing pe or market cap for a missing figure
+        extra["columns_left_out"] = left
+        extra["columns_note"] = "these columns were not shown; the screen tool has no columns argument, so ask for them with the fundamentals or research tool"
+    if not any(args.get(name) for name in ("symbols", "limit")):  # a sort of the whole market: its top rows, not all of them
+        rows = rows[:SCREEN_SORT_ROWS]
+        return _fit_rows(result, [_compact(row, columns) for row in rows], extra, total=count)
+    return _fit_rows(result, [_compact(row, columns) for row in rows], extra)
+
+
+def _quote_for_the_model(result: dict) -> dict:
+    """A quote of many symbols that does not fit is the same compact table, with how many rows are shown."""
+    data = result.get("data")
+    if result.get("ok") is not True or not isinstance(data, dict) or not isinstance(data.get("rows"), list) or len(dumps(result)) <= protocol.RESULT_CHARS:
+        return result
+    extra = {key: value for key, value in data.items() if key != "rows"}
+    return _fit_rows(result, [_compact(row, t_research.QUOTE_FIELDS) for row in data["rows"]], extra)
+
+
 def _backtest_for_the_model(result: dict) -> dict:
     """What a backtest says that fits what the history keeps: who ran and who did not, the comparison table and each symbol's window and
     notes. The per-rule panels, the trades and the long text are left out, so that the symbols not run (the last thing the answer
@@ -337,18 +449,29 @@ def _argument_lines(args: dict) -> list[str]:
 
 
 def run_message(text: str, *, llm: ChatClient, call: Callable[[str, dict], dict] = tools.call, settings: ChatSettings,
-                root: Path = CHAT_DIR, emit: Emit, now: Callable[[], datetime]) -> TurnResult:
-    """One message from the user."""
-    turn = _Turn(llm, call, settings, root, emit, now)
+                root: Path = CHAT_DIR, emit: Emit, now: Callable[[], datetime], cache: ToolCache | None = None,
+                fast_path: bool = False, resolve: Callable[[str], str | None] = t_research.resolve_symbol) -> TurnResult:
+    """One message from the user. With ``fast_path``, a plain price question is answered from one ``quote`` call and no model
+    (it never builds the model); anything else goes through the loop."""
+    turn = _Turn(llm, call, settings, root, emit, now, cache)
     turn.add("user", tools.redact(text.strip())[:protocol.MESSAGE_CHARS])
+    if fast_path:
+        answer = fast.try_fast(text, resolve=resolve, call=call, cache=cache)
+        if answer is not None:
+            turn.route = "fast"
+            turn.record(answer.tool, answer.args, answer.result)
+            turn.step(0, answer.tool, FAST_SAY)
+            return turn.done(answer.reply)
+    tools.load_all()  # every tool the model may name is registered now: the fast path above loads only what a quote needs
     return turn.run(protocol.MAX_STEPS)
 
 
 def run_confirmed(action_id: str, decision: Literal["run", "dismiss"], *, llm: ChatClient,
                   call: Callable[[str, dict], dict] = tools.call, settings: ChatSettings, root: Path = CHAT_DIR, emit: Emit,
-                  now: Callable[[], datetime]) -> TurnResult:
-    """The user's click on a card. Only ``"run"`` runs anything; a dismissal calls no model."""
-    turn = _Turn(llm, call, settings, root, emit, now)
+                  now: Callable[[], datetime], cache: ToolCache | None = None) -> TurnResult:
+    """The user's click on a card. Only ``"run"`` runs anything; a dismissal calls no model. The card's own tool is never
+    read from the cache (a tool that needs a click is not cacheable); the cache serves the reads of the steps after it."""
+    turn = _Turn(llm, call, settings, root, emit, now, cache)
     card = history.take_pending(action_id, root, now())
     if card is None:
         return turn.done(NO_CARD, "expired")
@@ -366,7 +489,7 @@ def run_confirmed(action_id: str, decision: Literal["run", "dismiss"], *, llm: C
         if refused is None and not policy.needs_confirm(name, card.args):  # a card exists because a click was needed
             refused = fail(f"{name} does not need a card, so it is not run from one", "ask again")
     if refused is not None:
-        turn.record(name, card.args, refused)
+        turn.record(name, card.args, refused, refused=True)
         return turn.done(str(refused["error"]), "error")
     left = max(0, min(card.steps_left, protocol.MAX_STEPS))
     used = protocol.MAX_STEPS - left

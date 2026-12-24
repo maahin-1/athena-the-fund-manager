@@ -3,6 +3,14 @@ import { VERDICT_NOTICE } from './disclaimer';
 /** The chat's data and wording, with no DOM. Everything the model, a tool or a card says is untrusted text: the panel draws it with `textContent` only. */
 
 export const POLL_MS = 1500;
+/** The chat panel asks for the running turn this often during the first FIRST_POLL_WINDOW_MS of it (a quick answer shows sooner), then every POLL_MS. */
+export const FIRST_POLL_MS = 400;
+export const FIRST_POLL_WINDOW_MS = 4000;
+/** After a poll of a running turn fails or cannot be read, the next one waits these long (the first, the second, then the last every time). */
+export const RETRY_POLL_MS: readonly number[] = [1500, 3000, 5000];
+/** This many failed polls in a row and the page stops asking and says so. */
+export const MAX_POLL_FAILURES = 12;
+export const LOST_CONTACT = 'lost contact with the dashboard; reload the page';
 /** The most steps one message gets (the Python loop's `MAX_STEPS`). */
 export const MAX_STEPS = 8;
 /** The longest message the server takes (characters). */
@@ -43,6 +51,17 @@ export interface JobStep {
   say: string;
 }
 
+/** The model that answered, or the one that would: `athena.llm.families.describe` as the server sends it, with its two-word names in camelCase. */
+export interface ModelBadge {
+  source: string;
+  provider: string;
+  model: string;
+  family: string;
+  familyName: string;
+  line: string;
+  route: 'api' | 'agent' | 'unknown';
+}
+
 export interface JobStatus {
   id: number;
   state: JobState;
@@ -52,6 +71,10 @@ export interface JobStatus {
   card: ChatCard | null;
   disclaimer: boolean;
   steps: number;
+  /** `fast` when the answer was made with no model (a price from the stored close), else `model`. Anything else the server sends is `model`. */
+  route: 'model' | 'fast';
+  /** The model that answered; null when the server named none or sent a badge of another shape. */
+  model: ModelBadge | null;
   error: string | null;
 }
 
@@ -92,6 +115,26 @@ export function readHistory(body: unknown): { entries: ChatEntry[]; problem: str
   return { entries, problem: typeof body.problem === 'string' ? body.problem : '' };
 }
 
+const BADGE_ROUTES: readonly string[] = ['api', 'agent', 'unknown'];
+
+/** A model badge: every field a text and the route one of the three known words, else null. Only these fields are copied, so nothing else the server sent is carried. */
+export function readBadge(v: unknown): ModelBadge | null {
+  if (!isObject(v)) return null;
+  const { source, provider, model, family, family_name: familyName, line, route } = v;
+  if (typeof source !== 'string' || !source || typeof provider !== 'string' || typeof model !== 'string' || typeof family !== 'string' || typeof familyName !== 'string' || typeof line !== 'string' || !line) return null;
+  if (typeof route !== 'string' || !BADGE_ROUTES.includes(route)) return null;
+  return { source, provider, model, family, familyName, line, route: route as ModelBadge['route'] };
+}
+
+/** The badge's wording: "Nemotron · NVIDIA · API key (openrouter)", "Claude · Anthropic · coding agent (claude-code)", "answered directly · no model" or "no model set up".
+ * `next` is the model the next turn would ask, so it is prefixed "next: "; with no model there is nothing next, and the line is the plain "no model set up". */
+export function badgeText(b: ModelBadge | null, opts: { route?: 'model' | 'fast'; next?: boolean }): string {
+  if (opts.route === 'fast') return 'answered directly · no model';
+  if (!b) return 'no model set up';
+  const how = b.route === 'api' ? ' · API key' : b.route === 'agent' ? ' · coding agent' : '';
+  return `${opts.next ? 'next: ' : ''}${b.line} · ${b.familyName}${how} (${b.provider})`;
+}
+
 function readStep(v: unknown): JobStep | null {
   if (!isObject(v) || typeof v.n !== 'number') return null;
   return { n: v.n, tool: typeof v.tool === 'string' && v.tool ? v.tool : null, say: typeof v.say === 'string' ? v.say : '' };
@@ -109,6 +152,8 @@ export function readJob(body: unknown): JobStatus | null {
     card: readCard(body.card),
     disclaimer: body.disclaimer === true,
     steps: num(body.steps),
+    route: body.route === 'fast' ? 'fast' : 'model',
+    model: readBadge(body.model),
     error: typeof body.error === 'string' && body.error ? body.error : null,
   };
 }

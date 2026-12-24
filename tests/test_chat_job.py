@@ -59,7 +59,7 @@ def test_job_prints_steps_then_one_done_line(turn):
     assert code == 0
     assert [e["event"] for e in events] == ["step", "step", "done"]
     assert events[0]["tool"] == "status" and events[0]["say"] == "looking"
-    assert events[-1] == {"event": "done", "reply": "All is well.", "card": None, "disclaimer": False, "steps": 2}
+    assert events[-1] == {"event": "done", "reply": "All is well.", "card": None, "disclaimer": False, "steps": 2, "route": "model", "model": None}
 
 
 def test_job_with_a_bad_request_prints_one_failed_line(turn):
@@ -205,3 +205,51 @@ def test_a_dismissed_card_prints_a_done_line_and_calls_no_model(turn):
     llm.replies = [RuntimeError("must not be called")]
     _code, out, _root = turn({"kind": "confirm", "action": card["id"], "decision": "dismiss"}, llm)
     assert lines_of(out)[-1]["event"] == "done"
+
+
+def test_done_carries_route_and_model_badge(turn):
+    llm = Fake(json.dumps({"reply": "hi"}))
+    llm.last_source = "openrouter:qwen/qwen3-235b-a22b"
+    _code, out, _root = turn({"kind": "message", "text": "hello"}, llm)
+
+    final = lines_of(out)[-1]
+    assert final["route"] == "model" and final["model"]["line"] == "Qwen" and final["model"]["provider"] == "openrouter"
+
+
+QUOTE = {"ok": True, "data": {"rows": [{"symbol": "TCS", "name": "Tata Consultancy Services Limited", "close": 4000.0, "data_as_of": "2026-12-23"}]},
+         "as_of": "x"}
+
+
+def test_a_fast_answer_reports_route_fast_and_no_model(turn, monkeypatch):
+    from athena.agent import t_research
+
+    monkeypatch.setattr(t_research, "resolve_symbol", lambda name: "TCS")
+    llm = Fake(RuntimeError("must not be called"))
+    llm.last_source = "openrouter:qwen/qwen3-235b-a22b"
+    made = []
+
+    def call(name, args):
+        made.append((name, args))
+        return QUOTE
+
+    _code, out, _root = turn({"kind": "message", "text": "price of tcs"}, llm, call=call)
+
+    events = lines_of(out)
+    assert made == [("quote", {"symbols": ["TCS"]})]
+    assert [e["event"] for e in events] == ["step", "done"]
+    assert events[-1]["route"] == "fast" and events[-1]["model"] is None and events[-1]["steps"] == 0 and "4,000.00" in events[-1]["reply"]
+
+
+def test_always_use_model_turns_the_fast_path_off(turn, monkeypatch, tmp_path):
+    from athena.agent import t_research
+
+    monkeypatch.setattr(t_research, "resolve_symbol", lambda name: "TCS")
+    history.save_chat_settings(history.ChatSettings(always_use_model=True), tmp_path / "settings.json")
+    llm = Fake(json.dumps({"reply": "the model answered"}))
+    llm.last_source = "nvidia:meta/llama-3.1-70b-instruct"
+    made = []
+
+    _code, out, _root = turn({"kind": "message", "text": "price of tcs"}, llm, call=lambda name, args: made.append(name) or QUOTE)
+
+    final = lines_of(out)[-1]
+    assert made == [] and final["route"] == "model" and final["reply"] == "the model answered" and final["model"]["line"] == "Llama"

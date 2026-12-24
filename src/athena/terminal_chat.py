@@ -87,14 +87,17 @@ def chat_settings_get(argv: Sequence[str]) -> int:
 
 
 def chat_settings_set(argv: Sequence[str]) -> int:
-    """``broker_tools=true|false`` and, optionally, ``allow_free_private=true|false``."""
-    found = _pairs(argv, ("broker_tools", "allow_free_private"))
-    broker = None if found is None else _flag(found.get("broker_tools"))
-    free = None if found is None else _flag(found.get("allow_free_private"))
-    if found is None or broker is None or ("allow_free_private" in found and free is None):
-        return _print(fail("expected broker_tools=true or false, and optionally allow_free_private=true or false", ""))
+    """Any of ``broker_tools``, ``allow_free_private`` and ``always_use_model`` as ``=true`` or ``=false``, at least one; what is
+    not named stays as it was, and a value that is named must be true or false."""
+    found = _pairs(argv, ("broker_tools", "allow_free_private", "always_use_model"))
+    given = {name: _flag((found or {}).get(name)) for name in ("broker_tools", "allow_free_private", "always_use_model")}
+    broker, free, always = given.values()
+    if not found or any(name in found and value is None for name, value in given.items()):
+        return _print(fail("expected at least one of broker_tools, allow_free_private and always_use_model, each as true or false", ""))
     current, _problem = history.load_chat_settings(SETTINGS_PATH)
-    saved = history.ChatSettings(broker, current.allow_free_private if free is None else free)
+    saved = history.ChatSettings(current.broker_tools if broker is None else broker,
+                                 current.allow_free_private if free is None else free,
+                                 current.always_use_model if always is None else always)
     try:
         history.save_chat_settings(saved, SETTINGS_PATH)
     except OSError as error:

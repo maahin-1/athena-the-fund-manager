@@ -19,6 +19,24 @@ const models = {
   settings_problem: null,
 };
 
+const NEMO = { source: 'openrouter:nvidia/nemotron-3-ultra-550b-a55b:free', provider: 'openrouter', model: 'nvidia/nemotron-3-ultra-550b-a55b:free', family: 'nvidia', family_name: 'NVIDIA', line: 'Nemotron', route: 'api' };
+const connections = {
+  providers: [
+    { name: 'openrouter', label: 'OpenRouter', state: 'connected', connect: ['oauth', 'key'], key_hint: 'Press Connect to sign in at openrouter.ai.', models: [{ model: NEMO.model, line: 'Nemotron', family: 'nvidia', family_name: 'NVIDIA' }] },
+    { name: 'nvidia', label: 'NVIDIA', state: 'needs_key', connect: ['key'], key_hint: 'Create a key at build.nvidia.com.', models: [] },
+  ],
+  agents: [
+    { name: 'claude-code', label: 'Claude Code', state: 'needs_check', reason: '', install: '', found: true, supported: true, enabled: false, chosen: false, can_sign_in: true, models: [] },
+    { name: 'codex', label: 'Codex', state: 'not_supported', reason: 'codex cannot be locked down: its apply_patch tool is added from the model description', install: '', found: true, supported: false, enabled: false, chosen: false, can_sign_in: false, models: [] },
+  ],
+  others: [{ name: 'antigravity', label: 'Google Antigravity', state: 'not_supported', reason: 'an IDE, not a command-line agent Athena can run as a model' }],
+  notes: ['Signing in with a Gmail or Google account connects OpenRouter only.'],
+  warning: "Using a subscription this way may breach the vendor's terms and can get your account limited.",
+  chat_model: NEMO,
+  settings_problem: null,
+};
+const guide = { configured: null, mode: 'paper', brokers: [{ key: 'zerodha', name: 'Zerodha (Kite Connect)', settings: [{ name: 'KITE_API_KEY', set: false }], docs_checked: true, live_tested: false, notes: '' }], steps: ['1. Put the settings named below in your local settings file (this page never asks for them).'] };
+
 test.beforeEach(async ({ page }) => {
   const errors: string[] = [];
   page.on('console', (m) => m.type() === 'error' && errors.push(m.text()));
@@ -52,11 +70,12 @@ test('the chat starts as a strip at the right edge and opens to a conversation w
       },
     }),
   );
+  await page.route('**/api/connections', (route) => route.fulfill({ json: connections }));
   await page.goto('/');
   await expect(page.locator('.wl-row').first()).toBeVisible();
   const strip = page.locator('.chat.chat-collapsed');
   await expect(strip).toBeVisible();
-  await expect(strip.locator('.chat-strip')).toContainText('Chat');
+  await expect(strip.locator('.chat-strip')).toContainText('Nemotron'); // the model line, and nothing else
   const stripBox = (await strip.boundingBox())!;
   expect(stripBox.width).toBeLessThan(200);
   expect(Math.round(stripBox.x + stripBox.width)).toBe(1600); // the right-most column
@@ -65,7 +84,10 @@ test('the chat starts as a strip at the right edge and opens to a conversation w
   await expect(page.locator('.chat:not(.chat-collapsed) .chat-input')).toBeVisible();
   const openBox = (await page.locator('.chat').boundingBox())!;
   expect(openBox.width).toBeGreaterThan(300);
-  await expect(page.locator('.chat-footer')).toHaveText('Answers are written by a language model and can be wrong. Not investment advice.');
+  await expect(page.locator('.chat-badge-text')).toHaveText('next: Nemotron · NVIDIA · API key (openrouter)');
+  await expect(page.locator('.chat-tabs button[role="tab"]')).toHaveText(['Chat', 'Connections', 'Settings', 'Help']);
+  await expect(page.locator('.chat-foot .chat-footer')).toHaveText('Answers are written by a language model and can be wrong. Not investment advice.');
+  await expect(page.locator('.chat-foot .chat-clear-btn')).toBeVisible();
   await expect(page.locator('.chat-notice')).toHaveText(/not investment advice or a recommendation/);
   await expect(page.locator('.chat-card-run')).toBeVisible();
   await expect(page.locator('.chat-log img, .chat-log a')).toHaveCount(0); // text only
@@ -93,28 +115,41 @@ test('a message is sent, the turn is polled and the reply appears', async ({ pag
   await expect(page.locator('.chat-log')).toContainText('Hello.', { timeout: 10_000 });
 });
 
-test('the settings area names the providers, the vendor warning, the check and the broker notice, and the help opens', async ({ page }, info) => {
+test('the Connections tab names the providers, the agents, what is not supported and the broker; Settings keeps the order and the options; Help opens', async ({ page }, info) => {
+  await page.route('**/api/connections', (route) => route.fulfill({ json: connections }));
+  await page.route('**/api/brokers/guide', (route) => route.fulfill({ json: guide }));
   await page.route('**/api/models/status', (route) => route.fulfill({ json: models }));
-  await page.route('**/api/chat/settings', (route) => route.fulfill({ json: { broker_tools: false, allow_free_private: false, problem: '' } }));
+  await page.route('**/api/chat/settings', (route) => route.fulfill({ json: { broker_tools: false, allow_free_private: false, always_use_model: false, problem: '' } }));
   await page.goto('/');
   await page.locator('.chat-collapse').click();
-  await page.locator('.chat-settings-btn').click();
-  await expect(page.locator('.settings')).toContainText('Keys');
-  await expect(page.locator('.set-key[data-provider="openrouter"] .set-state')).toHaveText('set');
-  await expect(page.locator('.set-key input[type="password"]').first()).toHaveValue('');
+  await page.locator('.chat-badge').click(); // the badge opens Connections
+  await expect(page.locator('.chat-tab[data-view="connections"]')).toHaveAttribute('aria-selected', 'true');
+  await expect(page.locator('.conn-provider[data-provider="openrouter"]')).toContainText('connected');
+  await expect(page.locator('.conn-provider[data-provider="openrouter"] .conn-models')).toContainText('Nemotron · NVIDIA');
+  await expect(page.locator('.conn-key-input').first()).toHaveValue('');
+  await expect(page.locator('.conn-key-input').first()).toHaveAttribute('type', 'password');
+  await expect(page.locator('.conn-warning')).toContainText('may breach the vendor');
+  await expect(page.locator('.conn-agent[data-agent="claude-code"] .conn-signin')).toBeVisible();
+  await expect(page.locator('.conn-agent[data-agent="claude-code"] .conn-agent-on input')).toBeDisabled();
+  await expect(page.locator('.conn-agent[data-agent="claude-code"] .conn-agent-check')).toBeDisabled(); // the warning is accepted first
+  await expect(page.locator('.conn-check-note')).toContainText('one prompt');
+  await expect(page.locator('.conn-unsupported')).toContainText('cannot be locked down');
+  await expect(page.locator('.conn-unsupported')).toContainText('Google Antigravity');
+  await expect(page.locator('.conn-unsupported button')).toHaveCount(0);
+  await expect(page.locator('.conn-broker .bg-setting').first()).toContainText('KITE_API_KEYnot set');
+  await shot(page, info, 'chat-connections');
+  await page.locator('.chat-tab[data-view="settings"]').click();
+  await expect(page.locator('.settings')).toContainText('Providers');
+  await expect(page.locator('.settings input[type="password"]')).toHaveCount(0);
   await expect(page.locator('.set-warning-text')).toContainText('may breach the vendor');
-  await expect(page.locator('.set-agent[data-agent="codex"]')).toContainText('cannot be locked down');
-  await expect(page.locator('.set-agent[data-agent="codex"] input')).toHaveCount(0);
-  await expect(page.locator('.set-agent[data-agent="claude-code"] .set-agent-on input')).toBeDisabled();
-  await expect(page.locator('.set-check-note')).toContainText('one prompt');
   await expect(page.locator('.set-broker-notice')).toContainText('funds, holdings and orders');
   await expect(page.locator('.set-recipients')).toContainText('no model is set up to receive broker data'); // only OpenRouter has a key and free models are left out
   await expect(page.locator('.set-free-on')).toContainText("NVIDIA's free catalogue");
-  await expect(page.locator('.set-agent[data-agent="claude-code"] .set-agent-check')).toBeDisabled(); // the warning is accepted first
+  await expect(page.locator('.set-simple-on')).toContainText('Answer simple questions without a model');
   await expect(page.locator('.set-judge-note')).toBeVisible();
+  await expect(page.locator('.chat-clear-btn')).toBeHidden(); // Clear belongs to the Chat tab
   await shot(page, info, 'chat-settings');
-  await page.locator('.chat-settings-btn').click();
-  await page.locator('.chat-help-btn').click();
+  await page.locator('.chat-tab[data-view="help"]').click();
   await expect(page.locator('.chat-side')).toContainText('Using Athena safely');
   await expect(page.locator('.chat-side')).toContainText('There is no telemetry');
 });

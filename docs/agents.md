@@ -36,8 +36,9 @@ Every answer is one JSON object: `{ok, data, as_of}` when it worked (with a `dis
 | `jobs_schedule` | Register (on), remove (off) or look at (status) the operating-system task that runs the data jobs while the dashboard is closed; it is off unless asked for | changes state |
 | `models_check` | Check that a coding agent runs with its tools off and record the result; it runs the agent's --version and sends one small prompt on your subscription | changes state, spends model calls |
 | `models_status` | How models are reached: which provider keys are set (never their values), the coding agents, the judge setting and the last model that answered | read-only |
+| `quote` | The last stored daily close, its day and recent returns for 1 to 20 tickers; not a live price | read-only |
 | `research` | Fundamentals, valuation and the stored verdict for one company in one answer; a part that fails is reported, not hidden | read-only |
-| `screen` | The stored screen rows for every stock, or only the given kinds (stock, etf, ...) | read-only |
+| `screen` | The stored screen rows for every stock, or only the given kinds (stock, etf, ...) or symbols, optionally sorted by a column and limited | read-only |
 | `search` | Find a ticker from part of a name, a ticker or an ISIN (up to 10 candidates) | read-only |
 | `status` | Is the dashboard up, how are the background jobs, is the data fresh, which keys are set | read-only |
 | `strategies_list` | The ready-made strategies and the saved ones, each with a one-line description, its kind (preset or saved) and whether it can run | read-only |
@@ -54,6 +55,8 @@ Every answer is one JSON object: `{ok, data, as_of}` when it worked (with a `dis
 | `verdict` | The stored verdict for one company; --fresh makes a new one with the models and spends model calls | changes state, spends model calls |
 
 "Changes state" means the tool writes to local files, starts or stops a process, or places or cancels a paper order. In live mode only `trade_kill` acts on real orders at the broker; `trade_cancel` refuses, and a person cancels at a console (`python -m athena.brokers cancel ORDER_ID`). "Spends model calls" means it calls a language model and counts against the monthly request caps; run those only when a person asks for a fresh analysis or verdict. `backtest` also reaches the network for prices. It takes one to ten symbols and an optional `from` and `to` (written like 2024-01-31; with neither it is the long history as always); each symbol is tested on its own against its own buy and hold and the answer adds a comparison table, with the symbols that failed (and why) and those the time limit came before listed apart. Its `strategy` is the strategy as JSON text, or the path of a JSON file inside the Athena folder; a path anywhere else, in `.athena` or `logs`, or with an environment-file name is refused. `saved` runs a strategy saved by name. `strategies_save` writes to the saved strategies, the one file the dashboard's strategy builder shares (`.athena/terminal/lists/strategies.json`, kept by the terminal as the `strategies` list): a name uses letters, digits, spaces, `_` and `-` (up to 60 characters), a taken name needs `replace`, and an entry typed in the panel is never replaced by an agent. The `athena-backtest` skill (`.agents/skills/athena-backtest/SKILL.md`) says how to turn a plain request into a strategy.
+
+The answer of `screen` depends on its arguments. With `symbols` it is `{"rows": [...], "not_found": [...]}`: the rows found and the tickers that are not in the warehouse. Without `symbols` it is a plain list of rows. In the chat, an answer too long to show whole reaches the model as a compact table with `rows`, `rows_total`, `rows_shown` and, when columns were dropped, `columns_left_out`.
 
 `trade_preview` checks the limit price against a live price, and the only live price Athena has is the dashboard's own stream on port 8700. With the dashboard not running it answers `ok: false`, "no live price: the dashboard on port 8700 is not running", with the hint `athena dashboard start`; with it running but no price for the symbol it says so, and for a symbol that is not in the universe it points at `athena search SYMBOL`. `dashboard_start` starts the dashboard without its background data jobs (they use the network and some call a model); add `jobs` (`athena dashboard start --jobs`) to start them too.
 
@@ -153,6 +156,8 @@ cwd = "D:/path/to/athena"
 ```
 
 An agent with no MCP support can run `athena <command>` in a shell instead.
+
+Google Antigravity is an editor, not a command-line agent, so Athena cannot run it as a model (the dashboard's Connections tab lists it as not supported). You can use Athena from Antigravity by adding Athena's MCP server (`athena agents setup other` prints the snippet), if your Antigravity version supports MCP servers.
 
 ## Safety rules
 

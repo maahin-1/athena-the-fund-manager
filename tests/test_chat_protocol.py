@@ -125,3 +125,55 @@ def test_the_system_prompt_describes_athena_as_research_software_not_a_fund_mana
 
     assert "open-source research software for Indian stocks" in system
     assert "fund manager" not in system
+
+
+def test_an_earlier_failure_is_sent_as_stale():
+    built = build_user([
+        entry("user", "price of tcs"),
+        entry("tool", "no data yet: ORIGINAL-ERROR-TEXT", tool="quote", ok=False),
+        entry("assistant", "I could not get it."),
+        entry("user", "try again"),
+    ])
+
+    assert protocol.STALE_FAILURE in built and "ORIGINAL-ERROR-TEXT" not in built
+
+
+def test_an_earlier_refusal_is_sent_whole_not_as_a_stale_retry():
+    built = build_user([
+        entry("user", "show my orders"),
+        entry("tool", "trade_book is not available in the chat: REFUSED-TEXT", tool="trade_book", ok=False, refused=True),
+        entry("assistant", "I cannot."),
+        entry("user", "try again"),
+    ])
+
+    turns = [json.loads(line) for line in built.splitlines() if line.startswith("{")]
+    assert "REFUSED-TEXT" in built and protocol.STALE_FAILURE not in built
+    assert all("note" not in turn for turn in turns)
+
+
+def test_a_failure_in_this_turn_is_sent_whole():
+    built = build_user([entry("user", "price of tcs"), entry("tool", "no data yet: ORIGINAL-ERROR-TEXT", tool="quote", ok=False)])
+
+    assert "ORIGINAL-ERROR-TEXT" in built and protocol.STALE_FAILURE not in built
+
+
+def test_an_earlier_reply_from_failures_carries_the_note():
+    built = build_user([
+        entry("user", "price of tcs"),
+        entry("tool", "failed", tool="quote", ok=False),
+        entry("assistant", "No data."),
+        entry("user", "and infy?"),
+        entry("tool", "fine", tool="quote", ok=True),
+        entry("assistant", "Here it is."),
+        entry("user", "thanks"),
+    ])
+
+    turns = {turn["text"]: turn for turn in (json.loads(line) for line in built.splitlines() if line.startswith("{"))}
+    assert turns["No data."]["note"] == protocol.STALE_REPLY
+    assert "note" not in turns["Here it is."]
+
+
+def test_the_system_prompt_says_retry_quote_and_filters():
+    system = build_system(policy.offered(False))
+
+    assert "call the tool again" in system and "quote" in system and "screen with symbols" in system

@@ -28,6 +28,17 @@ def keys(monkeypatch, tmp_path):
     return path
 
 
+@pytest.fixture(autouse=True)
+def no_real_openrouter_call(monkeypatch):
+    """No test here can reach OpenRouter: the real poster fails the test when it is called."""
+    from athena.llm import oauth
+
+    def unfaked(*args, **kwargs):
+        pytest.fail("unfaked OpenRouter call")
+
+    monkeypatch.setattr(oauth, "_post", unfaked)
+
+
 def run(capsys, op, *args):
     """The envelope an operation prints, and everything it wrote."""
     assert op(list(args)) == 0
@@ -187,6 +198,38 @@ def test_listing_the_operations_does_not_load_the_model_settings_module():
     code = "import sys; from athena import terminal_helper; terminal_helper.operations(); print('athena.terminal_models' in sys.modules)"
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120, check=True)
     assert done.stdout.strip().splitlines()[-1] == "False"
+
+
+def test_oauth_operations_never_echo_their_arguments(keys, capsys, monkeypatch, tmp_path):
+    from athena.llm import oauth
+
+    monkeypatch.setattr(oauth, "PENDING_PATH", tmp_path / "pending.json")
+    reply, written = run(capsys, terminal_models.oauth_start, "http://evil.test:1")
+    assert reply["ok"] is False and "evil" not in written
+    reply, written = run(capsys, terminal_models.oauth_start)
+    assert reply["ok"] is False
+    reply, written = run(capsys, terminal_models.oauth_finish, "STATE-SECRET", "CODE-SECRET")
+    assert reply["ok"] is False and "SECRET" not in written
+    reply, written = run(capsys, terminal_models.oauth_finish, "only-one")
+    assert reply["ok"] is False and "only-one" not in written
+    assert not keys.exists()
+
+
+def test_the_oauth_hints_name_both_loopback_hosts(keys, capsys, monkeypatch, tmp_path):
+    from athena.llm import oauth
+
+    monkeypatch.setattr(oauth, "PENDING_PATH", tmp_path / "pending.json")
+    for argv in (["http://evil.test:1"], []):
+        reply, _ = run(capsys, terminal_models.oauth_start, *argv)
+        assert reply["ok"] is False and "http://127.0.0.1:<port>" in reply["hint"] and "http://localhost:<port>" in reply["hint"]
+
+
+def test_a_test_that_forgets_to_fake_the_exchange_fails_instead_of_calling_openrouter(keys, capsys, monkeypatch, tmp_path):
+    from athena.llm import oauth
+
+    monkeypatch.setattr(oauth, "PENDING_PATH", tmp_path / "pending.json")
+    with pytest.raises(pytest.fail.Exception, match="unfaked OpenRouter call"):
+        oauth._post(oauth.EXCHANGE_URL, b"{}", 1)
 
 
 def test_a_failing_key_operation_reaches_the_server_only_as_its_class_name():

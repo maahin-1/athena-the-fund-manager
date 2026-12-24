@@ -1,7 +1,9 @@
 import type { Quote } from '../feed';
+import { readBrokerGuide, type BrokerGuide } from '../connections';
 import { age, pct, price, signed } from '../format';
 import { failureText, fetchedOnThisClock, readPortfolio, rows, totals, watched, type Book, type Portfolio, type Row, type Totals } from '../portfolio';
 import { el, Panel, type AppContext } from './base';
+import { renderBrokerGuide } from './brokerguide';
 
 /** How often the server is asked while the page is on screen. Never faster, even after a failure: the server does not back off, and every miss may log in to the broker. A hidden tab asks nothing. */
 export const POLL_MS = 30_000;
@@ -13,7 +15,11 @@ const TICK_PAINT_MS = 1_000;
 export const STRIP_PX = 150;
 export const DEFAULT_WIDE_PX = 300;
 
-export const NO_BROKER_TEXT = 'No broker connected: set `broker` in .athena/broker.json and run `python -m athena.brokers check --broker NAME`';
+/** What the broker tab says when no broker is connected and the guide for connecting one could not be read: one plain sentence. */
+export const NO_BROKER_FALLBACK = 'No broker is connected, and the guide for connecting one could not be read.';
+
+/** What the guide read goes through: not asked yet (or asked again after a failure), under way, drawn, or failed. */
+type GuideRead = 'idle' | 'loading' | 'ok' | 'failed';
 
 type Tab = 'broker' | 'paper';
 
@@ -28,6 +34,9 @@ export class PortfolioPanel extends Panel {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private repaint: ReturnType<typeof setInterval> | null = null;
   private inFlight = false;
+  private guide: BrokerGuide | null = null;
+  private guideEl: HTMLElement | null = null; // drawn once per read and put back on every repaint, so what it says about a copy is not lost
+  private guideRead: GuideRead = 'idle';
   private tickTimer: ReturnType<typeof setTimeout> | null = null;
   private lastTickPaint = 0;
   private readonly head = el('div', 'pf-head');
@@ -151,6 +160,7 @@ export class PortfolioPanel extends Panel {
       this.data = fresh;
       this.okAt = fetchedOnThisClock(fresh.fetchedAt, this.ctx.feed.serverSkewMs, Date.now());
       this.problem = '';
+      if (this.guideRead === 'failed') this.guideRead = 'idle'; // the next paint asks again: one try per poll, never per repaint
       this.ctx.feed.need(this.id, watched(fresh)); // replaces the last list, so a symbol no longer held is let go
     } else this.problem = problem; // the last good data stays
     this.paint();
@@ -181,7 +191,7 @@ export class PortfolioPanel extends Panel {
     const d = this.data;
     if (!d) return { book: null, name: '', note: '' };
     if (this.tab === 'paper') return { book: d.paper, name: 'paper', note: '' };
-    if (d.broker === null) return { book: null, name: '', note: NO_BROKER_TEXT };
+    if (d.broker === null) return { book: null, name: '', note: '' }; // the guide (or its fallback sentence) is drawn in its place
     if ('error' in d.broker) return { book: null, name: d.broker.name, note: `not connected: ${d.broker.error}` };
     return { book: d.broker, name: d.broker.name, note: '' };
   }
@@ -211,9 +221,64 @@ export class PortfolioPanel extends Panel {
       this.content.append(el('div', 'note', this.problem ? '' : 'loading…'));
     } else if (note) {
       this.content.append(el('div', `note${note.startsWith('not connected') ? ' pf-bad' : ''}`, note));
+    } else if (tab === 'broker' && this.data.broker === null) {
+      this.content.append(this.noBroker());
     } else if (book) {
       this.content.append(this.summary(sum), this.table(list));
     }
+  }
+
+  /** The broker tab with no broker: the guide from the server, or one plain sentence while it cannot be read. Asks for the guide once, here, and never from a repaint that already asked. */
+  private noBroker(): HTMLElement {
+    if (this.guideRead === 'idle') void this.loadGuide();
+    if (this.guideEl && this.guide) return this.guideEl;
+    if (this.guideRead === 'failed') return el('div', 'note pf-no-broker', NO_BROKER_FALLBACK);
+    return el('div', 'note pf-no-broker', 'loading…');
+  }
+
+  private async loadGuide(): Promise<void> {
+    this.guideRead = 'loading';
+    let guide: BrokerGuide | null = null;
+    try {
+      const r = await fetch('/api/brokers/guide');
+      let body: unknown = null;
+      try {
+        body = await r.json();
+      } catch {
+        /* a body that is not JSON is told by the status */
+      }
+      if (r.ok) guide = readBrokerGuide(body); // any other answer: the page falls back to its one sentence
+    } catch {
+      /* the fallback sentence tells */
+    }
+    if (this.disposed) return;
+    this.guide = guide;
+    this.guideEl = guide ? renderBrokerGuide(guide, { refresh: () => void this.refreshNow(), openConnections: () => this.openConnections() }) : null;
+    this.guideRead = guide ? 'ok' : 'failed';
+    this.paint();
+  }
+
+  /** The Refresh button: read the guide and the portfolio once each, now. A fetch already running is not doubled. The 30 second cadence starts again from this one. */
+  private async refreshNow(): Promise<void> {
+    const guide = this.loadGuide();
+    if (!this.inFlight && !this.disposed) {
+      if (this.timer) clearTimeout(this.timer);
+      this.timer = null;
+      this.inFlight = true;
+      try {
+        await this.load();
+      } finally {
+        this.inFlight = false;
+        this.endedAt = Date.now();
+        this.schedule();
+      }
+    }
+    await guide;
+  }
+
+  /** Ask the chat column to show its Connections view at the broker section. Nothing is sent but the section's name. */
+  private openConnections(): void {
+    document.dispatchEvent(new CustomEvent('athena:open-connections', { detail: { section: 'broker' } }));
   }
 
   private paintHead(book: Book | null, name: string): void {

@@ -67,3 +67,8 @@ def test_switches_and_run_now_need_a_click_and_the_schedule_is_never_offered():
         assert not is_offered("jobs_schedule", broker_tools) and "jobs_schedule" not in names(offered(broker_tools))
     assert RULES["jobs_schedule"].policy is Policy.HIDDEN
     assert set(RUNS_WITHOUT_A_CLICK) == {"verdict", "trade_preview"}  # unchanged: no new tool runs without a click
+
+
+def test_quote_runs_without_a_click():
+    assert is_offered("quote", False)
+    assert not needs_confirm("quote", {"symbols": ["TCS"]})

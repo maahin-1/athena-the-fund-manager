@@ -1,8 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { POLL_MS } from '../src/chat';
 import { SettingsView } from '../src/panels/settingsview';
-import { brokerDataRecipients, BROKER_TOOLS_NOTICE, canEnableAgent, CHECK_NOTICE, FREE_MODELS_NOTICE, NO_PRIVATE_ROUTE, readCheck, readStatus, SUBSCRIPTION_WARNING, settingsBody } from '../src/settings';
+import { brokerDataRecipients, BROKER_TOOLS_NOTICE, canEnableAgent, FREE_MODELS_NOTICE, NO_PRIVATE_ROUTE, readCheck, readStatus, SUBSCRIPTION_WARNING, settingsBody } from '../src/settings';
 
 const respond = (status: number, body: unknown): Response => new Response(status === 204 ? null : JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 const agent = (over: Record<string, unknown> = {}) => ({ name: 'claude-code', found: true, supported: true, reason: '', enabled: false, chosen: false, check: 'not checked', ...over });
@@ -19,15 +18,13 @@ const status = (over: Record<string, unknown> = {}) => ({
 });
 
 let model: Record<string, unknown>;
-let chat: { broker_tools: boolean; allow_free_private: boolean };
-let checkAnswer: Record<string, unknown>;
+let chat: { broker_tools: boolean; allow_free_private: boolean; always_use_model?: boolean };
 let calls: { method: string; url: string; body: Record<string, unknown> | null }[];
 
 beforeEach(() => {
   vi.useFakeTimers();
   model = status();
   chat = { broker_tools: false, allow_free_private: false };
-  checkAnswer = { state: 'idle', agent: null, result: null };
   calls = [];
   vi.stubGlobal(
     'fetch',
@@ -36,8 +33,6 @@ beforeEach(() => {
       calls.push({ method, url, body: init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : null });
       if (url === '/api/models/status') return respond(200, model);
       if (url === '/api/chat/settings') return respond(200, method === 'PUT' ? chat : chat);
-      if (url === '/api/models/check') return respond(method === 'POST' ? 202 : 200, checkAnswer);
-      if (url.startsWith('/api/models/keys/')) return method === 'PUT' ? respond(204, null) : respond(200, model);
       if (url === '/api/models/settings') return respond(200, {});
       return respond(404, {});
     }),
@@ -122,80 +117,32 @@ describe('the settings area', () => {
     expect(q('.set-recipients').textContent).toBe('With broker tools on, this would go to: openrouter, openai.');
   });
 
-  it('a check of an agent that is already switched on needs no tick', async () => {
-    model = status({ agents: [agent({ enabled: true, chosen: true })] });
+  it('settings has no key fields and no agent rows', async () => {
     await open();
-    expect(q<HTMLButtonElement>('.set-agent[data-agent="claude-code"] .set-agent-check').disabled).toBe(false);
+    expect(document.querySelector('input[type="password"], .set-key, .set-key-input, .set-agent, .set-ack')).toBeNull();
+    expect(text()).toContain('Connections tab'); // it says where they went
+    expect(text()).toContain(SUBSCRIPTION_WARNING); // the vendor warning stays where the providers are ordered
+    expect(calls.some((c) => c.url.startsWith('/api/models/keys/') || c.url === '/api/models/check')).toBe(false);
+    expect(document.querySelectorAll('.set-provider')).toHaveLength(3); // the order is still here
   });
 
-  it('a key field is empty after save and never shows a value', async () => {
-    model = status({ providers: [{ name: 'openrouter', key: 'set', enabled: true }, { name: 'nvidia', key: 'not set', enabled: true }] });
+  it('the simple-answers box saves always_use_model inverted', async () => {
+    chat = { broker_tools: false, allow_free_private: true }; // an answer with no always_use_model: the default, simple answers on
     await open();
-    const field = q<HTMLInputElement>('.set-key[data-provider="nvidia"] input');
-    expect(field.type).toBe('password');
-    expect(q('.set-key[data-provider="openrouter"] input').getAttribute('value')).toBeNull();
-    expect((q<HTMLInputElement>('.set-key[data-provider="openrouter"] input')).value).toBe(''); // a key that is set is not sent back
-    field.value = 'nv-abc123';
-    q<HTMLButtonElement>('.set-key[data-provider="nvidia"] .set-key-save').click();
+    const box = (): HTMLInputElement => q<HTMLInputElement>('.set-simple-on input');
+    expect(box().checked).toBe(true);
+    expect(q('.set-simple-on').textContent).toBe('Answer simple questions without a model');
+    box().click(); // off: always use the model
     await settle();
-    expect(calls.find((c) => c.method === 'PUT' && c.url === '/api/models/keys/nvidia')?.body).toEqual({ value: 'nv-abc123' });
-    expect(q<HTMLInputElement>('.set-key[data-provider="nvidia"] input').value).toBe('');
-    expect(text()).not.toContain('nv-abc123');
-    expect(text()).toContain('set');
-  });
-
-  it('Delete calls the delete route', async () => {
-    await open();
-    q<HTMLButtonElement>('.set-key[data-provider="openrouter"] .set-key-delete').click();
+    const puts = (): { body: Record<string, unknown> | null }[] => calls.filter((c) => c.method === 'PUT' && c.url === '/api/chat/settings');
+    expect(puts()[0]!.body).toEqual({ broker_tools: false, allow_free_private: true, always_use_model: true });
+    chat = { broker_tools: false, allow_free_private: true, always_use_model: true };
+    await view!.refresh();
     await settle();
-    expect(calls.some((c) => c.method === 'DELETE' && c.url === '/api/models/keys/openrouter')).toBe(true);
-  });
-
-  it('an agent cannot be switched on until the warning is ticked', async () => {
-    await open();
-    expect(text()).toContain(SUBSCRIPTION_WARNING);
-    const sw = (): HTMLInputElement => q<HTMLInputElement>('.set-agent[data-agent="claude-code"] .set-agent-on input');
-    expect(sw().disabled).toBe(true);
-    q<HTMLInputElement>('.set-ack input').click();
-    expect(sw().disabled).toBe(false);
-    sw().click();
+    expect(box().checked).toBe(false);
+    box().click(); // on again
     await settle();
-    expect(saves()).toHaveLength(1);
-    expect(saves()[0]!.body).toMatchObject({ agent: 'claude-code', acknowledged: true });
-    expect((saves()[0]!.body!.enabled as Record<string, boolean>)['claude-code']).toBe(true);
-  });
-
-  it('an unsupported agent shows its reason and no switch', async () => {
-    await open();
-    const codex = q('.set-agent[data-agent="codex"]');
-    expect(codex.textContent).toContain('codex cannot be locked down');
-    expect(codex.querySelector('input')).toBeNull();
-    expect(codex.querySelector('.set-agent-check')).toBeNull();
-    const gemini = q('.set-agent[data-agent="gemini-cli"]');
-    expect(gemini.textContent).toContain('not found');
-    expect(gemini.querySelector('input')).toBeNull();
-  });
-
-  it('check shows that it sends one prompt and then the result', async () => {
-    await open();
-    expect(text()).toContain(CHECK_NOTICE);
-    expect(CHECK_NOTICE).toContain('one prompt');
-    const check = (): HTMLButtonElement => q<HTMLButtonElement>('.set-agent[data-agent="claude-code"] .set-agent-check');
-    expect(check().disabled).toBe(true); // a check uses the subscription: the warning is accepted first
-    q<HTMLInputElement>('.set-ack input').click();
-    expect(check().disabled).toBe(false);
-    expect(CHECK_NOTICE).toContain('subscription');
-    checkAnswer = { state: 'running', agent: 'claude-code', result: null, seconds: 3 };
-    check().click();
-    await settle();
-    expect(calls.find((c) => c.method === 'POST' && c.url === '/api/models/check')?.body).toEqual({ agent: 'claude-code', acknowledged: true });
-    expect(text()).toContain('checking');
-    checkAnswer = { state: 'done', agent: 'claude-code', result: { ok: true, data: { agent: 'claude-code', version: '2.1', reason: 'passed' } } };
-    await settle(POLL_MS);
-    expect(text()).toContain('passed (2.1)');
-    const polls = calls.filter((c) => c.method === 'GET' && c.url === '/api/models/check').length;
-    await settle(POLL_MS * 4);
-    expect(calls.filter((c) => c.method === 'GET' && c.url === '/api/models/check').length).toBe(polls); // polls only while it runs
+    expect(puts()[1]!.body).toEqual({ broker_tools: false, allow_free_private: true, always_use_model: false });
   });
 
   it('the broker tools switch shows the notice before it is on', async () => {
@@ -209,7 +156,7 @@ describe('the settings area', () => {
     expect(text()).toContain(FREE_MODELS_NOTICE);
     q<HTMLInputElement>('.set-broker-on input').click();
     await settle();
-    expect(calls.find((c) => c.method === 'PUT' && c.url === '/api/chat/settings')?.body).toEqual({ broker_tools: true, allow_free_private: false });
+    expect(calls.find((c) => c.method === 'PUT' && c.url === '/api/chat/settings')?.body).toEqual({ broker_tools: true, allow_free_private: false, always_use_model: false });
   });
 
   it('the order buttons move a provider and save the new order', async () => {
