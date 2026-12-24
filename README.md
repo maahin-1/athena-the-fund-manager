@@ -223,13 +223,15 @@ The terminal has two columns at its right edge, each of which collapses to a thi
 
 > **Placeholder for the maintainer:** a screenshot of a real chat conversation with a confirm card belongs here. It needs a real model, so it is not included yet.
 
-**Connections** shows which model routes are usable and lets you connect them: OpenRouter (sign in with your OpenRouter account, or paste a key), OpenAI and NVIDIA keys, and the Claude Code coding agent (installed, signed in, switched on, checked). Codex, Gemini CLI and Antigravity are listed as not supported, each with the reason. A key is shown back only as "set" or "not set". The broker guide and the notes are here too.
+**Connections** shows which model routes are usable and lets you connect them: OpenRouter (sign in with your OpenRouter account, or paste a key), OpenAI and NVIDIA keys, and the Claude Code coding agent (installed, signed in, switched on, checked). Codex, Gemini CLI and Antigravity are listed as not supported, each with the reason. A key is shown back only as "set" or "not set". "Other APIs (OpenAI-compatible)" adds up to four connections to another vendor's API or to a model server on this computer. The broker guide and the notes are here too.
 
 ![Connections: OpenRouter, OpenAI and NVIDIA keys, Claude Code, and the routes that are not supported (top of the tab)](assets/dashboard-connections.png)
 
 **Settings** keep the provider order, the judge preference and the chat options (broker tools, free model tiers, quick answers). The providers are listed in the order saved in that install; the built-in order is OpenRouter, then NVIDIA, then OpenAI.
 
 ![Settings: provider order, vendor-terms warning, judge and chat options](assets/dashboard-chat-settings.png)
+
+**Choosing models.** Settings also has "Models for the analysis", where you can pick the model for the analysts, the judge and the chat from a short fixed list (or type a model id), or leave each on Automatic. A pick falls back to the usual models if it fails, unless you untick that, and a "Models:" line under a verdict says which model answered for each role. The screenshot above predates the picker. Details: [docs/help.md](docs/help.md) and [docs/agents.md](docs/agents.md#choosing-models).
 
 **First run and help.** The first time the page opens, a "Before you start" screen says what Athena is, that it is not investment advice, that trading is paper by default and what leaves your computer. It stays until you press "I understand". The same text is the help page ([docs/help.md](docs/help.md)), available from the Help tab.
 
@@ -251,6 +253,8 @@ Two routes, chosen in the dashboard settings and shown by `athena models status`
 > **Vendor terms.** Using a subscription this way may breach the vendor's terms and can get your account limited. Athena asks you to accept this before it switches an agent on or checks it. Use an API key where the vendor asks for one.
 
 Only Claude Code is supported. **Codex** is not: its `apply_patch` tool is added from the model's own description and no option removes it, so it cannot be run with its tools off (a read-only sandbox limits what the tool does; it does not turn it off). **Gemini CLI** is not: it was not installed where this was written, so no option that turns its tools off was checked. `athena models status` and the settings page give the same reasons. Codex and Gemini CLI can still use Athena as MCP clients (see above); this is only about using them as Athena's own model.
+
+**Other coding tools and other APIs.** No other command-line tool (Codex, opencode and so on) can be added as a model, because Athena cannot check that its own tools are switched off. For another vendor's models, add its OpenAI-compatible API in the dashboard's Connections tab (up to four; `https://`, or `http://` only for `127.0.0.1` or `localhost`) and pick one of its models in Settings. A connection on this computer can serve chat that includes broker data; a remote one never does. Details: [docs/agents.md](docs/agents.md#other-openai-compatible-apis).
 
 **Judge from another model family.** A setting, off by default, asks for a judge from a different family than the models that served the analysts, so that the judge does not favour its own family's arguments. If no such model is set up, the status says so and the judge runs in the normal order. Each verdict records which model judged it.
 
@@ -433,7 +437,7 @@ Not by itself. Research verdicts, the live stream, the portfolio column and the 
 NSE-listed stocks and ETFs, plus index and stock futures and options (NFO) for the derivatives views. Bonds and mutual funds are on the roadmap.
 
 ### Which AI models does it use?
-Any OpenAI-compatible provider, with OpenRouter first, then NVIDIA NIM and OpenAI, routed by tier: cheap, mid, strong and judge. You can also use Claude Code as the model, after a check and a warning about vendor terms; Codex and Gemini CLI cannot be used that way. A monthly call ceiling and a reply cache keep costs bounded.
+Any OpenAI-compatible provider, with OpenRouter first, then NVIDIA NIM and OpenAI, routed by tier: cheap, mid, strong and judge. You can also use Claude Code as the model, after a check and a warning about vendor terms; Codex and Gemini CLI cannot be used that way. In Settings you can pick the model for the analysts, the judge and the chat. A monthly call ceiling and a reply cache keep costs bounded.
 
 ### Can I use Athena from Claude Code, Codex or another coding agent?
 Yes, as tools: `athena agents setup <agent>` prints the MCP configuration. See [Use Athena from a coding agent](#use-athena-from-a-coding-agent).

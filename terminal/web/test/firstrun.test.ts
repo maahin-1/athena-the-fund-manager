@@ -76,8 +76,8 @@ describe('the help text', () => {
   it('is drawn as text: headings, paragraphs, a list and bold, and no markup is parsed', () => {
     const root = renderHelp(HELP_TEXT);
     expect(root.querySelector('h2')?.textContent).toBe('Using Athena safely');
-    expect(root.querySelectorAll('p')).toHaveLength(10);
-    expect(root.querySelectorAll('li')).toHaveLength(21);
+    expect(root.querySelectorAll('p')).toHaveLength(11);
+    expect(root.querySelectorAll('li')).toHaveLength(28);
     expect(root.querySelector('strong')?.textContent).toBe('What Athena is.');
     expect(root.querySelector('code')?.textContent).toBe('.athena/keys.json');
     const hostile = renderHelp('# <img src=x>\n\n**<b>x</b>** and <script>alert(1)</script>');

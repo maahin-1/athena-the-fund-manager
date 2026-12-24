@@ -70,7 +70,7 @@ The command names follow the tool names: `trade_preview` is `athena trade previe
 
 Using a subscription this way may breach the vendor's terms and can get your account limited.
 
-It is off until you turn it on. Only `claude-code` can be used; `codex` and `gemini-cli` cannot be run with their tools off, and `athena models status` says why.
+It is off until you turn it on. Only `claude-code` can be used. `codex` is not supported because its `apply_patch` tool cannot be removed, and `gemini-cli` is not supported because no option that turns its tools off has been checked; `athena models status` says why. Other coding tools cannot be added (see [Other coding tools](#other-coding-tools)).
 
 1. Install the agent and sign in to it.
 2. Write `.athena/models.json` yourself (no tool writes it). Both fields are needed: `enabled` switches the agent on, `agent` chooses it.
@@ -82,7 +82,58 @@ It is off until you turn it on. Only `claude-code` can be used; `codex` and `gem
 3. Run `athena models check` (the MCP tool `models_check`). It runs the agent's `--version`, then sends one small prompt on your subscription to see that the agent has no tools and attaches no file. A pass is recorded in `.athena/agent_checks.json` for that program and version. Athena does not use the agent without a matching record, so check again after the agent updates. The check is not counted against the monthly request caps.
 4. `athena models status` shows the agent as `checked`.
 
-A checked agent answers first for the analysts and the judge (`analyse`, `verdict --fresh`, and the other work that asks as a specialist). The background readers of filings and documents keep using the API providers whenever any provider key is set, and use the agent only when there is no key.
+A checked agent answers first for the analysts and the judge (`analyse`, `verdict --fresh`, and the other work that asks as a specialist). The background readers of filings and documents keep using the API providers whenever any provider key is set, and use the agent only when there is no key. A model picked for a role (next section) wins over this for that role only.
+
+### Choosing models
+
+In the dashboard, Settings has "Models for the analysis": one menu for each of three roles, `specialist` (the analysts), `judge` and `chat`. Automatic is today's behaviour: the provider order, with a chosen and checked agent leading. The other roles (`resolver`, `reader`, `reader_retry` and the background roles) cannot be picked and keep their tiers.
+
+- **The lists.** `src/athena/llm/catalogue.py` holds a short fixed list per route: the models of `TIERS` for OpenRouter, NVIDIA and OpenAI, some OpenRouter ids of Anthropic and OpenAI models, and for Claude Code the aliases `default`, `opus`, `sonnet` and `haiku` and three pinned ids. Nothing is fetched. "Other model id" takes any id that fits `agent_client.MODEL_ID` (1 to 100 characters: letters, digits and `. _ : / [ ] -`, starting with a letter or digit). Athena never asks the vendor at save time whether the id exists.
+- **What is saved.** `picks` in `.athena/models.json`: `{"specialist": {"route": "claude-code", "model": "sonnet", "fallback": true}, ...}`. A `route` is `openrouter`, `nvidia`, `openai`, `claude-code` or `custom:<id>`. No registry tool writes it, so neither the chat's model nor an MCP agent can change a pick. A pick on a route that is not usable (a key not set or the provider switched off, an agent not checked, a deleted connection) is refused when saved from the dashboard.
+- **How a pick is used.** The picked model is asked first. With `fallback` true, the role's usual models follow it; with `fallback` false the pick is the whole chain, and a pick that cannot be used makes the role fail with "Your <role> pick is not usable: <reason>. Pick another model or turn fallback on." A reply cached for one chain is not served for another chain. A reply that a fallback model gave is not stored under the pick.
+- **A model the vendor removed.** The model is marked degraded for 6 hours after a refusal that is not retryable (a 404, 401 or 403 among them), and the picker shows the reason beside the pick.
+- **Judge from another family.** When it is on, a judge pick of the same family as the analysts' is refused, both when the judge is picked and when the setting is switched on later while the picks conflict. When the analysts are on Automatic, their family is that of the first model of their usual chain. A family that is not known never counts as a conflict.
+- **Which models answered.** Every model call is noted with its role and the first model asked. `payload["models_used"]` of a verdict, and the same list first in the result of the chat's analyse tool, has one row per role (`specialist`, `judge`, then others): `asked`, `answered`, `fallback` (true when a model other than the one asked answered, a `cache (...)` label unwrapped), `from_cache` and a badge. The dashboard prints it as a "Models:" line, and a fallback row as "asked X, answered Y (fallback)". A verdict stored before this existed has no `models_used`.
+
+Routes, all needing the launch token (Dashboard safety, below):
+
+| Route | Does | Answers |
+|---|---|---|
+| `GET /api/models/picker` | the picker's view: each route with its state and models, the picks, the judge rule and the conflict | 200 with the view |
+| `PUT /api/models/picks` with `{"specialist": P or null, "judge": P or null, "chat": P or null}`, P being `{"route", "model", "fallback"}` | replaces all three picks; null is Automatic | 200 with `picks`; 413 for a body over 8 KiB |
+| `PUT /api/models/custom/:id` with `{"label", "base_url", "models": [...]}`, `DELETE /api/models/custom/:id` | save or delete an other API | 200; 413 for a body over 8 KiB |
+| `PUT /api/models/custom/:id/key` with `{"value"}`, `DELETE /api/models/custom/:id/key` | set or forget its key | 204 for the set, 200 for the delete; 413 for a body over 4 KiB |
+
+A malformed body or a refusal answers 400 with `error` and `hint` (a bad body is refused before Python is asked), a key or settings file that cannot be written answers 500, and a helper that cannot answer gives 503 with `reason`. No route returns a key.
+
+### Other OpenAI-compatible APIs
+
+An other API is another vendor's OpenAI-compatible API, or a model server on this computer (Ollama, LM Studio, llama.cpp). Up to 4 can be added in the dashboard's Connections tab ("Other APIs (OpenAI-compatible)"). Each has:
+
+- a name of 1 to 24 characters (`[a-z][a-z0-9-]{0,23}`) that is not a built-in provider or agent name;
+- a label of 1 to 40 characters;
+- a base URL of at most 200 ASCII characters, without a trailing `/` (Athena adds `/chat/completions`);
+- 1 to 8 model ids;
+- an optional key.
+
+It is used only when a role is picked on it (route `custom:<name>`); it never joins a tier chain.
+
+The base URL must start with `https://`, or with `http://` when the host is exactly `127.0.0.1` or `localhost`. It cannot hold a user name, password, `?query` or `#fragment`, or an IPv6 literal. An IPv4 literal that is private, loopback (other than `127.0.0.1`), link-local, multicast, reserved or unspecified is refused, and so is a host name ending in `.localhost`, `.local`, `.internal`, `.lan`, `.home.arpa` or `.intranet`. Python checks all of this; the Rust server checks only the shape of the value before asking Python.
+
+At each call Athena looks the host up and checks every address it gets: for `localhost` all must be loopback, for any other host all must be global. It connects to those checked addresses, reads no proxy variable and no `.netrc`, and follows no redirect (a 3xx answer is an error, so the key never goes to a second host). A call that fails a check sends nothing. An injected `post` in a test is used as given.
+
+The key is stored in `.athena/keys.json` under `CUSTOM_<NAME>_API_KEY` (the name in upper case, `-` as `_`), is read only from that store and never from the environment settings, and is sent only to its own base URL. A built-in key is never sent to an other API. The dashboard is told only "set" or "not set". A connection with no key sends no `Authorization` header. Deleting a connection deletes its key first and clears any pick on it.
+
+Broker data: with broker tools on, a chat turn counts as private. A connection on `127.0.0.1` or `localhost` can serve it; any other connection is not used for it, and the chat uses its usual models instead when the pick has fallback on (the dashboard saves a chat pick with it on). The Settings notice names who would receive broker data. Free tiers are left out as before.
+
+### Other coding tools
+
+Codex, opencode or any other command-line tool cannot be added as a model, and no field, route or helper operation accepts a program path, arguments or flags from the page. Athena runs a coding agent only when it knows that the agent's own tools (files, shell, network) are switched off and a check has passed. For `claude-code` that is a reviewed set of flags and a check of its `stream-json` events. For an unknown tool, flags typed by a person would decide the tool policy, and a check of a tool whose output Athena cannot read would show only that no file was written in its own folder, which is not proof that its tools are off. The Connections tab lists the row "Other coding tools (Codex, opencode, any command-line tool)" as not supported, with the two ways that do work:
+
+1. Use that vendor's API as an other API (above): for example OpenAI's own API for the GPT family, or a local server at `127.0.0.1`.
+2. Use Athena from that tool through the MCP server ([Set up an agent](#set-up-an-agent)).
+
+Support for a new tool needs a reviewed entry in `agent_client.AGENTS` in code, with its flags checked against that tool's own `--help` and a check written for its output. It is never added from typed text.
 
 ## The portfolio in the dashboard
 
@@ -114,7 +165,7 @@ The dashboard has a chat column at the right edge. It starts as a strip; the arr
 - **Cards.** Anything that changes state or spends model calls (`analyse`, `backtest`, `strategies_save`, a fresh `verdict`, and with broker tools on `trade_cancel` and `trade_kill`, and placing a paper order) ends the turn with a confirm card. **Run** continues within the steps left; **Dismiss** calls no model. A card can be clicked only while the server says it is open (it lasts 15 minutes). `trade_confirm`, the dashboard switches, `models_check` and `agents_setup` are never offered to the model. A paper order token is kept only in `.athena/chat/pending.json`; it is in no prompt, no history line and no reply. In live mode there is no token: the chat says to confirm at a console.
 - **Broker tools are opt-in.** Off by default. Switching them on (settings, Chat) shows the notice that funds, holdings and orders go to the model provider you chose, and names the providers that would receive them. These broker tools run **without a click** once switched on: `brokers_status` (reads the limits, no login), `brokers_portfolio` (logs in to the broker and reads funds and holdings), `trade_book`, `trade_orders` and `trade_preview` (writes a paper token and an audit line; placing the order is a card). `trade_cancel` and `trade_kill` are cards. In live mode the chat does not cancel an order (live preview only): `trade_cancel` is refused and says to use a console; `trade_kill` stays allowed because it only makes things safer.
 - **Private data and free tiers.** With broker tools on, a turn counts as private: OpenRouter requests carry the no-training / zero-retention preferences, and the free tiers are left out unless you allow free models in settings. Free tiers here are OpenRouter's `:free` models and NVIDIA's API catalogue (its terms allow NVIDIA to use prompts, and it is meant for evaluation). With both left out and no OpenAI key or coding agent, the chat answers that no model is set up and says why.
-- **Settings.** The settings area keeps keys (shown only as "set" or "not set"), the provider order, the coding agent, the judge preference and the broker tools switch. A coding agent is switched on only with the vendor-terms warning acknowledged (Python checks this, not only the page). Check sends one prompt on your own subscription, so it needs the warning accepted too, unless the agent is already switched on (the route checks this: `acknowledged` in the request). Model and chat settings are written by helper operations, never by a registry tool, so neither the chat's model nor an MCP agent can change them.
+- **Settings.** The settings area keeps keys (shown only as "set" or "not set"), the provider order, the coding agent, the model picks for the analysts, the judge and the chat (see [Choosing models](#choosing-models)), the judge preference and the broker tools switch. A coding agent is switched on only with the vendor-terms warning acknowledged (Python checks this, not only the page). Check sends one prompt on your own subscription, so it needs the warning accepted too, unless the agent is already switched on (the route checks this: `acknowledged` in the request). Model and chat settings are written by helper operations, never by a registry tool, so neither the chat's model nor an MCP agent can change them.
 - **History** is one file per India day in `.athena/chat/YYYY-MM-DD.jsonl`, written by Python only, with every text redacted first. Clear deletes the day files and any waiting card. Replies are never cached and paid calls go through the meter and the monthly ceiling.
 - **Wording.** Everything a model, a tool or a card says is drawn as plain text (no markdown, no images, no links). A reply that relays a rating shows the verdict notice under it. The footer reads "Answers are written by a language model and can be wrong. Not investment advice." The first-run screen and the help page ([help.md](help.md)) use the compliance review's wording; `terminal/web/src/helptext.ts` carries the same text and `tests/test_help_text.py` keeps the two equal.
 
