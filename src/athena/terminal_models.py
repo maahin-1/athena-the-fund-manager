@@ -331,8 +331,9 @@ def custom_save(argv: Sequence[str]) -> int:
         return _print(fail(_MSG_CUSTOM_COUNT, "delete one first"))
     before = next((c for c in settings.custom if c.id == conn.id), None)
     # A key belongs to the origin it was typed for: a new id starts with none (a leftover is an orphan) and a changed origin loses it.
+    # `delete_custom_key` does nothing when no key exists and raises when the store cannot be read, so this fails closed.
     # It is deleted BEFORE the new address is saved, and the save is abandoned when it cannot be.
-    if (before is None or _origin(before.base_url) != _origin(conn.base_url)) and store.custom_key_set(conn.id, KEYS_PATH):
+    if before is None or _origin(before.base_url) != _origin(conn.base_url):  # always: no lenient pre-check, an unreadable store raises
         try:
             store.delete_custom_key(conn.id, KEYS_PATH)
         except ValueError as error:

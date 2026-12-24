@@ -537,3 +537,59 @@ def test_delete_of_an_unknown_id_still_removes_a_leftover_key(world, capsys):
     reply, _ = run(capsys, terminal_models.custom_delete, "id=ghost")
     assert reply["data"] == {"id": "ghost", "deleted": True, "picks_cleared": []}
     assert store.custom_key("ghost", world["keys"]) == ""
+
+
+# ---- the key check is fail-closed: an unreadable key store never lets a key stay bound to a new address ---------------------------------------
+
+def _unreadable(world, monkeypatch, how):
+    if how == "malformed":
+        world["keys"].write_text("{not json", encoding="utf-8")
+    else:
+        def refuse(conn_id, path=None):
+            raise PermissionError("denied")
+
+        monkeypatch.setattr(store, "delete_custom_key", refuse)
+
+
+@pytest.mark.parametrize("how", ["malformed", "permission"])
+@pytest.mark.parametrize("new_url", ["https://elsewhere.example.com/v1", "http://127.0.0.1:9999/v1"])
+def test_a_changed_origin_with_an_unreadable_key_store_aborts(world, capsys, monkeypatch, how, new_url):
+    save_custom(capsys)
+    run(capsys, terminal_models.custom_key_set, "id=ollama", KEY)
+    keys_before = world["keys"].read_bytes()
+    before = world["models"].read_bytes()
+    _unreadable(world, monkeypatch, how)
+    keys_now = world["keys"].read_bytes()
+    reply, written = save_custom(capsys, base_url=new_url)
+    assert reply["ok"] is False and reply.get("fault") == "store" and KEY not in written
+    assert world["models"].read_bytes() == before
+    assert world["keys"].read_bytes() == (keys_now if how == "malformed" else keys_before)
+
+
+@pytest.mark.parametrize("how", ["malformed", "permission"])
+def test_a_new_id_with_an_unreadable_key_store_aborts(world, capsys, monkeypatch, how):
+    _unreadable(world, monkeypatch, how)
+    reply, written = save_custom(capsys)
+    assert reply["ok"] is False and reply.get("fault") == "store" and KEY not in written
+    assert not world["models"].exists()
+
+
+@pytest.mark.parametrize("how", ["malformed", "permission"])
+def test_a_same_origin_edit_never_touches_the_key_store(world, capsys, monkeypatch, how):
+    save_custom(capsys)
+    run(capsys, terminal_models.custom_key_set, "id=ollama", KEY)
+    _unreadable(world, monkeypatch, how)  # a delete here would fail the test through the store fault
+    reply, written = save_custom(capsys, models=("a", "b"), label="Renamed")
+    assert reply["ok"] is True and KEY not in written  # the answer's key word is only a read of the store
+    assert store.load_settings(world["models"]).custom[0].models == ("a", "b")
+
+
+@pytest.mark.parametrize("how", ["malformed", "permission"])
+def test_delete_with_an_unreadable_key_store_changes_nothing(world, capsys, monkeypatch, how):
+    save_custom(capsys)
+    run(capsys, terminal_models.custom_key_set, "id=ollama", KEY)
+    before = world["models"].read_bytes()
+    _unreadable(world, monkeypatch, how)
+    reply, written = run(capsys, terminal_models.custom_delete, "id=ollama")
+    assert reply["ok"] is False and reply.get("fault") == "store" and KEY not in written
+    assert world["models"].read_bytes() == before
