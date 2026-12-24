@@ -90,6 +90,16 @@
             "processes_when_derived": 1
         },
         {
+            "id": "chat_job::tests::a_done_line_carries_the_route_and_only_the_known_model_fields",
+            "min_python_processes": 1,
+            "processes_when_derived": 1
+        },
+        {
+            "id": "chat_job::tests::a_model_badge_of_the_wrong_shape_becomes_null",
+            "min_python_processes": 1,
+            "processes_when_derived": 1
+        },
+        {
             "id": "flow_board::tests::a_board_refused_by_a_full_helper_queue_is_overloaded_and_starts_nothing",
             "min_python_processes": 1,
             "processes_when_derived": 1
@@ -235,6 +245,6 @@
             "processes_when_derived": 1
         }
     ],
-    "derived_total_processes": 65,
-    "full_run_min_processes": 32
+    "derived_total_processes": 67,
+    "full_run_min_processes": 33
 }
