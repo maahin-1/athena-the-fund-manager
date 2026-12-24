@@ -62,7 +62,7 @@ def test_a_buy_fills_at_the_ask_and_takes_cash_and_charges_and_a_sale_books_the_
     assert [(h.symbol, h.quantity, round(h.average_price, 2)) for h in broker.holdings()] == [("SBIN", 10, 100.1)]
     book["price"] = Price(110.0, 109.9, 110.1)
     sell = broker.place(req("SELL", 10, 105.0), "c2")
-    assert sell.status == "filled" and sell.average_price == 109.9 and sell.realised == pytest.approx((109.9 - 100.1) * 10 - sell.charges)
+    assert sell.status == "filled" and sell.average_price == 109.9 and sell.realised == pytest.approx((109.9 - 100.1) * 10 - sell.charges - buy.charges)
     assert broker.holdings() == []
 
 
@@ -99,6 +99,34 @@ def test_placing_twice_with_one_client_id_gives_one_order_and_the_book_survives_
 def test_no_quote_means_an_order_rests_rather_than_fills(tmp_path):
     _, broker, book, _ = make(tmp_path, price=None)
     assert broker.place(req(), "c1").status == "open"
+
+
+FLAT = Price(100.0, 100.0, 100.0)
+
+
+def test_a_round_trip_at_one_price_loses_exactly_the_two_charges(tmp_path):
+    _, broker, _, _ = make(tmp_path, price=FLAT)
+    buy, sell = broker.place(req("BUY", 10, 101.0), "c1"), broker.place(req("SELL", 10, 99.0), "c2")
+    assert sell.realised == pytest.approx(-(buy.charges + sell.charges))
+    assert broker.funds().cash == pytest.approx(100_000 + sell.realised)
+
+
+def test_a_partial_sale_takes_its_share_of_the_buy_charges(tmp_path):
+    _, broker, _, _ = make(tmp_path, price=FLAT)
+    buy, sell = broker.place(req("BUY", 10, 101.0), "c1"), broker.place(req("SELL", 5, 99.0), "c2")
+    assert sell.realised == pytest.approx(-(buy.charges / 2 + sell.charges))
+
+
+def test_a_book_written_before_fees_were_kept_still_sells(tmp_path):
+    _, broker, _, _ = make(tmp_path, price=FLAT)
+    broker.place(req("BUY", 10, 101.0), "c1")
+    path = tmp_path / "paper.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    for holding in data["holdings"].values():
+        del holding["fees"]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    sell = broker.place(req("SELL", 10, 99.0), "c2")
+    assert sell.realised == pytest.approx(-sell.charges)
 
 
 # --- the limits ---

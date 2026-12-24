@@ -6,7 +6,8 @@ Rules, all deliberately plain:
   * an order that does not fill rests as open and is looked at again on `settle`. An open buy holds its cash back, an open sell holds its shares back.
   * long only: a sale needs the shares. A buy needs the cash for the order and its charges. A request that cannot be met is `rejected` with the reason, never partly done.
   * `client_order_id` makes placing idempotent: the same id returns the first order.
-Charges are `athena.costs.model` delivery charges on the filled value; whether those rates have been checked against a contract note is the owner's flag in `.athena/charges.json`."""
+Charges are `athena.costs.model` delivery charges on the filled value; whether those rates have been checked against a contract note is the owner's flag in `.athena/charges.json`.
+A sale's `realised` takes off its own charges and its share of the charges paid to buy the shares sold."""
 from __future__ import annotations
 
 import json
@@ -134,18 +135,22 @@ class PaperBroker:
         value = touch * req.quantity
         fee = round(costs.leg(self._charges, "delivery", req.side.lower(), value)["total"], 2)
         key = f"{req.exchange}:{req.symbol}"
-        held = self._state["holdings"].setdefault(key, {"quantity": 0, "average_price": 0.0})
+        held = self._state["holdings"].setdefault(key, {"quantity": 0, "average_price": 0.0, "fees": 0.0})
+        fees = held.get("fees", 0.0)  # the buy charges not yet taken off by a sale; a book written before they were kept has none
         if req.side == "BUY":
             self._state["cash"] -= value + fee
             total = held["quantity"] * held["average_price"] + value
             held["quantity"] += req.quantity
             held["average_price"] = total / held["quantity"]
+            held["fees"] = fees + fee
         else:
             self._state["cash"] += value - fee
-            order.realised = (touch - held["average_price"]) * req.quantity - fee
+            share = fees * req.quantity / held["quantity"]
+            order.realised = (touch - held["average_price"]) * req.quantity - fee - share
             held["quantity"] -= req.quantity
+            held["fees"] = fees - share
             if held["quantity"] == 0:
-                held["average_price"] = 0.0
+                held["average_price"] = held["fees"] = 0.0
         order.status, order.filled_quantity, order.average_price, order.charges = "filled", req.quantity, round(touch, 4), round(fee, 2)
         order.filled_at = self._now()
         order.message = "" if self._charges.get("verified") else "charges use rates not yet checked against a contract note"
