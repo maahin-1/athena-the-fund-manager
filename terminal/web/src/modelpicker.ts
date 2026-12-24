@@ -181,6 +181,16 @@ export function judgeConflict(v: PickerView, picks: Record<string, Pick | null>)
   return `While "Judge from another family" is on, the judge must come from another family than the analysts: both are ${name}. Pick a judge of another family, or switch that setting off.`;
 }
 
+/** Spec 3.2: while the judge rule is off, a judge and analysts of one known family are allowed, and the page says so in plain words (so the person knows why turning the rule on would be refused). Null when there is nothing to say. */
+export function sameFamilyNote(v: PickerView, picks: Record<string, Pick | null>): string | null {
+  if (v.judgeOtherFamily || !picks.judge) return null;
+  const judge = pickFamily(v, picks.judge);
+  if (!KNOWN(judge.family)) return null;
+  const analysts = analystFamily(v, picks);
+  if (!KNOWN(analysts.family) || analysts.family !== judge.family) return null;
+  return `judge and analysts are both ${analysts.name || judge.name}`;
+}
+
 /** The `PUT /api/models/picks` body: all three roles, each a pick or null (Automatic). Only route, model and fallback are sent. */
 export function picksBody(picks: Record<string, Pick | null>): { specialist: Pick | null; judge: Pick | null; chat: Pick | null } {
   const one = (p: Pick | null | undefined): Pick | null => (p ? { route: p.route, model: p.model, fallback: p.fallback } : null);
