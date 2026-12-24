@@ -1,4 +1,6 @@
-//! The token made at each start. The page the server hands out carries it, and private `/api/*` routes need it back, so another web page cannot drive them.
+//! The two secrets of a run. The launch token is made at each start: the page the server hands out carries it, and private `/api/*` routes need it back, so another web page cannot drive them.
+//! The open key is in the launch link: only a browser that opened that link is given the page, so another program on this computer cannot fetch the token.
+use std::ffi::OsString;
 use std::fmt;
 
 /// The request header the page sends the token in.
@@ -42,6 +44,36 @@ impl LaunchToken {
     }
 }
 
+/// The environment variable the launcher hands the open key in.
+pub const OPEN_KEY_VAR: &str = "ATHENA_OPEN_KEY";
+
+/// Reads the handed-in key and removes it from this process's environment, so that no helper, job or coding agent started later inherits it. Call it before any thread is started.
+pub fn take_open_key_var() -> Option<OsString> {
+    let given = std::env::var_os(OPEN_KEY_VAR);
+    std::env::remove_var(OPEN_KEY_VAR);
+    given
+}
+
+/// The key the launch link carries, which lets a browser be given the page: the one handed in (64 hex characters), or a new one when there is none. The flag is true for a new one,
+/// which the caller must then print, as nobody else knows it. A handed-in value of another shape is an error that does not repeat it: a new key would be printed where the starter
+/// expects none (its log).
+pub fn open_key(given: Option<OsString>) -> Result<(LaunchToken, bool), &'static str> {
+    let Some(value) = given.filter(|v| !v.is_empty()) else { return LaunchToken::generate().map(|key| (key, true)) };
+    match value.into_string() {
+        Ok(v) if v.len() == 64 && v.bytes().all(|c| c.is_ascii_hexdigit()) => Ok((LaunchToken(v), false)),
+        _ => Err("ATHENA_OPEN_KEY must be 64 hexadecimal characters (or unset)"),
+    }
+}
+
+/// What the start says about opening the page. The key is in it only when this run made it: a handed-in one stays out of whatever file the output goes to.
+pub fn open_line(port: u16, key: &LaunchToken, generated: bool) -> String {
+    if generated {
+        format!("open it with this link (it works while this run lasts): http://127.0.0.1:{port}/?k={}", key.as_str())
+    } else {
+        "open it with the launcher's link".to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -64,6 +96,49 @@ mod tests {
             assert!(!t.matches(wrong), "{wrong:?}");
         }
         assert!(!LaunchToken::fixed("").matches(Some("")), "an empty token matches nothing");
+    }
+
+    #[test]
+    fn a_key_the_starter_hands_in_is_used_as_it_is() {
+        let given = "0123456789abcdef".repeat(4);
+        for _restart in 0..2 {
+            let (key, generated) = open_key(Some(given.clone().into())).unwrap();
+            assert!(!generated);
+            assert!(key.matches(Some(&given)), "a restart that hands in the same key keeps the same cookie");
+        }
+    }
+
+    #[test]
+    fn with_no_key_handed_in_a_new_one_is_made_each_time() {
+        for absent in [None, Some(std::ffi::OsString::new())] {
+            let ((a, made_a), (b, made_b)) = (open_key(absent.clone()).unwrap(), open_key(absent).unwrap());
+            assert!(made_a && made_b);
+            assert_eq!(a.as_str().len(), 64);
+            assert_ne!(a.as_str(), b.as_str());
+        }
+    }
+
+    #[test]
+    fn a_key_that_is_not_64_hex_characters_is_refused_without_being_repeated() {
+        for bad in ["short".to_string(), "a".repeat(63), "a".repeat(65), "g".repeat(64), format!(" {}", "a".repeat(63)), format!("{};x", "a".repeat(62))] {
+            let said = open_key(Some(bad.clone().into())).unwrap_err();
+            assert!(said.contains(OPEN_KEY_VAR) && !said.contains(&bad), "{said}");
+        }
+    }
+
+    #[test]
+    fn the_key_is_printed_only_when_the_terminal_made_it_itself() {
+        let key = LaunchToken::fixed(&"ab".repeat(32));
+        assert!(open_line(8700, &key, true).contains(&format!("http://127.0.0.1:8700/?k={}", key.as_str())));
+        let given = open_line(8700, &key, false);
+        assert!(!given.contains(key.as_str()) && given.contains("launcher"), "{given}");
+    }
+
+    #[test]
+    fn taking_the_handed_in_key_removes_it_from_the_environment() {
+        std::env::set_var(OPEN_KEY_VAR, "cd".repeat(32));
+        assert_eq!(take_open_key_var(), Some("cd".repeat(32).into()));
+        assert_eq!(std::env::var_os(OPEN_KEY_VAR), None, "no helper, job or coding agent may inherit it");
     }
 
     #[test]

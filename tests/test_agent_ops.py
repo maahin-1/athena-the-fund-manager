@@ -10,6 +10,7 @@ server on a free port to try the real probe and port check against something tha
 from __future__ import annotations
 
 import json
+import re
 import sys
 import threading
 from dataclasses import replace
@@ -507,7 +508,8 @@ def test_dashboard_start_when_running_starts_nothing(dash, tmp_path):
     dash.up = True
     _build(tmp_path)
     got = t_dashboard.dashboard_start(tmp_path, False, 8700)
-    assert got["ok"] is True and got["data"] == {"already_running": True}
+    assert got["ok"] is True and got["data"]["already_running"] is True
+    assert "url" not in got["data"] and "stop" in got["data"]["note"]  # the key of a running one is not kept anywhere
     assert FakePopen.started == []
     assert not (tmp_path / t_dashboard.PID_FILE).exists()
 
@@ -573,9 +575,9 @@ def test_dashboard_start_writes_pid_file(dash, tmp_path):
     binary = _build(tmp_path)
     got = t_dashboard.dashboard_start(tmp_path, True, 8712)
     assert got["ok"] is True
-    assert set(got["data"]) == {"pid", "port", "started"}
+    assert set(got["data"]) == {"pid", "port", "started", "url"}
     assert got["data"]["pid"] == 4321 and got["data"]["port"] == 8712
-    assert json.loads((tmp_path / ".athena" / "terminal.pid.json").read_text(encoding="utf-8")) == got["data"]
+    assert json.loads((tmp_path / ".athena" / "terminal.pid.json").read_text(encoding="utf-8")) == {k: v for k, v in got["data"].items() if k != "url"}
     (proc,) = FakePopen.started
     assert proc.command == [str(binary), "--port", "8712", "--web-dir", "terminal/web/dist", "--no-jobs", "--fake-feed"]
     assert proc.kwargs["cwd"] == tmp_path
@@ -651,6 +653,24 @@ def test_dashboard_start_tool_uses_the_repo_root(dash, tmp_path, monkeypatch):
     got = tools.call("dashboard_start", {"fake": None, "port": None})
     assert got["ok"] is True and got["data"]["port"] == 8700
     assert (tmp_path / t_dashboard.PID_FILE).exists()
+
+
+def test_dashboard_start_hands_the_server_a_new_open_key_and_returns_the_link_that_carries_it(dash, tmp_path):
+    _build(tmp_path)
+    links = []
+    for _ in range(2):
+        got = t_dashboard.dashboard_start(tmp_path, False, 8712)
+        assert got["ok"] is True
+        proc = FakePopen.started[-1]
+        key = proc.kwargs["env"]["ATHENA_OPEN_KEY"]
+        assert re.fullmatch(r"[0-9a-f]{64}", key)
+        assert got["data"]["url"] == f"http://127.0.0.1:8712/?k={key}"
+        assert "PATH" in {name.upper() for name in proc.kwargs["env"]}  # the rest of the environment is kept
+        assert key not in " ".join(proc.command)
+        written = [path for path in tmp_path.rglob("*") if path.is_file() and key in path.read_text(encoding="utf-8", errors="replace")]
+        assert written == []  # neither the pid file nor the logs
+        links.append(got["data"]["url"])
+    assert links[0] != links[1]
 
 
 # ---- dashboard stop ----------------------------------------------------------------------------
@@ -1008,7 +1028,7 @@ def test_dashboard_start_uses_the_shared_detached_spawn(dash, tmp_path, monkeypa
 
     binary = _build(tmp_path)
     calls = []
-    monkeypatch.setattr(detach, "spawn_detached", lambda argv, cwd, stdout=None, stderr=None: calls.append((list(argv), cwd, stdout, stderr)) or 777)
+    monkeypatch.setattr(detach, "spawn_detached", lambda argv, cwd, stdout=None, stderr=None, env=None: calls.append((list(argv), cwd, stdout, stderr)) or 777)
     got = t_dashboard.dashboard_start(tmp_path, False, 8715)
     assert got["ok"] is True and got["data"]["pid"] == 777 and FakePopen.started == []
     (argv, cwd, out, err), = calls

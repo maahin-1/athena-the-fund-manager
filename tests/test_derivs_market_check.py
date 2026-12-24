@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 TOKEN = "0123456789abcdef" * 4
+KEY = "fedcba9876543210" * 4
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "derivs-market-check.py"
 
 
@@ -30,7 +31,8 @@ def terminal():
         def do_GET(self):  # noqa: N802
             seen.append((self.path, self.headers.get("X-Athena-Token")))
             body = page[0] if self.path == "/" else json.dumps({"live": True, "quotes": []})
-            self.send_response(200)
+            opened = self.headers.get("Cookie") == f"athena_open_{self.server.server_address[1]}={KEY}"
+            self.send_response(403 if self.path == "/" and not opened else 200)
             self.end_headers()
             self.wfile.write(body.encode())
 
@@ -47,7 +49,7 @@ def terminal():
 def test_the_quotes_are_asked_for_with_the_token_of_the_served_page(terminal):
     port, seen, _ = terminal
     script = load()
-    token = script.launch_token(port)
+    token = script.launch_token(port, KEY)
     assert token == TOKEN
     assert script.ask(port, ["NFO:1"], token) == {"live": True, "quotes": []}
     assert seen[-1] == ("/api/derivs/quotes?tokens=NFO:1", TOKEN)
@@ -57,4 +59,22 @@ def test_a_page_with_no_token_stops_the_check(terminal):
     port, _, page = terminal
     page[0] = "<html><head></head></html>"
     with pytest.raises(SystemExit, match="token"):
-        load().launch_token(port)
+        load().launch_token(port, KEY)
+
+
+def test_a_missing_or_old_open_key_says_to_use_the_launchers_link(terminal):
+    port, _, _ = terminal
+    script = load()
+    for key in ("", "0" * 64):
+        with pytest.raises(SystemExit, match="--link") as stopped:
+            script.launch_token(port, key)
+        assert key == "" or key not in str(stopped.value)
+
+
+def test_the_open_key_is_read_from_the_launchers_link_or_the_environment(monkeypatch):
+    script = load()
+    monkeypatch.delenv("ATHENA_OPEN_KEY", raising=False)
+    assert script.open_key(f"http://127.0.0.1:8700/?k={KEY}") == KEY
+    assert script.open_key("") == ""
+    monkeypatch.setenv("ATHENA_OPEN_KEY", KEY)
+    assert script.open_key("") == KEY

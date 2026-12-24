@@ -4,12 +4,17 @@
 and remembers its process id in ``.athena/terminal.pid.json``. ``dashboard_stop`` stops only
 that process, and only while it still is the terminal: a pid file left behind by an earlier
 run can name a process id that something else now uses.
+
+The page is given only to a browser that opened the launch link, so each start makes a new open
+key, hands it to the terminal in its environment and returns the link. The key is kept nowhere:
+not in the pid file and not in the logs.
 """
 from __future__ import annotations
 
 import csv
 import json
 import os
+import secrets
 import signal
 import socket
 import subprocess
@@ -26,6 +31,7 @@ PID_FILE = Path(".athena") / "terminal.pid.json"
 WEB_DIR = "terminal/web/dist"
 IMAGE = "athena-terminal"
 BUILD_HINT = "cargo build --release --manifest-path terminal/Cargo.toml"
+OPEN_KEY_VAR = "ATHENA_OPEN_KEY"  # the terminal's own name for the key its launch link carries
 _WINDOWS = sys.platform == "win32"
 _CONNECT_SECONDS = 0.5
 _QUERY_SECONDS = 10
@@ -142,9 +148,11 @@ def dashboard_start(root: Path, fake: bool, port: int, jobs: bool = False) -> di
 
     Without ``jobs`` the terminal is started with ``--no-jobs``: its supervisor of background data jobs
     uses the network and some jobs call a model, so it runs only when it is asked for.
+
+    ``url`` in the answer is the link that opens the page; it works for as long as that terminal runs.
     """
     if t_status._probe_dashboard(port):
-        return ok({"already_running": True})
+        return ok({"already_running": True, "note": "open it with the link it was started with; for a new link, stop it where it was started and start it again"})
     try:
         earlier = _read_pid_file(root)
     except ValueError:  # an unreadable file names no process; the new one overwrites it
@@ -167,7 +175,10 @@ def dashboard_start(root: Path, fake: bool, port: int, jobs: bool = False) -> di
         command.append("--no-jobs")  # the terminal's own flag: no background data jobs
     if fake:
         command.append("--fake-feed")  # the binary's name for the fake feed; a plain --fake would be ignored
-    pid = detach.spawn_detached(command, root, root / "logs" / f"terminal-agent-{name}.out", root / "logs" / f"terminal-agent-{name}.err")
+    key = secrets.token_hex(32)  # with a key handed to it, the terminal does not print one into its log
+    pid = detach.spawn_detached(
+        command, root, root / "logs" / f"terminal-agent-{name}.out", root / "logs" / f"terminal-agent-{name}.err", env={OPEN_KEY_VAR: key},
+    )
     doc = {"pid": pid, "port": port, "started": stamp.isoformat()}
     try:
         _write_pid_file(root, doc)
@@ -177,7 +188,7 @@ def dashboard_start(root: Path, fake: bool, port: int, jobs: bool = False) -> di
         except (OSError, subprocess.SubprocessError):
             pass
         raise
-    return ok(doc)
+    return ok({**doc, "url": f"http://127.0.0.1:{port}/?k={key}"})
 
 
 def dashboard_stop(root: Path) -> dict:

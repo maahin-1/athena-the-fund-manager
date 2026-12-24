@@ -197,8 +197,13 @@ async fn supervise(settings_file: PathBuf, hub: Hub, derivs: deriv_quotes::Deriv
     }
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    // taken out of the environment before the runtime's threads exist and before any child is started: helpers, jobs and coding agents must not inherit it
+    let given_open_key = launch_token::take_open_key_var();
+    tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("the async runtime").block_on(run(given_open_key));
+}
+
+async fn run(given_open_key: Option<std::ffi::OsString>) {
     let args = args();
     if args.check_login {
         let settings = match config::read(&args.settings_file) {
@@ -235,6 +240,13 @@ async fn main() {
         Ok(t) => Arc::new(t),
         Err(_) => {
             println!("error: no random source for the launch token");
+            std::process::exit(1);
+        }
+    };
+    let (open_key, open_key_is_new) = match launch_token::open_key(given_open_key) {
+        Ok((key, new)) => (Arc::new(key), new),
+        Err(reason) => {
+            println!("error: {reason}");
             std::process::exit(1);
         }
     };
@@ -340,8 +352,9 @@ async fn main() {
     work.register(flow_board.admission_view());
     work.register(adjusted_admission.view());
     let work_for_shutdown = work.clone();
-    let state = AppState { hub, status, port, web_dir: args.web_dir, bars, layouts, verdicts, analyse, work, fundamentals, flow_board, chart_explain, sentiment, ipo, forensic, indices: index_store, lists, search, fund_fetch, pyind, derivs, deriv_quotes, live_derivs: !args.fake_feed, portfolio, models, chat, models_check, models_refresh, token };
+    let state = AppState { hub, status, port, web_dir: args.web_dir, bars, layouts, verdicts, analyse, work, fundamentals, flow_board, chart_explain, sentiment, ipo, forensic, indices: index_store, lists, search, fund_fetch, pyind, derivs, deriv_quotes, live_derivs: !args.fake_feed, portfolio, models, chat, models_check, models_refresh, token, open_key: open_key.clone() };
     println!("athena-terminal on http://127.0.0.1:{port}{}", if args.fake_feed { " (fake feed)" } else { "" });
+    println!("{}", launch_token::open_line(port, &open_key, open_key_is_new));
     let stop = shutdown.clone();
     let result = axum::serve(listener, router(state))
         .with_graceful_shutdown(async move {
