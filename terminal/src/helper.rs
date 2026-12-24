@@ -155,6 +155,16 @@ pub enum HelperOp {
     OauthStart,
     /// Finish it: exchange the code and store the key. The code works once.
     OauthFinish,
+    /// The model picker's view: every route with its models, the picks, the other APIs. No key value, no model call.
+    ModelsPicker,
+    /// The three role picks, saved together.
+    ModelsPicksSave,
+    /// An other OpenAI-compatible API added or replaced.
+    ModelsCustomSave,
+    /// An other API removed, with its key and the picks that named it.
+    ModelsCustomDelete,
+    ModelsCustomKeySet,
+    ModelsCustomKeyDelete,
 }
 
 impl HelperOp {
@@ -162,7 +172,7 @@ impl HelperOp {
     pub fn idempotent(self) -> bool {
         match self {
             // the portfolio reads the funds and the holdings and logs in to the broker at most once per call; it places and changes nothing
-            HelperOp::Page | HelperOp::Valuation | HelperOp::ChartBars | HelperOp::FlowBoard | HelperOp::Portfolio | HelperOp::ModelsStatus | HelperOp::ChatHistory | HelperOp::ChatSettingsGet | HelperOp::SetupStatus | HelperOp::JobsView | HelperOp::ConnectionsStatus | HelperOp::BrokerGuide => true,
+            HelperOp::Page | HelperOp::Valuation | HelperOp::ChartBars | HelperOp::FlowBoard | HelperOp::Portfolio | HelperOp::ModelsStatus | HelperOp::ChatHistory | HelperOp::ChatSettingsGet | HelperOp::SetupStatus | HelperOp::JobsView | HelperOp::ConnectionsStatus | HelperOp::BrokerGuide | HelperOp::ModelsPicker => true,
             // another request may have changed the store since: repeating a store or a delete could undo it
             HelperOp::ModelsKeySet | HelperOp::ModelsKeyDelete => false,
             // clearing deletes whatever is there by then, so a repeat could delete a turn that began since; a setting that may have been changed since is not set again
@@ -173,6 +183,8 @@ impl HelperOp {
             HelperOp::AgentLogin => false,
             // a start replaces the pending flow, and a finish spends a one-time code: a repeat of either could undo or lose what the first did
             HelperOp::OauthStart | HelperOp::OauthFinish => false,
+            // picks and other APIs are replaced whole and a key is stored or deleted: another request may have changed them since, so a repeat could undo that
+            HelperOp::ModelsPicksSave | HelperOp::ModelsCustomSave | HelperOp::ModelsCustomDelete | HelperOp::ModelsCustomKeySet | HelperOp::ModelsCustomKeyDelete => false,
         }
     }
 
@@ -201,6 +213,12 @@ impl HelperOp {
             HelperOp::AgentLogin => "agent_login",
             HelperOp::OauthStart => "oauth_openrouter_start",
             HelperOp::OauthFinish => "oauth_openrouter_finish",
+            HelperOp::ModelsPicker => "models_picker",
+            HelperOp::ModelsPicksSave => "models_picks_save",
+            HelperOp::ModelsCustomSave => "models_custom_save",
+            HelperOp::ModelsCustomDelete => "models_custom_delete",
+            HelperOp::ModelsCustomKeySet => "models_custom_key_set",
+            HelperOp::ModelsCustomKeyDelete => "models_custom_key_delete",
         }
     }
 }
@@ -484,6 +502,21 @@ for line in sys.stdin:
         // a sign-in that may have started is reported as such and never run a second time
         assert_eq!(HelperResult::Failed("no_answer").next(HelperOp::AgentLogin.idempotent()), Next::Stop(Why::MayHaveRun));
         assert_eq!(HelperResult::Failed("no_answer").next(HelperOp::ConnectionsStatus.idempotent()), Next::RunCommand);
+    }
+
+    #[test]
+    fn picker_ops_kinds_and_idempotence() {
+        // the view only reads; saving picks, saving or deleting an API and storing or deleting its key change something and are never run a second time by a retry
+        assert_eq!(HelperOp::ModelsPicker.idempotent(), true);
+        for op in [HelperOp::ModelsPicksSave, HelperOp::ModelsCustomSave, HelperOp::ModelsCustomDelete, HelperOp::ModelsCustomKeySet, HelperOp::ModelsCustomKeyDelete] {
+            assert_eq!(op.idempotent(), false, "{op:?}");
+            assert_eq!(HelperResult::Failed("no_answer").next(op.idempotent()), Next::Stop(Why::MayHaveRun), "{op:?}");
+        }
+        assert_eq!(HelperResult::Failed("no_answer").next(HelperOp::ModelsPicker.idempotent()), Next::RunCommand);
+        assert_eq!(
+            [HelperOp::ModelsPicker, HelperOp::ModelsPicksSave, HelperOp::ModelsCustomSave, HelperOp::ModelsCustomDelete, HelperOp::ModelsCustomKeySet, HelperOp::ModelsCustomKeyDelete].map(HelperOp::kind),
+            ["models_picker", "models_picks_save", "models_custom_save", "models_custom_delete", "models_custom_key_set", "models_custom_key_delete"]
+        );
     }
 
     #[test]
