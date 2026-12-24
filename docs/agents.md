@@ -35,6 +35,7 @@ Every answer is one JSON object: `{ok, data, as_of}` when it worked (with a `dis
 | `jobs_run` | Start a background data job now, in the background, also when it is switched off. It uses the network and some jobs call a model; it is refused, naming the holder, while a lock of the job is held | changes state |
 | `jobs_schedule` | Register (on), remove (off) or look at (status) the operating-system task that runs the data jobs while the dashboard is closed; it is off unless asked for | changes state |
 | `models_check` | Check that a coding agent runs with its tools off and record the result; it runs the agent's --version and sends one small prompt on your subscription | changes state, spends model calls |
+| `models_refresh` | Fetch the model names each route offers (OpenRouter, OpenAI, NVIDIA, other APIs, Codex) and save them in .athena/model_lists.json; no prompt is sent, OpenRouter's list is fetched without a key, and a provider key goes only to its own address | changes state |
 | `models_status` | How models are reached: which provider keys are set (never their values), the coding agents, the judge setting and the last model that answered | read-only |
 | `quote` | The last stored daily close, its day and recent returns for 1 to 20 tickers; not a live price | read-only |
 | `research` | Fundamentals, valuation and the stored verdict for one company in one answer; a part that fails is reported, not hidden | read-only |

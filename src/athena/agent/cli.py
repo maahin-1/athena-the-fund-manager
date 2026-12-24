@@ -48,6 +48,8 @@ def _add_param(parser: argparse.ArgumentParser, param: tools.Param) -> None:
         common["nargs"] = "+"
     if param.required:
         parser.add_argument(param.name, **common)
+    elif param.many:  # `--route a --route b` and `--route a b` both give [a, b]; a plain flag would keep only the last
+        parser.add_argument(_flag(param.name), dest=param.name, default=None, action="extend", **common)
     else:
         parser.add_argument(_flag(param.name), dest=param.name, default=None, **common)
 
