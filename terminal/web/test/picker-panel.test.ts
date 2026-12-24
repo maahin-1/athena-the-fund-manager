@@ -179,6 +179,51 @@ describe('PickerPanel', () => {
     expect(calls.find((c) => c.method === 'PUT')!.body).toEqual({ specialist: null, judge: null, chat: { route: 'openai', model: 'gpt-5.5', fallback: true } });
   });
 
+  describe('a typed id and the judge rule', () => {
+    const typed = (p: PickerPanel, role: string, routeName: string, id: string): void => {
+      choose(select(p, role), '__other__');
+      const where = p.element.querySelector<HTMLSelectElement>(`.picker-other-route[data-role="${role}"]`)!;
+      where.value = routeName;
+      where.dispatchEvent(new Event('change'));
+      const field = p.element.querySelector<HTMLInputElement>(`.picker-other-id[data-role="${role}"]`)!;
+      field.value = id;
+      field.dispatchEvent(new Event('input'));
+    };
+    const hint = (p: PickerPanel, role: string): HTMLElement => p.element.querySelector<HTMLElement>(`.picker-family-hint[data-role="${role}"]`)!;
+
+    it('a typed judge of the analysts family is refused before Save', async () => {
+      current = view({ picks: { specialist: sonnetPick, judge: null, chat: null } });
+      const p = await make();
+      typed(p, 'judge', 'openai', 'claude-9'); // Python's rules: a claude-* id is Anthropic whatever route serves it
+      expect(p.element.querySelector('.picker-conflict')!.textContent).toContain('both are Anthropic');
+      expect(save(p).disabled).toBe(true);
+      expect(hint(p, 'judge').hidden).toBe(true);
+      typed(p, 'judge', 'openai', 'gpt-9');
+      expect(save(p).disabled).toBe(false);
+    });
+
+    it('a typed id whose family is not known says so while the rule is on', async () => {
+      current = view({ picks: { specialist: sonnetPick, judge: null, chat: null } });
+      const p = await make();
+      expect(hint(p, 'judge').hidden).toBe(true); // nothing typed yet
+      typed(p, 'judge', 'openai', 'some-free-text-id');
+      expect(hint(p, 'judge').hidden).toBe(false);
+      expect(hint(p, 'judge').textContent).toContain('Family not known');
+      expect(hint(p, 'specialist').hidden).toBe(true);
+      expect(save(p).disabled).toBe(false); // an unknown family never blocks
+      typed(p, 'judge', 'openai', 'gpt-9');
+      expect(hint(p, 'judge').hidden).toBe(true);
+    });
+
+    it('no hint when the rule is off, for the chat, or for a listed model', async () => {
+      current = view({ judge_other_family: false });
+      const p = await make();
+      typed(p, 'judge', 'openai', 'some-free-text-id');
+      expect(hint(p, 'judge').hidden).toBe(true);
+      expect(p.element.querySelector('.picker-family-hint[data-role="chat"]')).toBeNull();
+    });
+  });
+
   it('the fallback box is sent', async () => {
     current = view({ picks: { specialist: sonnetPick, judge: null, chat: null } });
     const p = await make();

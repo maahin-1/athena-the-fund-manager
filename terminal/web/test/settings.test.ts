@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { readPicker } from '../src/modelpicker';
 import { SettingsView } from '../src/panels/settingsview';
 import { brokerDataRecipients, BROKER_TOOLS_NOTICE, canEnableAgent, FREE_MODELS_NOTICE, NO_PRIVATE_ROUTE, readCheck, readStatus, SUBSCRIPTION_WARNING, settingsBody } from '../src/settings';
 
@@ -101,6 +102,45 @@ describe('the settings data', () => {
     expect(brokerDataRecipients(readStatus(status())!)).toEqual([]);
   });
 
+  describe('custom routes among the broker data recipients (spec 3.6)', () => {
+    const custom = (name: string, label: string, privateOk: boolean) => ({
+      route: `custom:${name}`, label, kind: 'custom', usable: true, state: 'connected', reason: '', base_url: 'http://127.0.0.1:11434/v1', key: 'not set', private_ok: privateOk,
+      models: [{ model: 'llama3.1:8b', label: 'llama3.1:8b', cost: 'local', family: 'meta', family_name: 'Meta', line: 'Llama' }],
+    });
+    const view = (chat: { route: string; model: string; fallback: boolean } | null, over: Record<string, unknown> = {}) =>
+      readPicker({
+        roles: ['specialist', 'judge', 'chat'],
+        routes: [custom('ollama', 'Ollama on this PC', true), custom('vendor', 'Vendor API', false)],
+        picks: { specialist: null, judge: null, chat: chat && { ...chat, badge: {}, cost: 'local', issue: null } },
+        judge_other_family: false, analyst_family: '', conflict: null, custom_tools_note: '', problem: null,
+        ...over,
+      })!;
+    const keyed = (): ReturnType<typeof readStatus> => readStatus(status({ providers: [{ name: 'openai', key: 'set', enabled: true }] }));
+
+    it('no custom pick: the recipients are as before', () => {
+      expect(brokerDataRecipients(keyed()!, false, view(null))).toEqual(['openai']);
+      expect(brokerDataRecipients(keyed()!, false, null)).toEqual(['openai']);
+    });
+
+    it('a local custom chat pick is named by its label', () => {
+      const v = view({ route: 'custom:ollama', model: 'llama3.1:8b', fallback: true });
+      expect(brokerDataRecipients(keyed()!, false, v)).toEqual(['openai', 'Ollama on this PC']);
+      expect(brokerDataRecipients(readStatus(status())!, false, v)).toEqual(['Ollama on this PC']); // it is a route of its own, with no key set or free tier to allow
+    });
+
+    it('a remote custom chat pick is not named: the server leaves it out of broker data chat', () => {
+      const v = view({ route: 'custom:vendor', model: 'llama3.1:8b', fallback: true });
+      expect(brokerDataRecipients(keyed()!, false, v)).toEqual(['openai']);
+      expect(brokerDataRecipients(readStatus(status())!, false, v)).toEqual([]);
+    });
+
+    it('a local custom pick for another role, or a pick of a connection that is gone, is not named', () => {
+      const other = view(null, { picks: { specialist: { route: 'custom:ollama', model: 'llama3.1:8b', fallback: true, badge: {}, cost: 'local', issue: null }, judge: null, chat: null } });
+      expect(brokerDataRecipients(keyed()!, false, other)).toEqual(['openai']);
+      expect(brokerDataRecipients(keyed()!, false, view({ route: 'custom:gone', model: 'x', fallback: true }))).toEqual(['openai']);
+    });
+  });
+
   it('the notice names funds, holdings and orders', () => {
     for (const word of ['funds', 'holdings', 'orders']) expect(BROKER_TOOLS_NOTICE).toContain(word);
   });
@@ -115,6 +155,28 @@ describe('the settings area', () => {
     await view!.refresh();
     await settle();
     expect(q('.set-recipients').textContent).toBe('With broker tools on, this would go to: openrouter, openai.');
+  });
+
+  it('the recipients note names a local custom chat pick by its label, and not a remote one', async () => {
+    const route = (name: string, label: string, privateOk: boolean) => ({ route: `custom:${name}`, label, kind: 'custom', usable: true, state: 'connected', reason: '', private_ok: privateOk, models: [{ model: 'm1', label: 'm1', cost: 'local', family: 'meta', family_name: 'Meta', line: 'Llama' }] });
+    let chatPick = 'ollama';
+    const base = fetch as unknown as (url: string, init?: RequestInit) => Promise<Response>;
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (url !== '/api/models/picker') return base(url, init);
+      return respond(200, {
+        roles: ['specialist', 'judge', 'chat'], routes: [route('ollama', 'Ollama on this PC', true), route('vendor', 'Vendor API', false)],
+        picks: { specialist: null, judge: null, chat: { route: `custom:${chatPick}`, model: 'm1', fallback: true, badge: {}, cost: 'local', issue: null } },
+        judge_other_family: false, analyst_family: '', conflict: null, custom_tools_note: '', problem: null,
+      });
+    }));
+    model = status({ providers: [{ name: 'openai', key: 'set', enabled: true }] });
+    await open();
+    await settle();
+    expect(q('.set-recipients').textContent).toBe('With broker tools on, this would go to: openai, Ollama on this PC.');
+    chatPick = 'vendor';
+    q<HTMLInputElement>('.set-judge-on input').click(); // a settings save re-reads the picker too
+    await settle();
+    expect(q('.set-recipients').textContent).toBe('With broker tools on, this would go to: openai.'); // a remote one is not sent broker data
   });
 
   it('settings has no key fields and no agent rows', async () => {

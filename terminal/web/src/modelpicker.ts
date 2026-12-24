@@ -1,6 +1,8 @@
 /** The model picker's data and rules, with no DOM. The server's `models_picker` view is read here; nothing in it is a key (a custom
  * connection only says "set" or "not set"). Every string a caller draws from here goes in through `textContent`. */
 
+import { familyOfPick } from './families';
+
 /** The same pattern as Python's `agent_client.MODEL_ID` and Rust's `model_id_ok`: 1 to 100 characters. */
 export const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/[\]-]{0,99}$/;
 export const MODEL_ID_TEXT = 'A model id is 1 to 100 letters, digits and . _ : / [ ] -, starting with a letter or digit.';
@@ -24,6 +26,8 @@ export interface PickerRoute {
   usable: boolean;
   state: string;
   reason: string;
+  /** Whether broker data may be sent here: a custom connection on this computer. Only the server says so; false when it does not. */
+  privateOk: boolean;
   models: PickerModel[];
 }
 
@@ -71,7 +75,7 @@ function readRoute(r: unknown): PickerRoute | null {
     models.push(one);
   }
   const kind = r.kind === 'agent' || r.kind === 'custom' ? r.kind : 'api';
-  return { route: r.route, label: str(r.label) || r.route, kind, usable: r.usable, state: str(r.state) ?? '', reason: str(r.reason) ?? '', models };
+  return { route: r.route, label: str(r.label) || r.route, kind, usable: r.usable, state: str(r.state) ?? '', reason: str(r.reason) ?? '', privateOk: r.private_ok === true, models };
 }
 
 function readPick(p: unknown): ShownPick | null | undefined {
@@ -153,12 +157,15 @@ export function optionGroups(v: PickerView, role: string): OptionGroup[] {
   return groups;
 }
 
+/** The family of a pick: the listed model's own, or, for a typed id the list does not know, the one the id's name gives by Python's rules (`families.ts`). */
+export function pickFamily(v: PickerView, p: Pick): { family: string; name: string } {
+  const found = findModel(v, p);
+  return found ? { family: found.model.family, name: found.model.familyName } : familyOfPick(p.route, p.model);
+}
+
 /** The family name the analysts will use: the specialist pick's family, or the server's family for the Automatic chain. */
 export function analystFamily(v: PickerView, picks: Record<string, Pick | null>): { family: string; name: string } {
-  if (picks.specialist) {
-    const found = findModel(v, picks.specialist);
-    return found ? { family: found.model.family, name: found.model.familyName } : { family: 'unknown', name: '' }; // a typed id: family not known
-  }
+  if (picks.specialist) return pickFamily(v, picks.specialist);
   const name = v.routes.flatMap((r) => r.models).find((m) => m.family === v.analystFamily)?.familyName;
   return { family: v.analystFamily, name: name ?? v.analystFamily };
 }
@@ -166,11 +173,11 @@ export function analystFamily(v: PickerView, picks: Record<string, Pick | null>)
 /** The refusal the server would give, shown first so the person sees why Save is off. Null when there is none. */
 export function judgeConflict(v: PickerView, picks: Record<string, Pick | null>): string | null {
   if (!v.judgeOtherFamily) return null;
-  const found = findModel(v, picks.judge ?? null);
-  if (!found || !KNOWN(found.model.family)) return null;
+  const judge = picks.judge ? pickFamily(v, picks.judge) : null;
+  if (!judge || !KNOWN(judge.family)) return null;
   const analysts = analystFamily(v, picks);
-  if (!KNOWN(analysts.family) || analysts.family !== found.model.family) return null;
-  const name = analysts.name || found.model.familyName;
+  if (!KNOWN(analysts.family) || analysts.family !== judge.family) return null;
+  const name = analysts.name || judge.name;
   return `While "Judge from another family" is on, the judge must come from another family than the analysts: both are ${name}. Pick a judge of another family, or switch that setting off.`;
 }
 

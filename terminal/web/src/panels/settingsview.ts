@@ -2,6 +2,7 @@ import {
   brokerDataRecipients, BROKER_TOOLS_NOTICE, formOf, FREE_MODELS_NOTICE, JUDGE_LABEL, NO_PRIVATE_ROUTE, readStatus, settingsBody, SUBSCRIPTION_WARNING,
   type ModelsStatus, type SettingsForm,
 } from '../settings';
+import type { PickerView } from '../modelpicker';
 import { el } from './base';
 import { PickerPanel } from './pickerview';
 import { checkbox, json, row, section, why } from './viewkit';
@@ -21,9 +22,17 @@ export class SettingsView {
   private problem = '';
   private disposed = false;
   private readonly picker: PickerPanel;
+  private pickerView: PickerView | null = null;
+  private recipients: HTMLElement | null = null;
 
   constructor(opts: { openConnections?: () => void } = {}) {
-    this.picker = new PickerPanel(opts);
+    this.picker = new PickerPanel({
+      ...opts,
+      onView: (v) => {
+        this.pickerView = v;
+        this.drawRecipients(); // only that line, so the picker's own fields keep their focus
+      },
+    });
     this.paint();
     void this.refresh();
   }
@@ -147,9 +156,11 @@ export class SettingsView {
   private chatSection(s: ModelsStatus | null): HTMLElement {
     const box = section('Chat', 'set-chat');
     box.append(el('div', 'note set-broker-notice', BROKER_TOOLS_NOTICE)); // shown before the switch is on
+    this.recipients = null;
     if (s) {
-      const to = brokerDataRecipients(s, this.chat?.allowFree === true);
-      box.append(el('div', `note set-recipients${to.length === 0 ? ' pf-bad' : ''}`, to.length ? `With broker tools on, this would go to: ${to.join(', ')}.` : NO_PRIVATE_ROUTE));
+      this.recipients = el('div', 'note set-recipients');
+      box.append(this.recipients);
+      this.drawRecipients();
     }
     const c = this.chat;
     box.append(checkbox('Let the chat use broker tools', c?.brokerTools ?? false, c === null, (on) => void this.saveChat((n) => void (n.brokerTools = on)), 'set-broker-on'));
@@ -157,6 +168,16 @@ export class SettingsView {
     // the server's word is the inverse: always_use_model. Ticked is the default, and it answers a plain price question from the stored close with no model.
     box.append(checkbox('Answer simple questions without a model', !(c?.alwaysUseModel ?? false), c === null, (on) => void this.saveChat((n) => void (n.alwaysUseModel = !on)), 'set-simple-on'));
     return box;
+  }
+
+  /** The note of who would receive broker data: the providers and agent that are on, and a custom connection on this computer when it is the chat pick. */
+  private drawRecipients(): void {
+    const note = this.recipients;
+    const s = this.status;
+    if (!note || !s || this.disposed) return;
+    const to = brokerDataRecipients(s, this.chat?.allowFree === true, this.pickerView);
+    note.textContent = to.length ? `With broker tools on, this would go to: ${to.join(', ')}.` : NO_PRIVATE_ROUTE;
+    note.classList.toggle('pf-bad', to.length === 0);
   }
 
   dispose(): void {

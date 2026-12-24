@@ -1,5 +1,5 @@
 import {
-  AUTOMATIC_VALUE, analystFamily, findModel, judgeConflict, MODEL_ID, MODEL_ID_TEXT, optionGroups, optionValue, OTHER_VALUE, parseOptionValue, picksBody, readPicker,
+  AUTOMATIC_VALUE, analystFamily, findModel, judgeConflict, MODEL_ID, MODEL_ID_TEXT, optionGroups, optionValue, OTHER_VALUE, parseOptionValue, pickFamily, picksBody, readPicker,
   type Pick, type PickerView,
 } from '../modelpicker';
 import { el } from './base';
@@ -10,6 +10,8 @@ export const PICKER_INTRO = 'Pick a model for each role, or leave Automatic (the
 export const NOTHING_CONNECTED = 'Connect a provider or coding agent first';
 const UNREADABLE = 'the server sent a model picker this page cannot read';
 const UNREACHABLE = 'the server could not be reached';
+export const FAMILY_UNKNOWN = 'Family not known for this id: the "Judge from another family" rule cannot check it.';
+const KNOWN_FAMILY = (family: string): boolean => family !== '' && family !== 'unknown';
 
 /** The "Models for the analysis" section of the Settings view: one select per role (analysts, judge, chat), the badge of what is picked,
  * and Save. Everything the server says is drawn with `textContent` (or an attribute); the page never receives or shows a key. */
@@ -17,6 +19,7 @@ export class PickerPanel {
   readonly element = section('Models for the analysis', 'picker');
   private readonly body = el('div', 'picker-body');
   private readonly openConnections: (() => void) | undefined;
+  private readonly onView: ((v: PickerView) => void) | undefined;
   private view: PickerView | null = null;
   private problem = '';
   private saving = false;
@@ -29,9 +32,11 @@ export class PickerPanel {
   private saveBtn: HTMLButtonElement | null = null;
   private conflictEl: HTMLElement | null = null;
   private idNotes = new Map<string, HTMLElement>();
+  private familyNotes = new Map<string, HTMLElement>();
 
-  constructor(opts: { openConnections?: () => void } = {}) {
+  constructor(opts: { openConnections?: () => void; onView?: (v: PickerView) => void } = {}) {
     this.openConnections = opts.openConnections;
+    this.onView = opts.onView;
     this.element.append(this.body);
     this.paint();
     void this.refresh();
@@ -56,6 +61,7 @@ export class PickerPanel {
         if (next) {
           const keep = !reset && this.view !== null && this.dirty();
           this.view = next;
+          this.onView?.(next); // the Settings note names who receives broker data from the saved chat pick
           if (!keep) this.reset(next);
           if (!keepProblem) this.problem = '';
         } else this.problem = UNREADABLE;
@@ -159,6 +165,7 @@ export class PickerPanel {
     this.saveBtn = null;
     this.conflictEl = null;
     this.idNotes.clear();
+    this.familyNotes.clear();
     this.body.append(el('div', 'note picker-intro', PICKER_INTRO));
     const problem = el('div', 'note pf-bad picker-problem');
     problem.textContent = this.problem;
@@ -200,6 +207,12 @@ export class PickerPanel {
       const bad = this.invalid(role) && (this.otherModel[role] ?? '') !== '';
       note.textContent = bad ? MODEL_ID_TEXT : '';
       note.hidden = !bad;
+    }
+    for (const [role, hint] of this.familyNotes) {
+      const pick = this.effectivePick(role);
+      const unknown = v.judgeOtherFamily && pick !== null && findModel(v, pick) === null && !KNOWN_FAMILY(pickFamily(v, pick).family);
+      hint.textContent = unknown ? FAMILY_UNKNOWN : '';
+      hint.hidden = !unknown;
     }
   }
 
@@ -244,6 +257,13 @@ export class PickerPanel {
     note.hidden = true;
     this.idNotes.set(role, note);
     box.append(note);
+    if (role !== 'chat') {
+      const hint = el('div', 'note picker-family-hint');
+      hint.dataset.role = role;
+      hint.hidden = true;
+      this.familyNotes.set(role, hint);
+      box.append(hint);
+    }
     return box;
   }
 
