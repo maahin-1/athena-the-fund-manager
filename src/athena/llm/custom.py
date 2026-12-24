@@ -8,6 +8,7 @@ from __future__ import annotations
 import ipaddress
 import re
 import socket
+import time
 import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -50,6 +51,14 @@ _MSG_MODEL_COUNT = "A connection lists 1 to 8 model ids."
 _MSG_PRIVATE_NOW = "This address now resolves to a private network; nothing was sent."
 _MSG_UNRESOLVED = "This address could not be resolved; nothing was sent."
 _MSG_REDIRECT = "answered with a redirect; Athena does not follow redirects, so nothing more was sent."
+_MSG_TOO_LARGE = "the list was too large"
+_MSG_TIMED_OUT = "timed out"
+_MSG_UNREACHED = "could not be reached"
+_MSG_OTHER_HOST = "was asked for an address that is not its own; nothing was sent."
+
+LIST_BODY_MAX = 2_097_152  # a model list is at most 2 MiB
+LIST_TIMEOUT = 15.0  # seconds, for the connection, each read and the whole answer
+_LIST_CHUNK = 65_536
 
 
 @dataclass(frozen=True)
@@ -284,5 +293,110 @@ def guarded_post(
         if isinstance(status, int) and 300 <= status < 400:
             raise ProviderError(f"{label} {_MSG_REDIRECT}", status=status, retryable=False)
         return response
+
+    return guarded
+
+
+def _refuse_redirect(response: Any, label: str) -> None:
+    status = getattr(response, "status_code", None)
+    if isinstance(status, int) and 300 <= status < 400:
+        raise ProviderError(f"{label} {_MSG_REDIRECT}".strip(), status=status, retryable=False)
+
+
+@dataclass(frozen=True)
+class GuardedReply:
+    """What ``guarded_get`` hands back: the status and the body, read up to ``LIST_BODY_MAX`` and only for a 2xx
+    answer. A non-success body is never read, so nothing a server wrote into an error page can travel on."""
+
+    status_code: int
+    body: bytes
+
+
+def _same_origin(url: str, base_url: str) -> bool:
+    try:
+        wanted, own = urlsplit(url), urlsplit(base_url)
+        return (wanted.scheme == own.scheme and wanted.netloc.lower() == own.netloc.lower() and "@" not in wanted.netloc
+                and wanted.port == own.port)
+    except ValueError:
+        return False
+
+
+def _close(response: Any) -> None:
+    close = getattr(response, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:  # noqa: BLE001 - closing must never replace the real outcome
+            pass
+
+
+def _read_capped(response: Any, label: str, deadline: float) -> GuardedReply:
+    """The status, and for a 2xx answer the body in chunks until the end, ``LIST_BODY_MAX`` or ``deadline``."""
+    _refuse_redirect(response, label)
+    status = getattr(response, "status_code", None)
+    if not isinstance(status, int):
+        raise ProviderError(f"{label} {_MSG_UNREACHED}".strip(), retryable=False)
+    if not 200 <= status < 300:
+        return GuardedReply(status, b"")
+    body = bytearray()
+    for chunk in response.iter_content(_LIST_CHUNK):
+        body += chunk
+        if len(body) > LIST_BODY_MAX:
+            raise ProviderError(f"{label} {_MSG_TOO_LARGE}".strip(), retryable=False)
+        if time.monotonic() > deadline:
+            raise ProviderError(f"{label} {_MSG_TIMED_OUT}".strip(), retryable=False, timed_out=True)
+    return GuardedReply(status, bytes(body))
+
+
+def guarded_get(
+    base_url: str,
+    resolver: Resolver = default_resolver,
+    *,
+    get: Callable[..., Any] | None = None,
+    label: str = "",
+) -> Callable[..., GuardedReply]:
+    """A ``get`` for a model list: the same address checks as ``guarded_post`` (``_checked_addresses`` on a fresh
+    resolution, every address allowed), the same pinned session when no ``get`` is injected (``trust_env`` off, no
+    proxy, no ``.netrc``, only the checked addresses dialled, peer verified), and redirects never followed.
+
+    Beyond the POST: the URL must be the base URL's own scheme, host and port (so a key in the headers reaches only
+    that origin); the request streams and the body is read in chunks, at most ``LIST_BODY_MAX`` and within
+    ``LIST_TIMEOUT`` seconds in all; a non-2xx answer is returned with an empty body; and every failure is a
+    non-retryable ``ProviderError`` with a fixed text that holds no part of the body, the URL, the key or the library's
+    own message. An injected ``get`` is used as given, with no pinning (tests only)."""
+    host = _host(base_url)
+    prefix = label.strip()
+
+    def fixed(text: str, **kwargs: Any) -> ProviderError:
+        return ProviderError(f"{prefix} {text}".strip(), retryable=False, **kwargs)
+
+    def guarded(url: str, **kwargs: Any) -> GuardedReply:
+        if not _same_origin(url, base_url):
+            raise fixed(_MSG_OTHER_HOST)
+        addresses = _checked_addresses(host, resolver)
+        kwargs.pop("proxies", None)
+        kwargs.pop("auth", None)
+        kwargs["allow_redirects"] = False
+        kwargs["stream"] = True
+        asked = kwargs.get("timeout")
+        kwargs["timeout"] = min(asked, LIST_TIMEOUT) if isinstance(asked, (int, float)) and not isinstance(asked, bool) and asked > 0 else LIST_TIMEOUT
+        deadline = time.monotonic() + kwargs["timeout"]
+        response: Any = None
+        try:
+            if get is not None:
+                response = get(url, **kwargs)
+                return _read_capped(response, prefix, deadline)
+            with pinned_session(addresses) as session:
+                response = session.get(url, **kwargs)
+                return _read_capped(response, prefix, deadline)
+        except ProviderError:
+            raise
+        except requests.exceptions.Timeout:
+            raise fixed(_MSG_TIMED_OUT, timed_out=True) from None
+        except Exception:  # noqa: BLE001 - the library's text may hold the URL or the key; nothing of it is kept
+            raise fixed(_MSG_UNREACHED) from None
+        finally:
+            if response is not None:
+                _close(response)
 
     return guarded

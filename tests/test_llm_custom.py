@@ -482,3 +482,246 @@ def test_default_sender_ignores_a_caller_proxy_and_auth(monkeypatch):
     with pytest.raises(requests.exceptions.ConnectionError):
         guarded("http://localhost:11434/v1/chat/completions", proxies={"http": "http://proxy.invalid:1"}, auth=("u", "p"))
     assert dialled == ["127.0.0.1"]
+
+
+# ---- guarded_get: the same checks and the same pinned transport, a capped streamed body, fixed texts only ----
+
+TOO_LARGE = "the list was too large"
+TIMED_OUT = "timed out"
+UNREACHED = "could not be reached"
+SECRET = "sk-secret-key-123"
+
+
+class FakeStream:
+    def __init__(self, status_code=200, chunks=(b"{}",), raises=None):
+        self.status_code = status_code
+        self.headers = {}
+        self.chunks = list(chunks)
+        self.served = 0
+        self.closed = False
+        self.raises = raises
+
+    def iter_content(self, chunk_size=1):
+        for chunk in self.chunks:
+            self.served += 1
+            yield chunk
+        if self.raises is not None:
+            raise self.raises
+
+    def close(self):
+        self.closed = True
+
+
+class FakeGet:
+    def __init__(self, response=None, raises=None):
+        self.calls = []
+        self.response = response or FakeStream()
+        self.raises = raises
+
+    def __call__(self, url, **kwargs):
+        self.calls.append((url, kwargs))
+        if self.raises is not None:
+            raise self.raises
+        return self.response
+
+
+GOOD = lambda host: ["93.184.216.34"]  # noqa: E731
+
+
+def test_guarded_get_refuses_private_resolution():
+    get = FakeGet()
+    guarded = custom.guarded_get("https://api.example.com/v1", lambda host: ["10.0.0.5"], get=get)
+    with pytest.raises(ProviderError) as caught:
+        guarded("https://api.example.com/v1/models", headers={"Authorization": f"Bearer {SECRET}"})
+    assert str(caught.value) == PRIVATE_NOW and caught.value.retryable is False
+    assert get.calls == []
+
+
+@pytest.mark.parametrize("answer", [[], ["not-an-ip"], ["8.8.8.8", "169.254.169.254"], ["64:ff9b::a00:5"], ["::ffff:10.0.0.5"]])
+def test_guarded_get_refuses_every_address_the_post_refuses(answer):
+    get = FakeGet()
+    guarded = custom.guarded_get("https://api.example.com/v1", lambda host: answer, get=get)
+    with pytest.raises(ProviderError) as caught:
+        guarded("https://api.example.com/v1/models")
+    assert caught.value.retryable is False
+    assert get.calls == []
+
+
+def test_guarded_get_local_host_must_resolve_to_loopback():
+    get = FakeGet()
+    guarded = custom.guarded_get("http://localhost:11434/v1", lambda host: ["127.0.0.1", "10.0.0.1"], get=get)
+    with pytest.raises(ProviderError):
+        guarded("http://localhost:11434/v1/models")
+    assert get.calls == []
+    custom.guarded_get("http://localhost:11434/v1", lambda host: ["::1"], get=get)("http://localhost:11434/v1/models")
+    assert len(get.calls) == 1
+
+
+def test_guarded_get_refuses_the_resolver_text():
+    def broken(host):
+        raise OSError(f"no such host {SECRET}")
+
+    get = FakeGet()
+    with pytest.raises(ProviderError) as caught:
+        custom.guarded_get("https://api.example.com/v1", broken, get=get)("https://api.example.com/v1/models")
+    assert SECRET not in str(caught.value) and "no such host" not in str(caught.value)
+    assert get.calls == []
+
+
+@pytest.mark.parametrize("url", [
+    "https://evil.example.net/v1/models",
+    "https://api.example.com.evil.net/v1/models",
+    "http://api.example.com/v1/models",
+    "https://api.example.com@evil.net/v1/models",
+    "https://api.example.com:8443/v1/models",
+])
+def test_guarded_get_sends_only_to_its_own_host(url):
+    """The key travels with the request, so a URL for another host, scheme or port is refused before anything is sent."""
+    get = FakeGet()
+    guarded = custom.guarded_get("https://api.example.com/v1", GOOD, get=get)
+    with pytest.raises(ProviderError) as caught:
+        guarded(url, headers={"Authorization": f"Bearer {SECRET}"})
+    assert SECRET not in str(caught.value) and caught.value.retryable is False
+    assert get.calls == []
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_guarded_get_no_redirects(status):
+    stream = FakeStream(status_code=status, chunks=[b"location secret body"])
+    get = FakeGet(stream)
+    guarded = custom.guarded_get("https://api.example.com/v1", GOOD, get=get, label="Acme")
+    with pytest.raises(ProviderError) as caught:
+        guarded("https://api.example.com/v1/models", headers={"Authorization": "Bearer k"}, allow_redirects=True)
+    assert str(caught.value) == f"Acme {REDIRECT}" and caught.value.retryable is False
+    assert get.calls[0][1]["allow_redirects"] is False
+    assert stream.served == 0 and stream.closed
+
+
+def test_guarded_get_trust_env_false(monkeypatch):
+    """With no ``get`` given: the pinned session, no proxy, no netrc, dialling the checked address only."""
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid:3128")
+    monkeypatch.setenv("NETRC", "x")
+    seen = []
+    real = custom.pinned_session
+
+    def spy(addresses):
+        session = real(addresses)
+        seen.append((list(addresses), session.trust_env, dict(session.proxies)))
+        return session
+
+    dialled = []
+
+    def fake_connect(address, timeout, **kwargs):
+        dialled.append(address[0])
+        raise OSError("no real socket")
+
+    monkeypatch.setattr(custom, "pinned_session", spy)
+    monkeypatch.setattr(custom, "_connect", fake_connect)
+    guarded = custom.guarded_get("https://api.example.com/v1", GOOD)
+    with pytest.raises(ProviderError) as caught:
+        guarded("https://api.example.com/v1/models", proxies={"https": "http://proxy.invalid:1"}, auth=("u", "p"))
+    assert str(caught.value).endswith(UNREACHED) and "socket" not in str(caught.value)
+    assert seen == [(["93.184.216.34"], False, {})]
+    assert dialled == ["93.184.216.34"]
+
+
+def test_guarded_get_default_path_streams_and_never_follows(monkeypatch):
+    sent = {}
+
+    class Session:
+        trust_env = False
+        proxies = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            sent["closed"] = True
+
+        def get(self, url, **kwargs):
+            sent["url"], sent["kwargs"] = url, kwargs
+            return FakeStream(chunks=[b'{"data": []}'])
+
+    monkeypatch.setattr(custom, "pinned_session", lambda addresses: Session())
+    reply = custom.guarded_get("https://api.example.com/v1", GOOD)("https://api.example.com/v1/models", headers={"h": "v"})
+    assert reply.status_code == 200 and reply.body == b'{"data": []}'
+    assert sent["kwargs"]["stream"] is True and sent["kwargs"]["allow_redirects"] is False
+    assert sent["kwargs"]["timeout"] == custom.LIST_TIMEOUT == 15.0
+    assert sent["closed"]
+
+
+def test_guarded_get_reads_at_most_the_limit():
+    chunk = b"x" * 65536
+    stream = FakeStream(chunks=[chunk] * 1000)  # 64 MiB on offer
+    guarded = custom.guarded_get("https://api.example.com/v1", GOOD, get=FakeGet(stream))
+    with pytest.raises(ProviderError) as caught:
+        guarded("https://api.example.com/v1/models")
+    assert str(caught.value).endswith(TOO_LARGE) and caught.value.retryable is False
+    assert custom.LIST_BODY_MAX == 2_097_152
+    assert stream.served * len(chunk) <= custom.LIST_BODY_MAX + len(chunk)  # stopped; the rest was never read
+    assert stream.closed
+
+
+def test_guarded_get_body_exactly_at_the_limit_is_accepted():
+    stream = FakeStream(chunks=[b"x" * 1_048_576, b"y" * 1_048_576])
+    reply = custom.guarded_get("https://api.example.com/v1", GOOD, get=FakeGet(stream))("https://api.example.com/v1/models")
+    assert len(reply.body) == custom.LIST_BODY_MAX
+
+
+def test_guarded_get_timeout_is_enforced_and_clamped():
+    get = FakeGet()
+    guarded = custom.guarded_get("https://api.example.com/v1", GOOD, get=get)
+    guarded("https://api.example.com/v1/models")
+    guarded("https://api.example.com/v1/models", timeout=600)
+    guarded("https://api.example.com/v1/models", timeout=3)
+    assert [call[1]["timeout"] for call in get.calls] == [15.0, 15.0, 3]
+
+
+def test_guarded_get_a_slow_drip_hits_the_total_deadline(monkeypatch):
+    clock = iter([0.0, 1.0, 20.0, 40.0])
+    monkeypatch.setattr(custom.time, "monotonic", lambda: next(clock))
+    stream = FakeStream(chunks=[b"a", b"b", b"c"])
+    guarded = custom.guarded_get("https://api.example.com/v1", GOOD, get=FakeGet(stream))
+    with pytest.raises(ProviderError) as caught:
+        guarded("https://api.example.com/v1/models")
+    assert str(caught.value).endswith(TIMED_OUT) and caught.value.timed_out is True
+    assert stream.closed
+
+
+@pytest.mark.parametrize("raised, tail, timed_out", [
+    (requests.exceptions.ConnectTimeout(f"timeout {SECRET}"), TIMED_OUT, True),
+    (requests.exceptions.ReadTimeout(f"timeout {SECRET}"), TIMED_OUT, True),
+    (requests.exceptions.ConnectionError(f"https://api.example.com/v1/models?key={SECRET}"), UNREACHED, False),
+    (requests.exceptions.SSLError(f"cert for {SECRET}"), UNREACHED, False),
+    (OSError(SECRET), UNREACHED, False),
+    (ValueError(SECRET), UNREACHED, False),
+])
+def test_guarded_get_errors_are_fixed_texts(raised, tail, timed_out):
+    for get in (FakeGet(raises=raised), FakeGet(FakeStream(raises=raised))):
+        guarded = custom.guarded_get("https://api.example.com/v1", GOOD, get=get, label="Acme")
+        with pytest.raises(ProviderError) as caught:
+            guarded("https://api.example.com/v1/models", headers={"Authorization": f"Bearer {SECRET}"})
+        assert str(caught.value) == f"Acme {tail}"
+        assert caught.value.timed_out is timed_out and caught.value.retryable is False
+        assert SECRET not in str(caught.value) and caught.value.__cause__ is None and caught.value.__suppress_context__
+
+
+@pytest.mark.parametrize("status", [401, 403, 404, 429, 500, 503])
+def test_guarded_get_a_non_success_status_is_returned_with_no_body_read(status):
+    stream = FakeStream(status_code=status, chunks=[f"error says {SECRET}".encode()])
+    reply = custom.guarded_get("https://api.example.com/v1", GOOD, get=FakeGet(stream))("https://api.example.com/v1/models")
+    assert reply.status_code == status and reply.body == b""
+    assert stream.served == 0 and stream.closed
+
+
+def test_guarded_get_empty_label_gives_a_plain_text():
+    with pytest.raises(ProviderError) as caught:
+        custom.guarded_get("https://api.example.com/v1", GOOD, get=FakeGet(raises=OSError("x")))("https://api.example.com/v1/models")
+    assert str(caught.value) == UNREACHED
+
+
+def test_guarded_get_passes_the_headers_through_unchanged():
+    get = FakeGet()
+    custom.guarded_get("https://api.example.com/v1", GOOD, get=get)("https://api.example.com/v1/models", headers={"Authorization": "Bearer k"})
+    assert get.calls[0][0] == "https://api.example.com/v1/models"
+    assert get.calls[0][1]["headers"] == {"Authorization": "Bearer k"}
