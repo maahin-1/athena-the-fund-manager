@@ -16,7 +16,7 @@ from athena import connections, terminal_models
 from athena.agent import tools
 from athena.fallback import HealthRegistry
 from athena.llm import acks, catalogue, custom, models_lists, router, store
-from athena.llm.agent_client import RunResult
+from athena.llm.agent_client import RunResult, profile_digest
 from athena.llm.store import ModelSettings, Pick
 
 KEY = "sk-custom-1234567890abcdef"
@@ -834,3 +834,54 @@ def test_delete_with_an_unreadable_key_store_changes_nothing(world, capsys, monk
     reply, written = run(capsys, terminal_models.custom_delete, "id=ollama")
     assert reply["ok"] is False and reply.get("fault") == "store" and KEY not in written
     assert world["models"].read_bytes() == before
+
+
+# ---- what the view and a save start: no sign-in question, a short --version for a checked agent only ------------------------------------
+
+
+def recording(monkeypatch):
+    """Every coding agent is found; each start is recorded and answers 1.0.0."""
+    for module in (connections, router):
+        monkeypatch.setattr(module, "find_agent", lambda name, path=None: f"C:/bin/{name}.exe")
+    started = []
+
+    def runner(argv, stdin, cwd, env, timeout):
+        started.append((list(argv), timeout))
+        return RunResult(0, b"1.0.0\n", False)
+
+    monkeypatch.setattr(connections, "AGENT_RUNNER", runner)
+    return started
+
+
+def test_the_view_and_a_save_start_nothing_for_an_unchecked_agent(world, capsys, monkeypatch):
+    connect(world, openai=OPENAI_KEY)
+    started = recording(monkeypatch)
+    for name in acks.ACK_VERSIONS:
+        acks.record_ack(name, acks.ACK_VERSIONS[name], world["acks"])
+    assert run(capsys, terminal_models.models_picker)[0]["ok"] is True
+    assert run(capsys, terminal_models.picks_save, *words(chat=("openai", "gpt-5.4")))[0]["ok"] is True
+    assert started == []  # no login status, and no --version without a check on record
+
+
+def test_the_view_and_a_save_ask_a_checked_agent_its_version_once(world, capsys, monkeypatch):
+    started = recording(monkeypatch)
+    monkeypatch.setattr(connections, "check_passed", store.check_passed)
+    store.record_check("codex", "C:/bin/codex.exe", "1.0.0", world["checks"], profile=profile_digest("codex"))
+    acks.record_ack("codex", acks.ACK_VERSIONS["codex"], world["acks"])
+    store.save_settings(ModelSettings({"codex": True}, (), None, False), world["models"])
+    rows = routes(capsys)
+    assert rows["codex"]["state"] == "connected"
+    assert run(capsys, terminal_models.picks_save, *words(specialist=("codex", "default")))[0]["ok"] is True
+    assert [argv[-1] for argv, _ in started] == ["--version"]
+    assert started[0][1] <= 4.0
+
+
+def test_an_other_api_keeps_the_typed_ids_beside_its_detected_list(world, capsys):
+    save_custom(capsys, models=("llama3.1:8b", "qwen2.5:14b"))
+    assert routes(capsys)["custom:ollama"]["typed_ids"] == ["llama3.1:8b", "qwen2.5:14b"]
+    cache(world, "custom:ollama", ["mistral:7b"], scope=models_lists.scope_of("http://127.0.0.1:11434/v1"))
+    rows = routes(capsys)
+    row = rows["custom:ollama"]
+    assert [m["model"] for m in row["models"]] == ["mistral:7b"]
+    assert row["typed_ids"] == ["llama3.1:8b", "qwen2.5:14b"]  # what the person typed, for the Edit form
+    assert all("typed_ids" not in other for other in rows.values() if other["kind"] != "custom")

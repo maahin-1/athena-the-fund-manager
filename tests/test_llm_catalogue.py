@@ -157,12 +157,12 @@ def test_capped_list_keeps_its_total(tmp_path, monkeypatch):
     monkeypatch.setattr(models_lists, "LISTS_PATH", path)
     monkeypatch.setattr(models_lists, "SETTINGS_PATH", tmp_path / "models.json")
     kept = [{"id": f"vendor/m{i}", "group": "chat"} for i in range(models_lists.LIST_IDS_MAX)]
-    monkeypatch.setattr(models_lists, "_detect", lambda route, connections: ("detected", "", kept, 612))
+    monkeypatch.setattr(models_lists, "_detect", lambda *args: ("detected", "", kept, 612))
     models_lists.refresh(["openrouter"])
     rows, block = models_for("openrouter", models_lists.load_lists(path)["openrouter"])
     assert (len(rows), block["shown"], block["total"]) == (500, 500, 612)
 
-    monkeypatch.setattr(models_lists, "_detect", lambda route, connections: ("failed", "", [], 0))
+    monkeypatch.setattr(models_lists, "_detect", lambda *args: ("failed", "", [], 0))
     models_lists.refresh(["openrouter"])  # an empty answer is a failure: the old list and its total stay
     block = models_for("openrouter", models_lists.load_lists(path)["openrouter"])[1]
     assert (block["shown"], block["total"]) == (500, 612) and block["error"] == models_lists.NOT_A_LIST

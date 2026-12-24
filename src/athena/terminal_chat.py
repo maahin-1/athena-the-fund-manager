@@ -168,6 +168,18 @@ def _tool(name: str) -> dict:
         return tools.call(name, {})
 
 
+def _picked_contained(agents: Sequence[dict]) -> bool:
+    """Whether a contained agent that is picked for a role can be used: switched on, its warning accepted and its check
+    passed. ``agents`` are the rows of ``models_status``; a contained agent is never "chosen", only picked."""
+    settings = store.load_settings(MODELS_PATH)
+    picked = {pick.route for pick in settings.picks.values()} if settings is not None else set()
+    return any(
+        a.get("name") in picked and a["name"] in AGENTS and AGENTS[a["name"]].contained and a.get("enabled")
+        and a.get("check") == "checked" and acks.ack_ok(a["name"], ACKS_PATH)
+        for a in agents
+    )
+
+
 def setup_status(argv: Sequence[str]) -> int:
     """Whether a model is ready, which broker is configured and the trading mode. No broker login is made."""
     models = _tool("models_status")
@@ -182,4 +194,5 @@ def setup_status(argv: Sequence[str]) -> int:
         configured = brokers["data"].get("configured_broker")
         broker = configured if isinstance(configured, str) and configured else None
         mode = str(brokers["data"].get("mode", "unknown"))
-    return _print(ok({"model_ready": keyed or agent, "broker": broker, "mode": mode}))
+    ready = keyed or agent or _picked_contained(data.get("agents", []))
+    return _print(ok({"model_ready": ready, "broker": broker, "mode": mode}))

@@ -1123,3 +1123,135 @@ def test_guarded_get_a_dripping_tls_handshake_is_cut_at_the_deadline(loopback):
     assert str(caught.value) == TIMED_OUT and caught.value.timed_out is True
     assert 0.9 <= time.monotonic() - started < 2.0
     assert not _timers()
+
+
+# ---- guarded_post: the reply is streamed, capped on its decoded bytes and held to a total deadline ----
+
+import gzip  # noqa: E402
+
+from athena.llm.client import OpenAICompatibleClient  # noqa: E402
+
+LOCAL = lambda host: ["127.0.0.1"]  # noqa: E731
+REPLY = b'{"choices": [{"message": {"content": "hello"}}], "usage": {"prompt_tokens": 3, "completion_tokens": 1}}'
+
+
+def _answer(body, status=b"200 OK", extra=b""):
+    return lambda conn, srv: srv.send(conn, b"HTTP/1.1 " + status + b"\r\nConnection: close\r\n" + extra
+                                      + f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+
+
+def _endless(conn, server):
+    server.send(conn, b"HTTP/1.1 200 OK\r\nContent-Length: 1000000000\r\n\r\n")
+    chunk = b"z" * 65536
+    for _ in range(1024):  # 64 MiB on offer, far more than the cap
+        server.send(conn, chunk)
+
+
+def _drip_until_closed(conn, server):
+    """A body that ends only when the connection does: a cut-off answer would look complete."""
+    server.send(conn, b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + REPLY)
+    for _ in range(30):
+        if server.stop.is_set():
+            return
+        server.send(conn, b" ")
+        time.sleep(0.2)
+
+
+def _post(server, **kwargs):
+    send = guarded_post(server.base, resolver=LOCAL, label="Acme", **kwargs)
+    return send(server.base + "/chat/completions", json={}, headers={}, timeout=5)
+
+
+def test_post_limits_are_written_down():
+    assert (custom.POST_BODY_MAX, custom.POST_ERROR_MAX, custom.POST_DEADLINE) == (4_194_304, 65_536, 120.0)
+
+
+def test_guarded_post_refuses_an_endless_body(loopback):
+    server = loopback(_endless)
+    started = time.monotonic()
+    with pytest.raises(ProviderError) as caught:
+        _post(server)
+    assert str(caught.value) == "Acme the reply was too large" and caught.value.retryable is False
+    assert time.monotonic() - started < 5
+    time.sleep(0.3)
+    assert server.sent < 32 * 1024 * 1024, server.sent  # the 64 MiB were not pulled
+    assert not _timers()
+
+
+def test_guarded_post_counts_the_decoded_bytes(loopback):
+    body = gzip.compress(b" " * (custom.POST_BODY_MAX + 1))
+    assert len(body) < 100_000  # small on the wire
+    server = loopback(_answer(body, extra=b"Content-Encoding: gzip\r\n"))
+    with pytest.raises(ProviderError) as caught:
+        _post(server)
+    assert str(caught.value) == "Acme the reply was too large"
+
+
+def test_guarded_post_accepts_a_body_exactly_at_the_limit(loopback):
+    server = loopback(_answer(b"x" * custom.POST_BODY_MAX))
+    assert len(_post(server).content) == custom.POST_BODY_MAX
+
+
+def test_guarded_post_keeps_only_the_head_of_an_error_body(loopback):
+    body = b'{"error": "insufficient_quota"}' + b" " * (custom.POST_BODY_MAX * 2)
+    server = loopback(_answer(body, status=b"429 Too Many Requests"))
+    response = _post(server)
+    assert response.status_code == 429 and len(response.content) == custom.POST_ERROR_MAX
+    assert "insufficient_quota" in response.text
+
+
+@pytest.mark.parametrize("behave", [_drip_headers_finite, _drip_body_finite, _drip_until_closed],
+                         ids=["header-phase", "body-phase", "close-delimited"])
+def test_guarded_post_a_slow_drip_is_cut_at_the_total_deadline(loopback, behave):
+    """One byte every 0.2 s never trips a 5 s read timeout. A cut answer is never handed back as a reply."""
+    server = loopback(behave)
+    started = time.monotonic()
+    with pytest.raises(ProviderError) as caught:
+        _post(server, deadline=1.0)
+    took = time.monotonic() - started
+    assert str(caught.value) == f"Acme {TIMED_OUT}" and caught.value.timed_out is True and caught.value.retryable is True
+    assert 0.9 <= took < 2.0, took
+    assert not _timers()
+
+
+def test_guarded_post_total_deadline_is_the_default_one_or_the_callers_longer_timeout(loopback, monkeypatch):
+    monkeypatch.setattr(custom, "POST_DEADLINE", 1.0)
+    server = loopback(_drip_body_finite)
+    for timeout, low, high in ((0.5, 0.9, 2.0), (2.0, 1.9, 3.0)):
+        send = guarded_post(server.base, resolver=LOCAL, label="Acme")
+        started = time.monotonic()
+        with pytest.raises(ProviderError):
+            send(server.base + "/chat/completions", json={}, timeout=timeout)
+        assert low <= time.monotonic() - started < high
+
+
+def test_guarded_get_a_close_delimited_body_cut_at_the_deadline_is_not_an_answer(loopback):
+    server = loopback(_drip_until_closed)
+    guarded = custom.guarded_get(server.base, LOCAL, deadline=1.0, read_timeout=30.0)
+    with pytest.raises(ProviderError) as caught:
+        guarded(server.base + "/models")
+    assert str(caught.value) == TIMED_OUT
+
+
+def test_the_client_reads_a_guarded_reply_as_before(loopback):
+    server = loopback(_answer(REPLY, extra=b"Content-Type: application/json\r\n"))
+    client = OpenAICompatibleClient("custom:acme", "m", server.base, "k", post=guarded_post(server.base, resolver=LOCAL))
+    assert client.complete("s", "u") == "hello"
+    assert client.last_usage == {"prompt_tokens": 3, "completion_tokens": 1}
+    assert client.last_attempts[0]["outcome"] == "ok"
+
+
+def test_the_client_reads_the_status_and_text_of_a_guarded_error(loopback):
+    server = loopback(_answer(b"no such model", status=b"404 Not Found"))
+    client = OpenAICompatibleClient("custom:acme", "m", server.base, "k", post=guarded_post(server.base, resolver=LOCAL))
+    with pytest.raises(ProviderError) as caught:
+        client.complete("s", "u")
+    assert caught.value.status == 404 and "no such model" in str(caught.value) and caught.value.retryable is False
+
+
+def test_an_injected_streaming_post_is_capped_too():
+    stream = FakeStream(chunks=[b"x" * 65536] * 1000)
+    send = guarded_post("https://api.example.com/v1", resolver=GOOD, post=FakeGet(stream), label="Acme")
+    with pytest.raises(ProviderError) as caught:
+        send("https://api.example.com/v1/chat/completions", json={})
+    assert str(caught.value) == "Acme the reply was too large" and stream.closed

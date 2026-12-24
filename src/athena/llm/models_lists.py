@@ -8,8 +8,10 @@ ids, groups, times and fixed texts.
 ``refresh`` is the only code here that reaches out, and it does so through four seams the tests replace: ``GET`` (the
 HTTP lists, only when replaced), ``RESOLVER`` (the host lookup; every HTTP list is fetched through
 ``custom.guarded_get``), ``RUNNER`` (``codex debug models``) and ``find_agent``. A key goes to its own route's fixed URL
-and nowhere else; the OpenRouter list is public and is fetched with no key. No agent's own folder (``~/.codex``,
-``~/.claude``, ``~/.gemini``) is ever opened: the Codex list is Codex's own standard output."""
+and nowhere else; the OpenRouter list is public and is fetched with no key. A provider that is switched off is not sent
+its key, and ``codex debug models`` (which refreshes over the network under the person's login) runs only while Codex is
+switched on and its warning is acknowledged; otherwise only the offline ``--bundled`` list is read. No agent's own folder
+(``~/.codex``, ``~/.claude``, ``~/.gemini``) is ever opened: the Codex list is Codex's own standard output."""
 from __future__ import annotations
 
 import hashlib
@@ -23,7 +25,7 @@ from typing import Any
 
 import requests
 
-from athena.llm import custom
+from athena.llm import acks, custom
 from athena.llm.agent_client import MODEL_ID, find_agent, launch_argv, reduced_environment, run_process
 from athena.llm.envfile import DEFAULT_ENV_FILE as SETTINGS_FILE
 from athena.llm.envfile import PROJECT_ROOT
@@ -43,6 +45,7 @@ LIST_TIMEOUT = 15.0
 CODEX_LIST_TIMEOUT = 30.0
 LIST_IDS_MAX = 500
 STALE_SECONDS = 86_400
+ERROR_STALE_SECONDS = 3_600  # a list whose last fetch failed is asked for again sooner
 
 NOT_A_LIST = "the answer was not a model list"  # the fixed reason for a body of a shape not known
 SOURCES = ("detected", "bundled", "failed")
@@ -200,7 +203,8 @@ def usable(lists: Mapping[str, Mapping[str, Any]], route: str, scope: str = "") 
 
 
 def stale(record: Mapping[str, Any] | None, now: float) -> bool:
-    """True when there is no record, its time cannot be read, or it is more than ``STALE_SECONDS`` before ``now``."""
+    """True when there is no record, its time cannot be read, or it is more than ``STALE_SECONDS`` before ``now``
+    (``ERROR_STALE_SECONDS`` for a record whose last fetch failed)."""
     if record is None:
         return True
     at = record.get("at")
@@ -212,7 +216,7 @@ def stale(record: Mapping[str, Any] | None, now: float) -> bool:
         return True
     if stamp.tzinfo is None:
         stamp = stamp.replace(tzinfo=timezone.utc)
-    return now - stamp.timestamp() > STALE_SECONDS
+    return now - stamp.timestamp() > (ERROR_STALE_SECONDS if record.get("error") else STALE_SECONDS)
 
 
 def now_iso(now: float | None = None) -> str:
@@ -225,6 +229,7 @@ def now_iso(now: float | None = None) -> str:
 GET: Callable[..., Any] = requests.get  # left as is, the guard's pinned session does the request; tests replace it
 RUNNER = run_process  # starts ``codex debug models``; tests replace it
 RESOLVER = custom.default_resolver  # the host lookup before any list is fetched; tests replace it
+ACKS_PATH = acks.ACKS_PATH  # the stored acknowledgements of the contained agents; tests replace it
 ENVIRON: Mapping[str, str] | None = None  # the process environment a provider key is looked up in; None is os.environ
 _REAL_GET = requests.get  # an injected GET is used unpinned, so only a replaced one is passed on to the guard
 
@@ -246,6 +251,7 @@ ERR_UNRESOLVED = custom._MSG_UNRESOLVED
 ERR_OTHER_HOST = "the address is not this route's own; nothing was sent"
 SKIP_NO_KEY = "no key is set"
 SKIP_NOT_SET_UP = "this connection is not set up"
+SKIP_OFF = "it is switched off"
 SKIP_NOT_FOUND = "the codex command was not found"
 SKIP_UNDETECTABLE = "this agent has no command that lists its models"
 
@@ -335,15 +341,15 @@ def _codex_run(path: str, extra: tuple[str, ...], scratch: str, env: dict[str, s
     return out
 
 
-def _fetch_codex(path: str) -> bytes:
-    """The standard output of ``codex debug models``, else of ``codex debug models --bundled`` (offline; its
-    ``bundled`` attribute is then True). Fixed argv, no prompt, the reduced environment (no API key; ``CODEX_HOME`` is
-    passed on so Codex finds its own login) and an empty scratch directory. Codex's own folder is never opened. Raises
-    ``_ListError`` with the fixed text of the first failure when neither works."""
+def _fetch_codex(path: str, online: bool) -> bytes:
+    """With ``online``, the standard output of ``codex debug models``, else of ``codex debug models --bundled``; without
+    it only the latter, which is offline (its ``bundled`` attribute is then True). Fixed argv, no prompt, the reduced
+    environment (no API key; ``CODEX_HOME`` is passed on so Codex finds its own login) and an empty scratch directory.
+    Codex's own folder is never opened. Raises ``_ListError`` with the fixed text of the first failure when none works."""
     env = reduced_environment()
     first: _ListError | None = None
     with tempfile.TemporaryDirectory(prefix="athena-agent-", ignore_cleanup_errors=True) as scratch:
-        for extra in ((), ("--bundled",)):
+        for extra in ((), ("--bundled",)) if online else (("--bundled",),):
             try:
                 out = _Stdout(_codex_run(path, extra, scratch, env))
             except _ListError as error:
@@ -366,11 +372,15 @@ def _skipped(why: str) -> dict[str, Any]:
     return {"source": "skipped", "shown": 0, "total": 0, "error": why}
 
 
-def _detect(route: str, connections: Mapping[str, custom.CustomConnection]) -> tuple[str, str, list[dict[str, str]], int] | dict[str, Any]:
-    """``(source, scope, models, total)`` of one route, or a skip result when it cannot be tried. Raises ``_ListError``."""
+def _detect(route: str, connections: Mapping[str, custom.CustomConnection],
+            enabled: Mapping[str, bool]) -> tuple[str, str, list[dict[str, str]], int] | dict[str, Any]:
+    """``(source, scope, models, total)`` of one route, or a skip result when it cannot be tried. Raises ``_ListError``.
+    ``enabled`` is the settings' switches: a provider it does not name is on, a coding agent only when it is True."""
     if route in FIXED_URLS:
         key = ""
         if route != "openrouter":
+            if not enabled.get(route, True):
+                return _skipped(SKIP_OFF)
             key = _provider_key(route)
             if not key:
                 return _skipped(SKIP_NO_KEY)
@@ -386,16 +396,17 @@ def _detect(route: str, connections: Mapping[str, custom.CustomConnection]) -> t
         path = find_agent("codex")
         if path is None:
             return _skipped(SKIP_NOT_FOUND)
-        out = _fetch_codex(path)
+        out = _fetch_codex(path, enabled.get("codex") is True and acks.ack_ok("codex", ACKS_PATH))
         models, total = parse_codex_catalogue(out)
         return ("bundled" if getattr(out, "bundled", False) else "detected"), "", models, total
     return _skipped(SKIP_UNDETECTABLE)
 
 
-def _refresh_route(route: str, at: str, connections: Mapping[str, custom.CustomConnection]) -> dict[str, Any]:
+def _refresh_route(route: str, at: str, connections: Mapping[str, custom.CustomConnection],
+                   enabled: Mapping[str, bool]) -> dict[str, Any]:
     scope = ""
     try:
-        found = _detect(route, connections)
+        found = _detect(route, connections, enabled)
         if isinstance(found, dict):
             return found
         source, scope, models, total = found
@@ -443,4 +454,5 @@ def refresh(routes: Sequence[str] | None = None, *, now: float | None = None) ->
     if routes is None:
         wanted = ["openrouter", "openai", "nvidia", *(f"custom:{conn_id}" for conn_id in connections), "codex"]
     at = now_iso(now)
-    return {route: _refresh_route(route, at, connections) for route in wanted}
+    enabled = settings.enabled if settings is not None else {}
+    return {route: _refresh_route(route, at, connections, enabled) for route in wanted}

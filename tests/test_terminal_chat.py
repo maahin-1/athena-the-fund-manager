@@ -299,3 +299,26 @@ def test_the_helper_lists_the_chat_operations():
         assert name in ops and ops[name].__name__ == name
     reply = terminal_helper.handle(ops, {"id": 1, "op": "chat_settings_set", "args": ["broker_tools=maybe"]})
     assert reply["ok"] is True and json.loads(reply["out"])["ok"] is False
+
+
+@pytest.mark.parametrize("name", ["codex", "gemini-cli"])
+def test_setup_status_counts_a_working_contained_pick(capsys, monkeypatch, tmp_path, name):
+    broker = {"ok": True, "data": {"mode": "paper", "configured_broker": "angel"}}
+    agent = {"name": name, "chosen": False, "enabled": True, "check": "checked"}
+    picked = store.ModelSettings({name: True}, (), None, False, picks={"specialist": store.Pick(name, "default", True)})
+
+    def ready(row):
+        status_with(monkeypatch, models(agents=[row]), broker)
+        return run(terminal_chat.setup_status, capsys=capsys)["data"]["model_ready"]
+
+    assert ready(agent) is False  # no settings file: nothing is picked
+    store.save_settings(picked, tmp_path / "models.json")
+    assert ready(agent) is False  # its warning is not accepted
+    acks.record_ack(name, acks.ACK_VERSIONS[name], tmp_path / "agent_acks.json")
+    assert ready(agent) is True
+    assert ready({**agent, "enabled": False}) is False
+    assert ready({**agent, "check": "not checked"}) is False
+    other = "gemini-cli" if name == "codex" else "codex"
+    assert ready({**agent, "name": other}) is False  # checked, but not the one picked
+    store.save_settings(store.ModelSettings({name: True}, (), None, False), tmp_path / "models.json")
+    assert ready(agent) is False  # switched on and checked, but picked for nothing
