@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from athena.llm import acks, store
+from athena.llm.agent_client import profile_digest
 
 
 @pytest.fixture
@@ -197,7 +198,7 @@ def _everything_on(ops):
     """Both contained agents acknowledged, checked, switched on and picked."""
     for name in ("codex", "gemini-cli"):
         acks.record_ack(name, acks.ACK_VERSIONS[name], ops["acks"])
-        store.record_check(name, f"C:/bin/{name}.exe", "1.0.0", ops["checks"])
+        store.record_check(name, f"C:/bin/{name}.exe", "1.0.0", ops["checks"], profile=profile_digest(name))
     picks = {"specialist": store.Pick("codex", "default", True), "judge": store.Pick("gemini-cli", "default", True),
              "chat": store.Pick("codex", "default", False)}
     store.save_settings(store.ModelSettings({"codex": True, "gemini-cli": True, "openai": False}, ("openai",), "codex", True, picks=picks), ops["models"])
