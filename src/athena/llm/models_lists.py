@@ -132,8 +132,12 @@ def _clean_record(value: object) -> dict[str, Any] | None:
     at, source, scope, error = value.get("at"), value.get("source"), value.get("scope", ""), value.get("error")
     if not (isinstance(at, str) and source in SOURCES and isinstance(scope, str) and (error is None or isinstance(error, str))):
         return None
-    return {"at": at, "source": source, "scope": scope, "error": None if error is None else error[:_ERROR_MAX],
-            "models": _clean_models(value.get("models", []))}
+    record = {"at": at, "source": source, "scope": scope, "error": None if error is None else error[:_ERROR_MAX],
+              "models": _clean_models(value.get("models", []))}
+    total = value.get("total")  # kept only for a capped list: "showing 500 of N"
+    if type(total) is int and total > len(record["models"]):
+        record["total"] = total
+    return record
 
 
 def _known_route(route: object) -> bool:
@@ -440,7 +444,7 @@ def _refresh_route(route: str, at: str, connections: Mapping[str, custom.CustomC
         conn = connections.get(route[len("custom:"):])
         scope = scope_of(conn.base_url) if conn is not None else scope
     try:
-        save_list(route, {"at": at, "source": source, "scope": scope, "error": error, "models": models}, LISTS_PATH)
+        save_list(route, {"at": at, "source": source, "scope": scope, "error": error, "models": models, "total": total}, LISTS_PATH)
     except (OSError, ValueError):
         return {"source": "failed", "shown": 0, "total": 0, "error": ERR_NOT_SAVED}
     if source == "failed":  # the older list stays; say how many of it are shown

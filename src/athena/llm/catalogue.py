@@ -15,13 +15,16 @@ Which codex slugs a given ChatGPT plan allows is not known; detection and the er
 here; ``entry_view`` takes them from ``families.describe``."""
 from __future__ import annotations
 
+import time
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
+from athena.llm import models_lists
 from athena.llm.agent_client import AGENTS
 from athena.llm.families import describe
 
-Cost = Literal["free", "paid", "subscription", "local", "unknown"]
+Cost =Literal["free", "paid", "subscription", "local", "unknown"]
 
 
 @dataclass(frozen=True)
@@ -106,3 +109,40 @@ def cost_of(route: str, model: str) -> Cost:
     if route in AGENTS:
         return "subscription"
     return next((e.cost for e in entries_for(route) if e.model == model), "unknown")
+
+
+def _detectable(route: str) -> bool:
+    """Whether the route can list its models without a model call (design 9.1)."""
+    return route in models_lists.FIXED_URLS or route == "codex" or route.startswith("custom:")
+
+
+def models_for(route: str, detected: Mapping[str, Any] | None) -> tuple[list[dict[str, str]], dict[str, Any]]:
+    """The model rows of a route and its ``list`` block (design 9.6).
+
+    ``detected`` is the route's cache record (``models_lists.usable``), or None. Its models replace the catalogue's when
+    it has any; a matching id keeps the catalogue label, another id is its own label. A detected list never holds the
+    catalogue's ``default`` (no model named), so that row stays, first. Otherwise the rows are the catalogue's: none for
+    an other API, whose typed ids the caller shows. ``shown`` and ``total`` count the listed models, not that ``default``.
+    """
+    record = detected if _detectable(route) else None
+    listed = record["models"] if record is not None else []
+    labels = {e.model: e.label for e in entries_for(route)}
+
+    def row(model: str, source: str, group: str) -> dict[str, str]:
+        entry = CatalogueEntry(model, labels.get(model, model), cost_of(route, model))
+        return {**entry_view(route, entry), "source": source, "group": group}
+
+    if listed:
+        source = "bundled" if record["source"] == "bundled" else "detected"
+        rows = [row(m["id"], source, m["group"]) for m in listed]
+        if "default" in labels and all(m["id"] != "default" for m in listed):
+            rows.insert(0, row("default", "built-in", "chat"))
+        shown, total = len(listed), record.get("total", len(listed))
+    else:
+        source = "built-in"
+        rows = [row(model, source, "chat") for model in labels]
+        shown = total = len(rows)
+    block = {"source": source, "at": None if record is None else record["at"],
+             "stale": _detectable(route) and models_lists.stale(record, time.time()),
+             "error": None if record is None else record["error"], "shown": shown, "total": total}
+    return rows, block
