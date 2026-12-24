@@ -65,10 +65,15 @@ pub fn open_key(given: Option<OsString>) -> Result<(LaunchToken, bool), &'static
     }
 }
 
+/// The launch link: the one address that gives a browser the page.
+pub fn launch_link(port: u16, key: &LaunchToken) -> String {
+    format!("http://127.0.0.1:{port}/?k={}", key.as_str())
+}
+
 /// What the start says about opening the page. The key is in it only when this run made it: a handed-in one stays out of whatever file the output goes to.
 pub fn open_line(port: u16, key: &LaunchToken, generated: bool) -> String {
     if generated {
-        format!("open it with this link (it works while this run lasts): http://127.0.0.1:{port}/?k={}", key.as_str())
+        format!("open it with this link (it works while this run lasts): {}", launch_link(port, key))
     } else {
         "open it with the launcher's link".to_string()
     }

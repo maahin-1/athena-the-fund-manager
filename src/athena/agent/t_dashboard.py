@@ -6,8 +6,9 @@ that process, and only while it still is the terminal: a pid file left behind by
 run can name a process id that something else now uses.
 
 The page is given only to a browser that opened the launch link, so each start makes a new open
-key, hands it to the terminal in its environment and returns the link. The key is kept nowhere:
-not in the pid file and not in the logs.
+key, hands it to the terminal in its environment and has the terminal open the link itself
+(``--open``), once it holds the port. Neither the key nor the link is in the answer (an agent
+reads it), in the pid file or in the logs.
 """
 from __future__ import annotations
 
@@ -149,7 +150,7 @@ def dashboard_start(root: Path, fake: bool, port: int, jobs: bool = False) -> di
     Without ``jobs`` the terminal is started with ``--no-jobs``: its supervisor of background data jobs
     uses the network and some jobs call a model, so it runs only when it is asked for.
 
-    ``url`` in the answer is the link that opens the page; it works for as long as that terminal runs.
+    The terminal opens the page in the default browser; the answer says so and carries no link.
     """
     if t_status._probe_dashboard(port):
         return ok({"already_running": True, "note": "open it with the link it was started with; for a new link, stop it where it was started and start it again"})
@@ -170,7 +171,7 @@ def dashboard_start(root: Path, fake: bool, port: int, jobs: bool = False) -> di
         return fail(f"the terminal is not built: {binary.relative_to(root).as_posix()} is missing", BUILD_HINT)
     stamp = datetime.now(timezone.utc)
     name = stamp.strftime("%Y%m%d-%H%M%S")
-    command = [str(binary), "--port", str(port), "--web-dir", WEB_DIR]
+    command = [str(binary), "--port", str(port), "--web-dir", WEB_DIR, "--open"]  # --open: the terminal opens the page, once it has the port
     if not jobs:
         command.append("--no-jobs")  # the terminal's own flag: no background data jobs
     if fake:
@@ -188,7 +189,7 @@ def dashboard_start(root: Path, fake: bool, port: int, jobs: bool = False) -> di
         except (OSError, subprocess.SubprocessError):
             pass
         raise
-    return ok({**doc, "url": f"http://127.0.0.1:{port}/?k={key}"})
+    return ok({**doc, "note": "the page was opened in the default browser; for a new link, stop the dashboard and start it again"})
 
 
 def dashboard_stop(root: Path) -> dict:

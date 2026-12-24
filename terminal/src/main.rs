@@ -1,5 +1,6 @@
 mod analyse_worker;
 mod bounded;
+mod browser;
 mod process;
 mod analysis;
 mod angel;
@@ -63,9 +64,10 @@ struct Args {
     derivs_store: PathBuf,
     derivs_offline: bool,
     no_jobs: bool,
+    open: bool,
 }
 
-fn args() -> Args {
+fn args(given: impl Iterator<Item = String>) -> Args {
     let mut out = Args {
         settings_file: PathBuf::from(".env"),
         check_login: false,
@@ -83,8 +85,9 @@ fn args() -> Args {
         derivs_store: PathBuf::from(".athena/derivs.duckdb"),
         derivs_offline: false,
         no_jobs: false,
+        open: false,
     };
-    let mut it = std::env::args().skip(1);
+    let mut it = given;
     while let Some(a) = it.next() {
         match a.as_str() {
             "--env-file" => {
@@ -132,6 +135,7 @@ fn args() -> Args {
             }
             "--derivs-offline" => out.derivs_offline = true,
             "--no-jobs" => out.no_jobs = true,
+            "--open" => out.open = true,
             "--derivs-store" => {
                 if let Some(v) = it.next() {
                     out.derivs_store = PathBuf::from(v);
@@ -204,7 +208,7 @@ fn main() {
 }
 
 async fn run(given_open_key: Option<std::ffi::OsString>) {
-    let args = args();
+    let args = args(std::env::args().skip(1));
     if args.check_login {
         let settings = match config::read(&args.settings_file) {
             Ok(s) => s,
@@ -355,6 +359,10 @@ async fn run(given_open_key: Option<std::ffi::OsString>) {
     let state = AppState { hub, status, port, web_dir: args.web_dir, bars, layouts, verdicts, analyse, work, fundamentals, flow_board, chart_explain, sentiment, ipo, forensic, indices: index_store, lists, search, fund_fetch, pyind, derivs, deriv_quotes, live_derivs: !args.fake_feed, portfolio, models, chat, models_check, models_refresh, token, open_key: open_key.clone() };
     println!("athena-terminal on http://127.0.0.1:{port}{}", if args.fake_feed { " (fake feed)" } else { "" });
     println!("{}", launch_token::open_line(port, &open_key, open_key_is_new));
+    // only now: the port is bound (a program that already had it was never sent the link), and a request that arrives before `serve` starts waits in the listener's queue
+    if let Some(problem) = browser::open_if_asked(args.open, port, &open_key, browser::start) {
+        println!("{problem}");
+    }
     let stop = shutdown.clone();
     let result = axum::serve(listener, router(state))
         .with_graceful_shutdown(async move {
@@ -368,4 +376,21 @@ async fn run(given_open_key: Option<std::ffi::OsString>) {
     // the pools are ended explicitly: each child is asked to end, then forced, and what could not be confirmed gone is said (and stays in the journal where there is one)
     let report = work_for_shutdown.shutdown_all().await;
     println!("work pools ended: {} children ended, {} not confirmed gone", report.ended, report.unconfirmed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parsed(given: &[&str]) -> Args {
+        args(given.iter().map(|a| a.to_string()))
+    }
+
+    #[test]
+    fn a_browser_is_opened_only_with_the_open_flag() {
+        assert!(!parsed(&[]).open);
+        assert!(!parsed(&["--port", "8701", "--fake-feed", "--no-jobs"]).open);
+        let asked = parsed(&["--port", "8701", "--open", "--fake-feed"]);
+        assert!(asked.open && asked.fake_feed && asked.port == 8701);
+    }
 }

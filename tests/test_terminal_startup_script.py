@@ -7,7 +7,6 @@ started, no network or credential is touched. Skipped off Windows or without Win
 from __future__ import annotations
 
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -31,9 +30,8 @@ public static class Stub { public static int Main(string[] args) {
 HARNESS = r"""
 param([string]$Script, [string]$Log)
 # The browser: shadow Start-Process so no window opens (a function in the calling scope wins over the cmdlet).
-function Start-Process { param([string]$FilePath) Add-Content -Path $Log -Value "browser $FilePath"; Add-Content -Path $Log -Value "browser-env $env:ATHENA_OPEN_KEY" }
+function Start-Process { param([string]$FilePath) Add-Content -Path $Log -Value "browser $FilePath" }
 & $Script -Fake -Port 8799
-Add-Content -Path $Log -Value "after $env:ATHENA_OPEN_KEY"
 """
 
 
@@ -83,12 +81,12 @@ def stubs(tmp_path: Path, *, npm_exit: int = 0, cargo_exit: int = 0, makes_dist:
     return folder
 
 
-def run(tmp_path: Path, root: Path, bin_dir: Path, session_key: str = "") -> tuple[int, list[str], str]:
+def run(tmp_path: Path, root: Path, bin_dir: Path) -> tuple[int, list[str], str]:
     log = tmp_path / "log.txt"
     log.write_text("", encoding="utf-8")
     harness = tmp_path / "harness.ps1"
     harness.write_text(HARNESS, encoding="utf-8")
-    env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "STUB_LOG": str(log), "ATHENA_OPEN_KEY": session_key}  # empty is the same as not set
+    env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "STUB_LOG": str(log), "ATHENA_OPEN_KEY": ""}  # none inherited: empty is the same as not set
     done = subprocess.run(
         [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(harness), "-Script", str(root / "scripts" / "terminal.ps1"), "-Log", str(log)],
         capture_output=True, text=True, timeout=120, env=env, cwd=tmp_path,
@@ -135,12 +133,10 @@ def test_successful_builds_reach_the_launch_exactly_once(tmp_path, stub_exe):
     root = project(tmp_path, stub_exe, dist=False)
     code, lines, text = run(tmp_path, root, stubs(tmp_path))
     assert code == 0, text
-    started = launches(lines)
-    assert [s.split()[0] for s in started] == ["browser", "launch"]  # one browser open, one terminal start, in that order
-    assert re.fullmatch(r"browser http://127\.0\.0\.1:8799/\?k=[0-9a-f]{64}", started[0]), started[0]
-    assert "--port 8799" in started[1] and "--fake-feed" in started[1] and "--web-dir" in started[1]
+    (started,) = launches(lines)  # one terminal start, and the script opens nothing itself
+    assert "--port 8799" in started and "--fake-feed" in started and "--web-dir" in started
     order = [line.split()[0] for line in lines]
-    assert order.index("npm") < order.index("cargo") < order.index("browser") < order.index("launch")
+    assert order.index("npm") < order.index("cargo") < order.index("launch")
 
 
 def test_an_up_to_date_build_is_not_repeated_but_the_native_build_still_runs_and_is_checked(tmp_path, stub_exe):
@@ -170,24 +166,15 @@ def test_a_changed_package_or_config_file_makes_the_web_build_stale(tmp_path, st
     assert any(line.startswith("npm run build") for line in lines), f"{touched} changed but the web build was not redone"
 
 
-def test_the_server_and_the_browser_link_carry_the_same_new_key_and_nothing_else_keeps_it(tmp_path, stub_exe):
+def test_the_link_is_left_to_the_terminal_which_opens_it_only_once_it_has_the_port(tmp_path, stub_exe):
+    """A link opened by the script, before the server holds the port, would hand the key to whatever already held it."""
     root = project(tmp_path, stub_exe, dist=False)
     code, lines, text = run(tmp_path, root, stubs(tmp_path))
     assert code == 0, text
-    key = said(lines, "server-key")
-    assert re.fullmatch(r"[0-9a-f]{64}", key), lines
-    assert said(lines, "browser") == f"http://127.0.0.1:8799/?k={key}"
-    assert key not in said(lines, "launch")  # in the server's environment, not on its command line
-    assert said(lines, "browser-env") == ""  # the browser is started before the key is put in the environment
-    assert said(lines, "after") == ""  # the PowerShell session is left as it was
-    assert f"http://127.0.0.1:8799/?k={key}" in "".join(text.split())  # shown in the console (however it wraps), to open the page again while this run lasts
-    holding = [path for path in root.rglob("*") if path.is_file() and path.suffix != ".exe" and key.encode() in path.read_bytes()]
-    assert holding == []  # the script writes the key to no file
-    code, again, text = run(tmp_path, root, stubs(tmp_path, name="bin2"), session_key="f" * 64)
-    assert code == 0, text
-    new_key = said(again, "server-key")
-    assert re.fullmatch(r"[0-9a-f]{64}", new_key) and new_key not in (key, "f" * 64)  # a new one each run
-    assert said(again, "after") == "f" * 64  # what the session had is put back
+    assert "--open" in said(lines, "launch").split()
+    assert not any(line.startswith("browser") for line in lines)  # the script opens no link
+    assert said(lines, "server-key") == ""  # nor does it make a key: the terminal makes its own and prints the link
+    assert "?k=" not in "\n".join(lines) + text
 
 
 def test_the_script_parses_in_windows_powershell():

@@ -187,7 +187,7 @@ fn open_cookie_ok(headers: &HeaderMap, port: u16, key: &LaunchToken) -> bool {
 }
 
 /// What anyone without the open key is shown instead of the page. Fixed text, with nothing from the request in it.
-const CLOSED_PAGE: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Athena</title></head><body><p>This page opens only from the launcher's link. Start Athena with scripts\\terminal.ps1 (or the agent's dashboard start) and use the link it opens and shows. An old bookmark stops working after a restart.</p></body></html>";
+const CLOSED_PAGE: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Athena</title></head><body><p>This page opens only from the launcher's link. Start Athena with scripts\\terminal.ps1 (or the agent's dashboard start): it opens the page in your browser, and the script's window also shows the link. An old bookmark stops working after a restart.</p></body></html>";
 
 fn closed_page() -> Response {
     (StatusCode::FORBIDDEN, [("content-type", "text/html; charset=utf-8"), ("cache-control", "no-store"), ("referrer-policy", "no-referrer")], CLOSED_PAGE).into_response()

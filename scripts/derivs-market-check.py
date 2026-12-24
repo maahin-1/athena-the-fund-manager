@@ -13,7 +13,8 @@ that has both, through the same /api/derivs routes the Options page uses, and fo
 
 It reads no setting and prints no secret. It only reads; the server must already be running. The quotes route marks contracts wanted only for a caller with
 the server's launch token, so the script takes it from the page the server serves and sends it with the quote requests. The server gives that page only to
-whoever holds the launcher's link: pass the link scripts/terminal.ps1 printed as --link (or set ATHENA_OPEN_KEY to the key in it)."""
+whoever holds the launcher's link: pass the link scripts/terminal.ps1's window shows as --link (or set ATHENA_OPEN_KEY to the key in it). A terminal started
+by the agent's dashboard start shows no link, so start it with the script for this check."""
 from __future__ import annotations
 
 import argparse
@@ -41,7 +42,7 @@ def launch_token(port: int, key: str) -> str:
     except urllib.error.HTTPError as exc:
         if exc.code != 403:
             raise
-        raise SystemExit("the server did not give this script its page: pass the link it was started with as --link (an old link stops working after a restart)") from None
+        raise SystemExit("the server did not give this script its page: start it with scripts/terminal.ps1 and pass the link its window shows as --link (an old link stops working after a restart)") from None
     if not found:
         raise SystemExit("the page the server serves carries no launch token: rebuild it and restart the terminal")
     return found.group(1)

@@ -2,7 +2,8 @@
 #   scripts\terminal.ps1                 real feed (needs the Angel One settings in the settings file)
 #   scripts\terminal.ps1 -Fake           deterministic fake prices, no broker
 #   scripts\terminal.ps1 -Port 8701
-# The page opens only from the link this script prints and opens (a new one each run); a bookmark of the bare address stops working after a restart or a browser restart.
+# The page opens only from the launch link (a new one each run), which the terminal opens in your browser and prints once it has the port; a bookmark of the bare address stops working after a
+# restart of the terminal or of the browser.
 # A failed npm or cargo step stops the script with that step's name and exit code; the browser and the terminal are not started, and a build left over from an earlier run is not launched in its place.
 param([switch]$Fake, [int]$Port = 8700)
 
@@ -45,18 +46,6 @@ Invoke-Native 'cargo build' { cargo build --release --manifest-path (Join-Path $
 $exe = Join-Path $root 'terminal\target\release\athena-terminal.exe'
 if (-not (Test-Path $exe)) { throw "cargo build reported success but $exe was not written; the terminal was not started." }
 
-$arguments = @('--port', $Port, '--web-dir', $web + '\dist')
+$arguments = @('--port', $Port, '--web-dir', $web + '\dist', '--open')  # --open: the terminal opens the page itself, once it has the port
 if ($Fake) { $arguments += '--fake-feed' }
-
-# The page is given only to a browser that opened the link below: a new key for each run, from the operating system's random generator. It is written to no file.
-$bytes = New-Object byte[] 32
-$random = [System.Security.Cryptography.RandomNumberGenerator]::Create()
-try { $random.GetBytes($bytes) } finally { $random.Dispose() }
-$openKey = -join ($bytes | ForEach-Object { $_.ToString('x2') })
-$link = "http://127.0.0.1:$Port/?k=$openKey"
-Write-Host "Open Athena with this link (it works while this run lasts): $link"
-Start-Process $link
-# The key is put in the environment only now, so that npm, cargo and the browser do not inherit it, and what was there is put back afterwards.
-$previousKey = $env:ATHENA_OPEN_KEY
-$env:ATHENA_OPEN_KEY = $openKey
-try { & $exe @arguments } finally { $env:ATHENA_OPEN_KEY = $previousKey }
+& $exe @arguments
