@@ -17,8 +17,10 @@ from __future__ import annotations
 import hashlib
 import json
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -50,6 +52,7 @@ ERROR_STALE_SECONDS = 3_600  # a list whose last fetch failed is asked for again
 NOT_A_LIST = "the answer was not a model list"  # the fixed reason for a body of a shape not known
 SOURCES = ("detected", "bundled", "failed")
 GROUPS = ("chat", "other")
+_SAVE_LOCK = threading.Lock()  # the routes are refreshed side by side and share one cache file
 
 _OPENAI_OTHER = ("embedding", "tts", "whisper", "transcribe", "audio", "realtime", "image", "dall-e", "moderation",
                  "search", "davinci", "babbage", "computer-use")
@@ -185,12 +188,13 @@ def save_list(route: str, record: Mapping[str, Any], path: Path = LISTS_PATH) ->
     new = _clean_record(record)
     if new is None:
         raise ValueError("not a list record")
-    lists = load_lists(path)
-    old = lists.get(route)
-    if new["source"] == "failed" and old is not None and old["models"]:
-        new = {**old, "at": new["at"], "error": new["error"]}
-    lists[route] = new
-    write_private(Path(path), lists)
+    with _SAVE_LOCK:  # one change at a time, or a route saved in between is lost
+        lists = load_lists(path)
+        old = lists.get(route)
+        if new["source"] == "failed" and old is not None and old["models"]:
+            new = {**old, "at": new["at"], "error": new["error"]}
+        lists[route] = new
+        write_private(Path(path), lists)
 
 
 def usable(lists: Mapping[str, Mapping[str, Any]], route: str, scope: str = "") -> Mapping[str, Any] | None:
@@ -425,14 +429,16 @@ def _refresh_route(route: str, at: str, connections: Mapping[str, custom.CustomC
     except (OSError, ValueError):
         return {"source": "failed", "shown": 0, "total": 0, "error": ERR_NOT_SAVED}
     if source == "failed":  # the older list stays; say how many of it are shown
-        kept = usable(load_lists(LISTS_PATH), route, scope)
+        with _SAVE_LOCK:  # on Windows a file open for reading cannot be replaced by another route's save
+            kept = usable(load_lists(LISTS_PATH), route, scope)
         shown = len(kept["models"]) if kept is not None else 0
         return {"source": source, "shown": shown, "total": shown, "error": error}
     return {"source": source, "shown": len(models), "total": total, "error": error}
 
 
 def refresh(routes: Sequence[str] | None = None, *, now: float | None = None) -> dict[str, dict[str, Any]]:
-    """Fetch and cache the model list of each route: ``{route: {source, shown, total, error}}``.
+    """Fetch and cache the model list of each route: ``{route: {source, shown, total, error}}``, in the order asked.
+    The routes are fetched side by side, so the whole refresh takes about as long as the slowest one.
 
     ``routes`` is every route that can be listed when None (``openrouter``, ``openai``, ``nvidia``, each saved other API,
     ``codex``). ``source`` is ``detected``, ``bundled``, ``failed`` or ``skipped`` (nothing was tried: no key, the agent is
@@ -455,4 +461,6 @@ def refresh(routes: Sequence[str] | None = None, *, now: float | None = None) ->
         wanted = ["openrouter", "openai", "nvidia", *(f"custom:{conn_id}" for conn_id in connections), "codex"]
     at = now_iso(now)
     enabled = settings.enabled if settings is not None else {}
-    return {route: _refresh_route(route, at, connections, enabled) for route in wanted}
+    with ThreadPoolExecutor(max_workers=8) as pool:  # every built-in, other API and agent that fetches, at once
+        results = pool.map(lambda route: _refresh_route(route, at, connections, enabled), wanted)
+        return dict(zip(wanted, results, strict=True))
