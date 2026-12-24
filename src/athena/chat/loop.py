@@ -427,8 +427,8 @@ def run_message(text: str, *, llm: ChatClient, call: Callable[[str, dict], dict]
         answer = fast.try_fast(text, resolve=resolve, call=call, cache=cache)
         if answer is not None:
             turn.route = "fast"
-            turn.record("quote", {"symbols": [answer.symbol]}, answer.result)
-            turn.step(0, "quote", FAST_SAY)
+            turn.record(answer.tool, answer.args, answer.result)
+            turn.step(0, answer.tool, FAST_SAY)
             return turn.done(answer.reply)
     return turn.run(protocol.MAX_STEPS)
 

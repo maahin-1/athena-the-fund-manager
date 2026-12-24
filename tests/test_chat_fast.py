@@ -136,3 +136,23 @@ def test_fast_path_off_by_default_in_run_message(tmp_path):
     result, _ = send(tmp_path, "what is the price of bajaj auto", llm, call)
 
     assert llm.asked == 1 and call.made == [] and result.route == "model"
+
+
+def test_a_fast_answer_carries_its_tool_args_and_label_and_run_message_records_them(tmp_path, monkeypatch):
+    answer = fast.try_fast("price of bajaj auto", resolve=lambda name: "BAJAJ-AUTO", call=Call(), cache=None)
+    assert (answer.tool, answer.args, answer.label) == ("quote", {"symbols": ["BAJAJ-AUTO"]}, fast.NOT_LIVE)
+
+    other = fast.FastAnswer("X", QUOTE, "said", tool="other_tool", args={"k": 1}, label="a label")
+    monkeypatch.setattr(fast, "try_fast", lambda *a, **k: other)
+    recorded = []
+    original = loop._Turn.record
+
+    def spy(self, name, args, result, *rest, **kw):
+        recorded.append((name, args))
+        return original(self, name, args, result, *rest, **kw)
+
+    monkeypatch.setattr(loop._Turn, "record", spy)
+
+    result, events = send(tmp_path, "anything", NoModel(), Call(), fast_path=True)
+
+    assert recorded == [("other_tool", {"k": 1})] and result.route == "fast" and events[0]["tool"] == "other_tool"

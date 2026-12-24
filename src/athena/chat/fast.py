@@ -74,6 +74,9 @@ class FastAnswer:
     symbol: str
     result: dict
     reply: str
+    tool: str  # the tool whose result this is, recorded as the turn's one tool call
+    args: dict  # that call's arguments
+    label: str  # what the reply says about how fresh it is (a later live variant only adds a branch)
 
 
 def try_fast(message: str, *, resolve: Callable[[str], str | None], call: Callable[[str, dict], dict],
@@ -94,4 +97,4 @@ def try_fast(message: str, *, resolve: Callable[[str], str | None], call: Callab
     row = rows[0] if isinstance(rows, list) and rows and isinstance(rows[0], dict) else None
     if row is None or row.get("symbol") != symbol or not isinstance(row.get("close"), int | float):
         return None
-    return FastAnswer(symbol, result, quote_reply(row))
+    return FastAnswer(symbol, result, quote_reply(row), tool="quote", args={"symbols": [symbol]}, label=NOT_LIVE)
