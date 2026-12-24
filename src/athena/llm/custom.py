@@ -21,7 +21,7 @@ from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
 from urllib3.exceptions import NewConnectionError
 from urllib3.util.connection import create_connection
 
-from athena.llm.agent_client import AGENTS
+from athena.llm.agent_client import AGENTS, MODEL_ID
 from athena.llm.errors import ProviderError
 from athena.llm.store import PROVIDER_NAMES
 
@@ -34,7 +34,6 @@ CONNECTIONS_MAX = 4
 RESERVED_NAMES: frozenset[str] = frozenset(PROVIDER_NAMES) | frozenset(AGENTS)
 
 _ID = re.compile(r"[a-z][a-z0-9-]{0,23}")
-_MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,99}")  # equals agent_client's model id pattern
 _LOCAL_HOSTS = ("127.0.0.1", "localhost")
 _PRIVATE_SUFFIXES = (".localhost", ".local", ".internal", ".lan", ".home.arpa", ".intranet")
 
@@ -82,7 +81,7 @@ def check_models(values: Sequence[str]) -> tuple[str, ...]:
     if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
         raise ValueError(_MSG_MODEL_COUNT)
     for value in values:
-        if not isinstance(value, str) or not _MODEL_ID.fullmatch(value):
+        if not isinstance(value, str) or not MODEL_ID.fullmatch(value):
             raise ValueError(_MSG_MODEL)
     models = tuple(dict.fromkeys(values))
     if not 1 <= len(models) <= MODELS_MAX:
