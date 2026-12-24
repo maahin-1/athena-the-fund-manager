@@ -54,6 +54,14 @@ def test_rust_custom_id_texts_equal_python():
     assert rust_text("CUSTOM_ID_CLASH_TEXT") == custom._MSG_CLASH
 
 
+def test_refresh_limits_are_those_of_the_design():
+    """Section 10 of the more-coding-agents design: the refresh job's limits live only in Rust."""
+    assert rust_number("REFRESH_ROUTES_MAX") == 12
+    found = re.search(r"pub const REFRESH_LIMIT: Duration = Duration::from_secs\((\d+)\);", RUST)
+    assert found, "REFRESH_LIMIT is not a duration constant of models.rs"
+    assert int(found.group(1)) == 90
+
+
 def test_ack_versions_and_contained_agents_equal_python():
     from athena.llm import acks
     from athena.llm.agent_client import AGENTS
