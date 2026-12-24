@@ -205,7 +205,7 @@ def test_the_agent_answers_through_the_given_runner(build, settings_path, instal
     ids=["not-switched-on", "switched-off", "not-chosen", "unsupported"],
 )
 def test_an_agent_that_may_not_be_used_is_left_out(build, settings_path, installed, enabled, agent):
-    assert not AGENTS["codex"].supported
+    assert AGENTS["codex"].contained  # a contained agent never leads the chains (spec 4.1)
     choose(settings_path, enabled=enabled, agent=agent)
 
     assert names(build()) == configured()

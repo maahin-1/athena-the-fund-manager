@@ -251,24 +251,23 @@ def test_a_cmd_file_that_is_not_an_npm_shim_is_refused(tmp_path):
     assert not caught.value.retryable and runner.seen == {}
 
 
-def test_the_three_agents_and_why_two_are_unsupported():
+def test_the_three_agents_and_which_are_contained():
+    # codex and gemini-cli became contained routes (tests/test_llm_agent_contained.py); this used to pin them as unsupported
     assert set(ac.AGENTS) == {"claude-code", "codex", "gemini-cli"}
-    assert ac.AGENTS["claude-code"].supported
-    for name, word in (("codex", "apply_patch"), ("gemini-cli", "not installed")):
-        assert not ac.AGENTS[name].supported and word in ac.AGENTS[name].reason
+    assert ac.AGENTS["claude-code"].supported and not ac.AGENTS["claude-code"].contained
+    for name in ("codex", "gemini-cli"):
+        assert ac.AGENTS[name].supported and ac.AGENTS[name].contained
 
 
 @pytest.mark.parametrize("name", ["codex", "gemini-cli"])
-def test_an_unsupported_agent_raises_before_starting_a_process(tmp_path, name):
+def test_a_contained_agent_is_never_given_the_claude_code_self_check(tmp_path, name):
     def never(*_):
         raise AssertionError("a process was started")
 
     agent = ac.AgentClient(name, path=printing(tmp_path, events()), runner=never)
-    with pytest.raises(ProviderError, match="not supported") as caught:
-        agent.complete("s", "u")
-    assert not caught.value.retryable
-    assert agent.last_attempts == [] and agent.calls == 0
-    assert ac.self_check(agent) == (False, ac.AGENTS[name].reason)
+    assert agent.calls == 0
+    ok, reason = ac.self_check(agent)
+    assert not ok and reason and agent.last_attempts == [] and agent.calls == 0
 
 
 def test_an_unknown_agent_name_is_refused():
