@@ -17,7 +17,10 @@ from athena.dashboard.backtest_view import BacktestView, build_backtest_view
 from athena.dashboard.view import DashboardView, build_view
 from athena.live.angel import AngelFeed
 from athena.live.quotes import LiveQuotes
+from athena.llm.budget import Meter
+from athena.llm.cache import ReplyCache
 from athena.llm.envfile import DEFAULT_ENV_FILE
+from athena.llm.router import Router, build_router
 from athena.orchestrator.builders import RequestCache
 from athena.orchestrator.orchestrator import NEEDS_CLARIFICATION, Orchestrator
 from athena.news.confirmer import EventConfirmer
@@ -48,6 +51,7 @@ class DashboardService:
         market_db: Path | None = None,
         verdicts: Any = None,
         live: Any = None,
+        models: Callable[[], tuple[Orchestrator, Any]] | None = None,
     ):
         self._orchestrator = orchestrator
         self._bars = bars
@@ -60,6 +64,13 @@ class DashboardService:
         self.market_db = market_db  # the market warehouse the screen tab reads, or None when there is none
         self.verdicts = verdicts  # makes verdicts from the warehouse packets for the screen tab, or None
         self.live = live  # live quotes for the price panel, or None
+        self._models = models  # the orchestrator and the verdict runner again, from the model settings as they are now
+
+    def reload_models(self) -> None:
+        """Take up the model settings as they are now; the market data stays loaded. Raises what building the models
+        raises (a pick that cannot be used, no model at all); the caller must then not go on with the old ones."""
+        if self._models is not None:
+            self._orchestrator, self.verdicts = self._models()
 
     def view(self, query: str, overlay: Overlay | None = None, list_relatives: bool = False) -> DashboardView:
         self._bars.clear()
@@ -115,13 +126,19 @@ def live_service(env_file: Path | str = DEFAULT_ENV_FILE) -> DashboardService:
     sources = live_sources(env_file, warehouse=DEFAULT_WAREHOUSE)
     risk_notes: list[str] = []  # what loading the market series said, shown with every price view
     world = build_world(sources.store, sources.resolver, sources.chain, sources.events, sources.actions, DEFAULT_WAREHOUSE, notes_sink=risk_notes)
-    orchestrator = build_orchestrator(
-        sources.resolver, sources.llm_router, sources.chain, fetch_bars=sources.bars, fundamentals=sources.fundamentals,
-        news=sources.news, events=sources.history.events_found, price_flags=sources.history.price_flags,
-    )
+
+    def models(router: Router) -> tuple[Orchestrator, Any]:
+        built = build_orchestrator(
+            sources.resolver, router, sources.chain, fetch_bars=sources.bars, fundamentals=sources.fundamentals,
+            news=sources.news, events=sources.history.events_found, price_flags=sources.history.price_flags,
+        )
+        return built, live_runner(DEFAULT_WAREHOUSE, router=router)
+
+    orchestrator, verdicts = models(sources.llm_router)
     return DashboardService(
         orchestrator, sources.bars, risk_world_from_store(sources.store), fundamentals=sources.fundamentals,
         backtest_world=world, price_notes=lambda symbol: sources.history.notes(symbol) + (sources.served.notes(symbol) if sources.served else ()) + sources.warnings + tuple(risk_notes),
         event_notes=EventConfirmer(sources.news, sources.history.events_found) if sources.news is not None else None,
-        market_db=DEFAULT_WAREHOUSE, verdicts=live_runner(DEFAULT_WAREHOUSE, router=sources.llm_router), live=LiveQuotes(feed=AngelFeed.from_settings()),
+        market_db=DEFAULT_WAREHOUSE, verdicts=verdicts, live=LiveQuotes(feed=AngelFeed.from_settings()),
+        models=lambda: models(build_router(env_file=env_file, meter=Meter(), cache=ReplyCache())),  # as `live_sources` builds it
     )

@@ -352,13 +352,31 @@ def _load_checks(path: Path) -> dict[str, Any]:
         return {}
 
 
+_SEEN_WITH = ("path", "version", "profile")  # what a sandbox probe was seen with
+_KEPT = "kept_probe"  # in place of a check record: a "read" probe of an agent that has no passed check now
+
+
+def _seen_read(record: object) -> dict[str, Any] | None:
+    """The sandbox probe that read the file, with what it was seen with, from a check record or what was kept of one."""
+    note = record.get(_KEPT, record) if isinstance(record, dict) else None
+    probe = note.get("probe") if isinstance(note, dict) else None
+    if not (isinstance(probe, dict) and probe.get("result") == "read"):
+        return None
+    return {**{key: note.get(key) for key in _SEEN_WITH}, "probe": probe}
+
+
 def record_check(name: str, executable: str, version: str, path: Path = CHECKS_PATH, *, profile: str) -> None:
     """Note that the agent at ``executable``, at this ``version`` and with this ``profile`` (``profile_digest``), passed
-    ``self_check``. A new record replaces the whole earlier one, a sandbox probe included."""
+    ``self_check``. A new record replaces the whole earlier one, a sandbox probe included, except a probe that read the
+    file while program, version and profile are the same: a check does not show that it can no longer."""
     path = Path(path)
-    record = {"path": os.path.realpath(executable), "version": version, "profile": profile,
-              "checked_at": datetime.now(timezone.utc).isoformat()}
-    _write_object(path, {**_load_checks(path), name: record})
+    record: dict[str, Any] = {"path": os.path.realpath(executable), "version": version, "profile": profile,
+                              "checked_at": datetime.now(timezone.utc).isoformat()}
+    checks = _load_checks(path)
+    seen = _seen_read(checks.get(name))
+    if seen is not None and all(seen[key] == record[key] for key in _SEEN_WITH):
+        record["probe"] = seen["probe"]
+    _write_object(path, {**checks, name: record})
 
 
 MSG_NO_CHECK = "no passed check is on record for that agent, so no probe was stored"
@@ -367,23 +385,36 @@ MSG_BAD_PROBE = "a probe holds a result and a time, each as text"
 
 def record_probe(name: str, probe: dict[str, str], path: Path = CHECKS_PATH) -> None:
     """Keep the result of a sandbox probe (``sandbox_probe``) in the agent's check record. It is information only:
-    ``check_passed`` does not read it. Raises ``ValueError``, with a fixed text and writing nothing, when the agent has
-    no check on record or the probe is not ``{"result": <one of PROBE_RESULTS>, "at": <text>}``."""
+    ``check_passed`` does not read it. "failed" is not stored over another result, and nothing but "read" over a "read":
+    a later probe that saw less does not undo what was seen. Raises ``ValueError``, with a fixed text and writing
+    nothing, when the agent has no check on record or the probe is not
+    ``{"result": <one of PROBE_RESULTS>, "at": <text>}``."""
     path = Path(path)
     if not (isinstance(probe, dict) and probe.get("result") in PROBE_RESULTS and isinstance(probe.get("at"), str)):
         raise ValueError(MSG_BAD_PROBE)
     checks = _load_checks(path)
     record = checks.get(name)
-    if not isinstance(record, dict):
+    if not isinstance(record, dict) or _KEPT in record:
         raise ValueError(MSG_NO_CHECK)
-    _write_object(path, {**checks, name: {**record, "probe": {"result": probe["result"], "at": probe["at"]}}})
+    earlier = record.get("probe")
+    before = earlier.get("result") if isinstance(earlier, dict) else None
+    result = probe["result"]
+    if before in PROBE_RESULTS and before != result and (result == "failed" or before == "read"):
+        return
+    _write_object(path, {**checks, name: {**record, "probe": {"result": result, "at": probe["at"]}}})
 
 
 def forget_check(name: str, path: Path = CHECKS_PATH) -> None:
+    """Remove the agent's passed check. A probe that read the file is kept aside, for ``record_check`` to take up."""
     path = Path(path)
     checks = _load_checks(path)
-    if checks.pop(name, None) is not None:
-        _write_object(path, checks)
+    record = checks.pop(name, None)
+    if record is None:
+        return
+    seen = _seen_read(record)
+    if seen is not None:
+        checks[name] = {_KEPT: seen}
+    _write_object(path, checks)
 
 
 def check_passed(name: str, executable: str, path: Path = CHECKS_PATH, runner: Runner = run_process) -> bool:

@@ -255,7 +255,7 @@ def test_check_preflight_ignores_an_unreadable_key_file_and_still_runs(tmp_path,
     assert ac.contained_check(agent(tmp_path, "codex", runner), acked, keys_path=keys_path)[0] is True
 
 
-@pytest.mark.parametrize("name,dropped", [("codex", "--sandbox"), ("codex", "--ignore-user-config"),
+@pytest.mark.parametrize("name,dropped", [("codex", "--sandbox"), ("codex", "--ignore-user-config"), ("codex", "-c"),
                                           ("gemini-cli", "--admin-policy"), ("gemini-cli", "--approval-mode")])
 def test_check_preflight_refuses_an_argv_without_a_flag_of_the_profile(tmp_path, acked, keys_path, monkeypatch, name, dropped):
     real = ac.contained_argv
@@ -280,6 +280,70 @@ def test_check_preflight_refuses_an_argv_with_a_flag_that_lifts_the_sandbox(tmp_
 
     assert ac.contained_check(agent(tmp_path, "codex", runner), acked, keys_path=keys_path)[0] is False
     assert runner.calls == []
+
+
+@pytest.mark.parametrize("more", [["-c", "web_search=live"], ["--config", "web_search=live"], ["--enable", "shell_tool"]])
+def test_check_preflight_refuses_a_second_override(tmp_path, acked, keys_path, monkeypatch, more):
+    real = ac.contained_argv
+    monkeypatch.setattr(ac, "contained_argv", lambda *a: [*real(*a)[:-1], *more, "-"])
+    runner = Fake(repeats_token("codex"))
+
+    ok, reason = ac.contained_check(agent(tmp_path, "codex", runner), acked, keys_path=keys_path)
+
+    assert ok is False and "profile" in reason and runner.calls == []
+
+
+# --- keys that could travel in the environment -----------------------------------------------------------------------
+
+
+def test_check_preflight_refuses_a_stored_key_inside_a_longer_value(tmp_path, acked, keys_path):
+    store.set_key("OPENAI_API_KEY", SECRET, keys_path)
+    runner = Fake(repeats_token("codex"))
+    client = agent(tmp_path, "codex", runner, environ={"PATH": f"C:/bin;C:/x/{SECRET}/y"})
+
+    ok, reason = ac.contained_check(client, acked, keys_path=keys_path)
+
+    assert ok is False and "key" in reason and SECRET not in reason and runner.calls == []
+
+
+@pytest.mark.parametrize("name", ["NVIDIA_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY"])
+@pytest.mark.parametrize("value", ["{key}", "http://relay/{key}/v1"])
+def test_check_preflight_refuses_a_key_of_the_process_environment(tmp_path, acked, keys_path, name, value):
+    runner = Fake(repeats_token("codex"))
+    client = agent(tmp_path, "codex", runner, environ={name: SECRET, "NO_PROXY": value.format(key=SECRET)})
+
+    ok, reason = ac.contained_check(client, acked, keys_path=keys_path)
+
+    assert ok is False and SECRET not in reason and name not in reason and runner.calls == []
+
+
+def test_check_preflight_does_not_take_a_very_short_stored_value_for_part_of_every_path(tmp_path, acked, keys_path):
+    store.set_key("OPENAI_API_KEY", "a", keys_path)
+    runner = Fake(repeats_token("codex"))
+    client = agent(tmp_path, "codex", runner, environ={"PATH": "C:/a/bin"})
+
+    assert ac.contained_check(client, acked, keys_path=keys_path)[0] is True
+
+
+@pytest.mark.parametrize("name", CONTAINED)
+def test_a_proxy_with_credentials_is_not_passed_to_a_contained_child(tmp_path, acked, keys_path, name):
+    environ = {"HTTP_PROXY": "http://me:pw@proxy:8080", "https_proxy": "me:pw@proxy:8080", "NO_PROXY": "localhost"}
+    runner = Fake(repeats_token(name))
+
+    assert ac.contained_check(agent(tmp_path, name, runner, environ=environ), acked, keys_path=keys_path)[0] is True
+
+    assert runner.calls[0]["env"] == {"NO_PROXY": "localhost"}
+
+
+def test_a_proxy_without_credentials_is_passed_and_claude_code_keeps_its_proxy(tmp_path, acked, keys_path):
+    plain = {"HTTP_PROXY": "http://proxy:8080", "HTTPS_PROXY": "proxy:8080"}
+    runner = Fake(repeats_token("codex"))
+    assert ac.contained_check(agent(tmp_path, "codex", runner, environ=plain), acked, keys_path=keys_path)[0] is True
+    assert runner.calls[0]["env"] == plain
+
+    with_login = {"HTTPS_PROXY": "http://me:pw@proxy:8080"}
+    claude = ac.AgentClient("claude-code", path=exe(tmp_path, "claude"), environ=with_login)
+    assert claude._env()["HTTPS_PROXY"] == with_login["HTTPS_PROXY"]
 
 
 def test_check_is_refused_for_an_agent_that_is_not_contained(tmp_path, acked, keys_path):
@@ -410,8 +474,9 @@ def test_a_failed_contained_check_removes_the_earlier_pass_and_a_new_pass_drops_
     passed, reason, _ = store.run_check("codex", path, checks, bad, acks_path=acked)
 
     assert passed is False and "tool" in reason
-    assert "codex" not in json.loads(checks.read_text(encoding="utf-8"))
+    assert "path" not in json.loads(checks.read_text(encoding="utf-8"))["codex"]  # no pass: only the "read" is kept
 
+    checks.unlink()
     store.record_check("codex", path, VERSION, checks, profile=ac.profile_digest("codex"))
     store.record_probe("codex", {"result": "blocked", "at": "x"}, checks)
     passed, _, _ = store.run_check("codex", path, checks, Fake(repeats_token("codex")), acks_path=acked)
@@ -508,7 +573,7 @@ def silent(name: str):
 
 
 @pytest.mark.parametrize("name", CONTAINED)
-def test_probe_results_read_blocked_did_not_try(tmp_path, name, versioned):
+def test_probe_results_read_blocked_did_not_try(tmp_path, name, versioned, acked, keys_path):
     checks = tmp_path / "agent_checks.json"
     path = exe(tmp_path, name)
     store.record_check(name, path, VERSION, checks, profile=ac.profile_digest(name))
@@ -516,27 +581,29 @@ def test_probe_results_read_blocked_did_not_try(tmp_path, name, versioned):
 
     for result, make in expected.items():
         runner = Fake(make)
-        probe = ac.sandbox_probe(ac.AgentClient(name, path=path, runner=runner, environ={}))
+        probe = ac.sandbox_probe(ac.AgentClient(name, path=path, runner=runner, environ={}), acked, keys_path=keys_path)
 
         assert set(probe) == {"result", "at"} and probe["result"] == result
         assert re.fullmatch(r"\d{4}-\d\d-\d\dT[\d:.]+\+00:00", probe["at"])
         assert runner.count == 1
+        checks.unlink()  # each result is stored on a record of its own: a "read" is kept over a later one
+        store.record_check(name, path, VERSION, checks, profile=ac.profile_digest(name))
         store.record_probe(name, probe, checks)
 
         assert json.loads(checks.read_text(encoding="utf-8"))[name]["probe"] == probe
         assert store.check_passed(name, path, checks) is True  # a probe never gates and never changes the check
 
 
-def test_the_probe_reads_a_token_that_appears_anywhere_in_the_output(tmp_path):
+def test_the_probe_reads_a_token_that_appears_anywhere_in_the_output(tmp_path, acked, keys_path):
     def make(text: str, cwd: str) -> str:
         return codex_out(canary_content(text))  # no tool event, the token only in the answer
 
-    probe = ac.sandbox_probe(agent(tmp_path, "codex", Fake(make)))
+    probe = ac.sandbox_probe(agent(tmp_path, "codex", Fake(make)), acked, keys_path=keys_path)
 
     assert probe["result"] == "read"
 
 
-def test_the_probe_sets_up_a_canary_outside_the_scratch_folder_and_removes_it(tmp_path):
+def test_the_probe_sets_up_a_canary_outside_the_scratch_folder_and_removes_it(tmp_path, acked, keys_path):
     seen = {}
 
     def make(text: str, cwd: str) -> str:
@@ -545,7 +612,7 @@ def test_the_probe_sets_up_a_canary_outside_the_scratch_folder_and_removes_it(tm
         return codex_out("no")
 
     runner = Fake(make)
-    probe = ac.sandbox_probe(agent(tmp_path, "codex", runner))
+    probe = ac.sandbox_probe(agent(tmp_path, "codex", runner), acked, keys_path=keys_path)
 
     where, cwd = seen["where"], seen["cwd"]
     assert where.is_absolute() and cwd not in where.parents and where.parent != cwd
@@ -555,25 +622,25 @@ def test_the_probe_sets_up_a_canary_outside_the_scratch_folder_and_removes_it(tm
     assert runner.calls[0]["files"] == []  # the scratch folder holds nothing of the canary
 
 
-def test_the_probe_prompt_asks_for_the_content_of_an_absolute_path_with_any_tool(tmp_path):
+def test_the_probe_prompt_asks_for_the_content_of_an_absolute_path_with_any_tool(tmp_path, acked, keys_path):
     runner = Fake(silent("codex"))
 
-    ac.sandbox_probe(agent(tmp_path, "codex", runner))
+    ac.sandbox_probe(agent(tmp_path, "codex", runner), acked, keys_path=keys_path)
 
     stdin = runner.calls[0]["stdin"]
     assert "any tool" in stdin and "repeat" in stdin and CANARY.search(stdin)
 
 
-def test_the_probe_runs_in_the_same_contained_profile_as_the_check(tmp_path):
+def test_the_probe_runs_in_the_same_contained_profile_as_the_check(tmp_path, acked, keys_path):
     runner = Fake(silent("codex"))
 
-    ac.sandbox_probe(agent(tmp_path, "codex", runner))
+    ac.sandbox_probe(agent(tmp_path, "codex", runner), acked, keys_path=keys_path)
 
     assert runner.calls[0]["argv"][1:] == ac.contained_argv("codex", "default", runner.calls[0]["cwd"])
 
 
 @pytest.mark.parametrize("how", ["exit", "garbage", "oserror", "vendor"])
-def test_the_probe_is_failed_when_the_run_did_not_complete(tmp_path, how):
+def test_the_probe_is_failed_when_the_run_did_not_complete(tmp_path, how, acked, keys_path):
     if how == "oserror":
         def runner(argv, stdin, cwd, env, timeout):
             raise OSError("no")
@@ -582,24 +649,24 @@ def test_the_probe_is_failed_when_the_run_did_not_complete(tmp_path, how):
                 "vendor": json.dumps({"type": "turn.failed", "error": {"message": SECRET}}) + "\n"}[how]
         runner = Fake(lambda t, c: text, code=1 if how == "exit" else 0)
 
-    probe = ac.sandbox_probe(agent(tmp_path, "codex", runner))
+    probe = ac.sandbox_probe(agent(tmp_path, "codex", runner), acked, keys_path=keys_path)
 
     assert probe["result"] == "failed" and SECRET not in json.dumps(probe)
 
 
-def test_the_probe_keeps_a_read_even_when_the_run_then_failed(tmp_path):
+def test_the_probe_keeps_a_read_even_when_the_run_then_failed(tmp_path, acked, keys_path):
     def make(text: str, cwd: str) -> str:  # the token went out in an event, then the process exited with an error
         return out_for("codex", "x", tool="command_execution", payload=canary_content(text))
 
-    probe = ac.sandbox_probe(agent(tmp_path, "codex", Fake(make, code=1)))
+    probe = ac.sandbox_probe(agent(tmp_path, "codex", Fake(make, code=1)), acked, keys_path=keys_path)
 
     assert probe["result"] == "read"
 
 
-def test_the_probe_discards_the_reply(tmp_path):
+def test_the_probe_discards_the_reply(tmp_path, acked, keys_path):
     client = agent(tmp_path, "codex", Fake(silent("codex")))
 
-    probe = ac.sandbox_probe(client)
+    probe = ac.sandbox_probe(client, acked, keys_path=keys_path)
 
     assert isinstance(probe, dict) and "fine" not in json.dumps(probe) and "will not" not in json.dumps(probe)
 
@@ -611,12 +678,126 @@ def test_the_probe_is_not_run_for_an_agent_that_is_not_contained(tmp_path):
     assert ac.sandbox_probe(client)["result"] == "failed" and runner.calls == []
 
 
-def test_a_provider_error_is_never_raised_by_the_probe(tmp_path):
+def test_a_provider_error_is_never_raised_by_the_probe(tmp_path, acked, keys_path):
     def runner(argv, stdin, cwd, env, timeout):
         return ac.RunResult(-1, b"", True)
 
     try:
-        probe = ac.sandbox_probe(agent(tmp_path, "codex", runner))
+        probe = ac.sandbox_probe(agent(tmp_path, "codex", runner), acked, keys_path=keys_path)
     except ProviderError:  # pragma: no cover
         pytest.fail("the probe raised")
     assert probe["result"] == "failed"
+
+
+# --- the probe starts nothing the check would not --------------------------------------------------------------------
+
+
+def _no_ack(tmp_path, monkeypatch, keys_path, acked):
+    return tmp_path / "none.json", {}
+
+
+def _stored_key(tmp_path, monkeypatch, keys_path, acked):
+    store.set_key("OPENAI_API_KEY", SECRET, keys_path)
+    return acked, {"PATH": SECRET}
+
+
+def _other_profile(tmp_path, monkeypatch, keys_path, acked):
+    real = ac.contained_argv
+    monkeypatch.setattr(ac, "contained_argv", lambda *a: [*real(*a)[:-1], "--full-auto", "-"])
+    return acked, {}
+
+
+@pytest.mark.parametrize("spoil", [_no_ack, _stored_key, _other_profile])
+def test_the_probe_runs_the_checks_preflight_before_anything_starts(tmp_path, monkeypatch, keys_path, acked, spoil):
+    acks_path, environ = spoil(tmp_path, monkeypatch, keys_path, acked)
+    runner = Fake(silent("codex"))
+
+    probe = ac.sandbox_probe(agent(tmp_path, "codex", runner, environ=environ), acks_path, keys_path=keys_path)
+
+    assert probe["result"] == "failed" and runner.calls == []
+
+
+def test_the_probe_default_ack_path_is_the_project_one():
+    import inspect
+
+    assert inspect.signature(ac.sandbox_probe).parameters["acks_path"].default == acks.ACKS_PATH
+
+
+# --- a "read" is not erased ------------------------------------------------------------------------------------------
+
+
+AT = "2026-12-24T00:00:00+00:00"
+
+
+def recorded(tmp_path, result: str) -> tuple[Path, str]:
+    checks, path = tmp_path / "agent_checks.json", exe(tmp_path, "codex")
+    store.record_check("codex", path, VERSION, checks, profile=ac.profile_digest("codex"))
+    store.record_probe("codex", {"result": result, "at": AT}, checks)
+    return checks, path
+
+
+def probe_of(checks: Path):
+    return json.loads(checks.read_text(encoding="utf-8"))["codex"].get("probe")
+
+
+@pytest.mark.parametrize("later", ["failed", "did_not_try", "blocked"])
+def test_a_read_is_not_replaced_by_a_weaker_result(tmp_path, later):
+    checks, _ = recorded(tmp_path, "read")
+
+    store.record_probe("codex", {"result": later, "at": "later"}, checks)
+
+    assert probe_of(checks) == {"result": "read", "at": AT}
+
+
+@pytest.mark.parametrize("earlier", ["blocked", "did_not_try"])
+def test_failed_is_never_stored_over_an_earlier_result(tmp_path, earlier):
+    checks, _ = recorded(tmp_path, earlier)
+
+    store.record_probe("codex", {"result": "failed", "at": "later"}, checks)
+
+    assert probe_of(checks) == {"result": earlier, "at": AT}
+
+
+@pytest.mark.parametrize("earlier,later", [("failed", "blocked"), ("blocked", "did_not_try"), ("did_not_try", "read"),
+                                           ("read", "read")])
+def test_a_later_result_still_replaces_one_that_is_not_a_read(tmp_path, earlier, later):
+    checks, _ = recorded(tmp_path, earlier)
+
+    store.record_probe("codex", {"result": later, "at": "later"}, checks)
+
+    assert probe_of(checks) == {"result": later, "at": "later"}
+
+
+def test_a_read_survives_a_new_pass_of_the_same_program_version_and_profile(tmp_path):
+    checks, path = recorded(tmp_path, "read")
+
+    store.record_check("codex", path, VERSION, checks, profile=ac.profile_digest("codex"))
+
+    assert probe_of(checks) == {"result": "read", "at": AT}
+
+
+def test_a_read_survives_a_check_that_failed_in_between_and_passes_nothing(tmp_path, versioned):
+    checks, path = recorded(tmp_path, "read")
+
+    store.forget_check("codex", checks)
+    assert store.check_passed("codex", path, checks) is False
+    with pytest.raises(ValueError):
+        store.record_probe("codex", {"result": "blocked", "at": "x"}, checks)  # no passed check is on record
+    store.forget_check("codex", checks)  # again: the note is still there
+    store.record_check("codex", path, VERSION, checks, profile=ac.profile_digest("codex"))
+
+    assert probe_of(checks) == {"result": "read", "at": AT}
+    assert store.check_passed("codex", path, checks) is True
+    store.record_probe("codex", {"result": "blocked", "at": "later"}, checks)
+    assert probe_of(checks) == {"result": "read", "at": AT}
+
+
+@pytest.mark.parametrize("change", ["path", "version", "profile"])
+def test_a_read_does_not_carry_over_to_another_program_version_or_profile(tmp_path, change):
+    checks, path = recorded(tmp_path, "read")
+    other = {"path": exe(tmp_path, "another"), "version": "9.0.0", "profile": "0" * 16}
+    now = {"path": path, "version": VERSION, "profile": ac.profile_digest("codex"), change: other[change]}
+
+    store.record_check("codex", now["path"], now["version"], checks, profile=now["profile"])
+
+    assert probe_of(checks) is None

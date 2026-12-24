@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,7 +12,7 @@ from athena.agents.base import LLMClient
 from athena.contracts import AthenaError
 from athena.fallback import FallbackChain, HealthRegistry
 from athena.llm.acks import ACKS_PATH, ack_ok
-from athena.llm.agent_client import AGENTS, AgentClient, Runner, find_agent, run_process
+from athena.llm.agent_client import AGENTS, AgentClient, AgentRefused, Runner, RunResult, find_agent, run_process
 from athena.llm import custom
 from athena.llm.budget import Meter, MeteredLLM
 from athena.llm.cache import CachedLLM, ReplyCache
@@ -148,14 +149,21 @@ class FallbackLLM:
 
     def _guarded(self, client: ChatClient) -> Callable[[str, str], str]:
         def call(system: str, user: str) -> str:
+            refused = False
             try:
                 try:
                     reply = client.complete(system, user)
+                except AgentRefused:
+                    refused = True
+                    raise
                 finally:  # on success and on failure alike: what this model was asked is part of what the call did
                     if self.last_attempts is not None:
                         reported = [dict(a) for a in getattr(client, "last_attempts", ()) or ()]
-                        # a client that was called and reports no request cannot be taken to have sent none: an empty history is only true of a model that was skipped without being called
-                        self.last_attempts.extend(reported or [{"n": 0, "model": client.name, "outcome": "unreported", "status": None, "retry": False, "detail": "the client was called and reported no request"}])
+                        # a client that was called and reports no request cannot be taken to have sent none: an empty history is only true of a model that was skipped without being called, or of an agent refused at its gate
+                        if not refused:
+                            self.last_attempts.extend(reported or [{"n": 0, "model": client.name, "outcome": "unreported", "status": None, "retry": False, "detail": "the client was called and reported no request"}])
+            except AgentRefused:
+                raise  # nothing was sent, and it may be allowed again at any moment: it is not marked unusable
             except ProviderError as exc:
                 if not exc.retryable:
                     self.health.mark_degraded(client.name, str(exc))
@@ -317,9 +325,54 @@ def _contained_agent(route: str, settings: ModelSettings, checks_path: Path | No
     return path, ""
 
 
+def _remember_versions(runner: Runner) -> Runner:
+    """``runner``, with the answer to ``--version`` kept while none of the files that were started for it has changed."""
+    known: dict[tuple[tuple[object, ...], ...], RunResult] = {}
+
+    def stamp(part: str) -> tuple[object, ...]:
+        try:
+            found = os.stat(part)
+        except OSError:
+            return (part,)
+        # not the time written alone: an installer may set it from the package it unpacks
+        return (part, found.st_mtime_ns, found.st_ctime_ns, found.st_size, found.st_ino)
+
+    def run(argv: list[str], stdin: bytes, cwd: str, env: dict[str, str], timeout: float) -> RunResult:
+        if argv[-1:] != ["--version"]:
+            return runner(argv, stdin, cwd, env, timeout)
+        key = tuple(stamp(part) for part in argv[:-1])
+        result = known.get(key)
+        if result is None:
+            result = runner(argv, stdin, cwd, env, timeout)
+            if result.returncode == 0 and not result.timed_out:
+                known[key] = result
+        return result
+
+    return run
+
+
+def _gate(route: str, executable: str, settings_path: Path | None, checks_path: Path | None, acks_path: Path | None, runner: Runner) -> Callable[[], str]:
+    """What a contained agent's client asks just before each prompt: why it may not be sent now, or "". A router can live for days, so the settings, the acknowledgement and the check record are read
+    again, and the program's version is asked again when its files have changed. Anything that cannot be judged refuses."""
+    asked = _remember_versions(runner)
+
+    def why() -> str:
+        label = ROUTE_LABELS.get(route, route)
+        try:
+            settings = load_settings(settings_path) if settings_path is not None else None
+            found, reason = _contained_agent(route, settings or ModelSettings({}, (), None, False), checks_path, acks_path, asked)
+            if found is None:
+                return reason
+            return "" if os.path.realpath(found) == os.path.realpath(executable) else f"{label} is now another program than the one checked"
+        except Exception:  # noqa: BLE001 - fail closed, and nothing of the error is repeated
+            return f"{label} could not be checked just now"
+
+    return why
+
+
 def _pick_client(pick: Pick, settings: ModelSettings, keys: Mapping[str, str], agent: tuple[str, str] | None, private: bool, allow_free_private: bool,
                  runner: Runner, keys_path: Path | None, resolver: custom.Resolver, client_options: Mapping[str, object],
-                 checks_path: Path | None, acks_path: Path | None) -> tuple[ChatClient | None, str]:
+                 checks_path: Path | None, acks_path: Path | None, settings_path: Path | None) -> tuple[ChatClient | None, str]:
     """The client for the model the owner picked, or ``(None, why)`` when it cannot be used. The reason is fixed text that holds no key and no value the owner typed.
 
     A provider is asked with its own key only (``keys`` holds the keys of the providers that are switched on). An other API gets its own stored key and nothing else, never one from ``keys``, and every call it
@@ -338,19 +391,21 @@ def _pick_client(pick: Pick, settings: ModelSettings, keys: Mapping[str, str], a
             options["extra_body"] = PRIVATE_PREFERENCES
         return OpenAICompatibleClient(route, pick.model, spec.base_url, keys[route], token_param=spec.token_param, send_temperature=spec.send_temperature, **options), ""
     if route in AGENTS:
+        gate = None
         if AGENTS[route].contained:
             if private:
                 return None, f"{ROUTE_LABELS.get(route, route)} can use tools Athena cannot switch off, so broker data is not sent to it"
             executable, why = _contained_agent(route, settings, checks_path, acks_path, runner)
             if executable is None:
                 return None, why
+            gate = _gate(route, executable, settings_path, checks_path, acks_path, runner)
         elif agent is None or agent[0] != route:
             return None, f"{ROUTE_LABELS.get(route, route)} is not chosen, switched on, installed and checked (`athena models check`)"
         else:
             executable = agent[1]
         agent_options: dict[str, Any] = {"timeout": client_options["timeout"]} if "timeout" in client_options else {}
         try:
-            return AgentClient(route, model=pick.model, path=executable, runner=runner, **agent_options), ""
+            return AgentClient(route, model=pick.model, path=executable, runner=runner, gate=gate, **agent_options), ""
         except ValueError:
             return None, f"{ROUTE_LABELS.get(route, route)} cannot take that model id"
     if route.startswith("custom:"):
@@ -390,7 +445,8 @@ def build_router(
     ``order`` moves providers ahead within each tier. A chosen, switched-on coding agent with a passed check leads the
     roles in ``LEAD_ROLES``; the other roles keep the providers that have a key and get the agent only when none has one.
     A contained agent (``AgentSpec.contained``) is never that agent: it is used only where it is picked, and only when it is
-    switched on, acknowledged (``acks_path``; ``None`` means none is), found and checked, and never with ``private``.
+    switched on, acknowledged (``acks_path``; ``None`` means none is), found and checked, and never with ``private``. All of
+    that is judged again just before each prompt (``_gate``).
     Without ``tiers`` they are ``TIERS``, or ``OTHER_FAMILY_TIERS`` when the settings ask for a judge of another family.
     A tier whose models the settings change keeps its cached replies apart, under its list of models.
     ``None`` for ``settings_path`` or ``keys_path`` reads no such file, and ``None`` for ``checks_path`` means no agent
@@ -473,7 +529,8 @@ def build_router(
         if role not in LEAD_ROLES:
             continue
         client, why = _pick_client(pick, settings, keys, agent, private, allow_free_private, runner, None if keys_path is None else Path(keys_path), resolver, client_options,
-                                   None if checks_path is None else Path(checks_path), None if acks_path is None else Path(acks_path))
+                                   None if checks_path is None else Path(checks_path), None if acks_path is None else Path(acks_path),
+                                   None if settings_path is None else Path(settings_path))
         if client is None:
             _log.warning("the %s pick is not used: %s", role, why)
             if not pick.fallback:

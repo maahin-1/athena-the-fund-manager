@@ -6,8 +6,9 @@ no caller text is ever on the command line.
 
 Untrusted text can name a file: claude-code attaches ``@path`` or ``@"path"`` to the model's context with its tools
 off and with no tool event. Attachment processing is therefore turned off, and as a second guard a word joiner is put
-before an ``@`` that starts a word in the user text. A Windows npm ``.cmd`` shim is never run: the program it points to is
-started directly, so ``cmd.exe`` parses nothing.
+before an ``@`` that starts a word in the user text. For a contained agent, whose mention rules are not known, it is put
+before every ``@`` of both the system and the user text. A Windows npm ``.cmd`` shim is never run: the program it points
+to is started directly, so ``cmd.exe`` parses nothing.
 
 ``claude-code`` (checked 20 December 2026: ``claude --help`` of 2.1.196, and
 https://code.claude.com/docs/en/cli-reference, ``/headless`` and ``/env-vars``):
@@ -38,7 +39,8 @@ https://code.claude.com/docs/en/cli-reference, ``/headless`` and ``/env-vars``):
 removes it, and a read-only sandbox limits what a tool does without turning it off. So each is run in an empty scratch
 directory with no API key, in the strictest sandbox or deny-all policy it offers, with the user's own config ignored where
 a flag allows it, and any event or item that is not on a short allowlist makes the reply be refused and not retried.
-The prompt, with the system prompt in fixed delimiters, is on standard input only. Codex: ``codex exec --help`` of
+Codex searches the web unless told not to, so ``web_search=disabled`` is passed. What allows a contained agent can change
+after its client is made, so the client's ``gate`` is asked again just before every prompt. The prompt, with the system prompt in fixed delimiters, is on standard input only. Codex: ``codex exec --help`` of
 0.179.0 and https://learn.chatgpt.com/docs/non-interactive-mode (read 24 December 2026). Gemini CLI: its CLI reference
 and policy-engine pages, read 24 December 2026; it is not installed where this was written, so every Gemini flag is from
 the documentation and not verified against a binary. An unknown flag makes a yargs CLI exit with code 42, which is a
@@ -88,6 +90,10 @@ _PASSED_ON = frozenset((  # what a program needs to run, find the user's own log
     "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_GIT_BASH_PATH", "CODEX_HOME",
 ))
 _REPLY_BLOCKS = frozenset(("text", "thinking", "redacted_thinking"))  # anything else is taken as a sign of tools
+_PROXIES = frozenset(("HTTP_PROXY", "HTTPS_PROXY"))  # may carry a user name and password, which a contained agent is not given
+_KEY_IN_VALUE_MIN = 8  # a shorter stored value is compared whole only: it would be part of almost any path
+# words that say "sign in"; whole words, so that "author" and "certificate authority" are not among them
+_SIGN_IN = re.compile(r"(?<![a-z0-9])(?:o?auth|authenticat[a-z]*|authori[sz][a-z]*|unauth[a-z]*|login|logged in|401)(?![a-z0-9])")
 
 TOOLS_OBSERVED_MAX = 8  # names of tool-like events or items kept per attempt
 TOOL_NAME_MAX = 40
@@ -97,8 +103,12 @@ _TOOL_NAME_BAD = re.compile(r"[^a-z0-9_.]")
 CODEX_DISABLED_FEATURES: tuple[str, ...] = (
     "shell_tool", "unified_exec", "view_image", "apps", "plugins", "browser_use", "browser_use_external",
     "computer_use", "in_app_browser", "image_generation", "memories", "hooks", "multi_agent", "goals", "tool_suggest",
-    "daemon_auto_start",
+    "daemon_auto_start", "unified_exec_tty", "sleep_tool", "browser_use_full_cdp_access", "in_app_local_automation",
+    "skill_mcp_dependency_install", "remote_plugin", "shell_snapshot", "workspace_dependencies", "multi_agent_v2",
 )
+# Codex's web search is on by default ("cached"). Unquoted: a value that is not TOML is taken as the text itself, and it
+# then needs no quoting that a Windows shim could change.
+CODEX_WEB_SEARCH = "web_search=disabled"
 # `codex exec --json` (docs, "non-interactive mode"): the only events that can appear in a reply that is used.
 _CODEX_EVENTS = frozenset(("thread.started", "turn.started", "item.started", "item.updated", "item.completed",
                            "turn.completed", "turn.failed", "error"))
@@ -431,7 +441,7 @@ def _vendor_error(text: str) -> tuple[str, bool]:
     """The fixed text for what a vendor's error message says, and whether trying again can help. The message itself is
     never repeated: it may carry an account name or a token."""
     low = text.lower()
-    if any(word in low for word in ("login", "logged in", "unauthorized", "401", "auth")):
+    if _SIGN_IN.search(low):
         return "is not signed in (press Sign in)", False
     if any(word in low for word in ("rate limit", "usage limit", "429", "quota")):
         return "is over its plan's limit for now", True
@@ -495,7 +505,8 @@ def _codex_reply(stdout: bytes) -> tuple[str, dict[str, int], list[str], str]:
 def _gemini_reply(stdout: bytes) -> tuple[str, dict[str, int], list[str], str]:
     """``(reply, usage, tools_observed, problem)`` from ``gemini --output-format stream-json`` output (docs; not
     verified against a binary). Same ``problem`` values as ``_codex_reply``. Fail closed on anything but
-    ``init``, ``message`` and ``result``."""
+    ``init``, ``message`` and ``result``, on an ``init`` that lists a tool or an MCP server, and on assistant content
+    that is not text."""
     events, clean = _events(stdout)
     tools: list[str] = []
     tooled = unknown = False
@@ -513,9 +524,18 @@ def _gemini_reply(stdout: bytes) -> tuple[str, dict[str, int], list[str], str]:
             vendor = vendor or _vendor_problem(_error_text(event))
         elif kind not in _GEMINI_EVENTS:
             unknown = True
+        elif kind == "init":
+            for listed in ("tools", "mcp_servers", "mcpServers"):
+                if event.get(listed):
+                    tooled = True
+                    _note_tool(tools, f"init_{listed}")
         elif kind == "message":
-            if event.get("role") == "assistant" and isinstance(event.get("content"), str):
-                parts.append(event["content"])
+            if event.get("role") == "assistant":
+                content = event.get("content")
+                if isinstance(content, str):
+                    parts.append(content)
+                else:  # a shape that is not known may hold a tool call
+                    unknown = True
         elif kind == "result":
             final = event
     stats = final.get("stats") if final else None
@@ -552,7 +572,8 @@ def _contained_args(name: str, model: str, scratch: str) -> list[str]:
     if name == "codex":
         flags = [part for feature in CODEX_DISABLED_FEATURES for part in ("--disable", feature)]
         return ["exec", "--json", "--color", "never", "--sandbox", "read-only", "--ephemeral", "--skip-git-repo-check",
-                "--ignore-user-config", "--ignore-rules", "--no-subagents", "-C", scratch, *flags, *chosen, "-"]
+                "--ignore-user-config", "--ignore-rules", "--no-subagents", "-c", CODEX_WEB_SEARCH, "-C", scratch, *flags,
+                *chosen, "-"]
     return ["--output-format", "stream-json", "--approval-mode", "default", "--admin-policy",
             os.path.join(scratch, GEMINI_POLICY_FILE), "--allowed-mcp-server-names", GEMINI_MCP_NONE, *chosen,
             "-p", GEMINI_PROMPT]
@@ -586,6 +607,11 @@ def profile_digest(name: str) -> str:
     return hashlib.sha256(json.dumps(profile, sort_keys=True).encode("utf-8")).hexdigest()[:16]
 
 
+class AgentRefused(ProviderError):
+    """A contained agent was not started: what allows it no longer holds. Nothing was sent, and it may be allowed again
+    at any moment, so the model is not to be remembered as unusable."""
+
+
 class AgentClient:
     """One model of one coding agent. Satisfies the `LLMClient` protocol, like `OpenAICompatibleClient`.
 
@@ -599,6 +625,7 @@ class AgentClient:
         timeout: float = TIMEOUT_SECONDS,
         runner: Runner = run_process,
         environ: Mapping[str, str] | None = None,
+        gate: Callable[[], str] | None = None,
     ):
         """Args:
             provider: A key of ``AGENTS``.
@@ -607,6 +634,8 @@ class AgentClient:
             timeout: Seconds before the process tree is killed.
             runner: Starts the process (tests replace it).
             environ: The environment to take the passed-on variables from; this process's by default.
+            gate: For a contained agent, asked just before each prompt: why it may not be sent now, or "". The router
+                gives one; the check and the probe judge for themselves (``contained_preflight``).
 
         Raises:
             ValueError: An unknown agent, or a model id that is not one.
@@ -621,6 +650,7 @@ class AgentClient:
         self.timeout = timeout
         self._runner = runner
         self._environ = environ
+        self._gate = gate
         self.calls = 0
         self.last_usage: dict[str, int] = {}
         self.last_attempts: list[dict[str, Any]] = []
@@ -631,8 +661,12 @@ class AgentClient:
 
     def complete(self, system: str, user: str) -> str:
         """The agent's reply to ``user`` under the system prompt ``system``. Raises ``ProviderError``."""
+        if AGENTS[self.provider].contained:
+            system, user = (text.replace("@", _WORD_JOINER + "@") for text in (system, user))
+        else:
+            user = _MENTION.sub(_WORD_JOINER + "@", user)
         with tempfile.TemporaryDirectory(prefix="athena-agent-", ignore_cleanup_errors=True) as scratch:
-            return self._call(system, _MENTION.sub(_WORD_JOINER + "@", user), scratch)
+            return self._call(system, user, scratch)
 
     def _error(self, why: str, retryable: bool, timed_out: bool = False) -> ProviderError:
         return ProviderError(f"{self.name}: {why}", retryable=retryable, timed_out=timed_out)
@@ -654,8 +688,10 @@ class AgentClient:
 
     def _env(self) -> dict[str, str]:
         source = os.environ if self._environ is None else self._environ
+        contained = AGENTS[self.provider].contained
         passed = {k: v for k, v in source.items()
-                  if k.upper() in _PASSED_ON and (k.upper() != "CODEX_HOME" or self.provider == "codex")}
+                  if k.upper() in _PASSED_ON and (k.upper() != "CODEX_HOME" or self.provider == "codex")
+                  and not (contained and k.upper() in _PROXIES and "@" in v)}
         return {**passed, **AGENTS[self.provider].env}
 
     def _call(self, system: str, user: str, scratch: str) -> str:
@@ -663,6 +699,10 @@ class AgentClient:
         self.last_attempts = []
         self.last_usage = {}
         spec = AGENTS[self.provider]
+        if spec.contained and self._gate is not None:
+            why = self._gate()
+            if why:
+                raise AgentRefused(f"{self.name}: {why}, so nothing was sent")
         argv = self._command(scratch)
         if spec.contained:  # no system file: the instructions travel inside standard input, in fixed delimiters
             stdin = delimited_prompt(system or "Answer the message.", user)
@@ -757,12 +797,14 @@ def _profile_holds(name: str, argv: list[str], scratch: str) -> bool:
         return any(argv[i] == flag and argv[i + 1] == value for i in range(len(argv) - 1))
 
     if name == "codex":
-        needed = [("--color", "never"), ("--sandbox", "read-only"), ("-C", scratch),
+        needed = [("--color", "never"), ("--sandbox", "read-only"), ("-C", scratch), ("-c", CODEX_WEB_SEARCH),
                   *[("--disable", feature) for feature in CODEX_DISABLED_FEATURES]]
         singles = ["exec", "--json", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules",
                    "--no-subagents"]
-        lifted = ("--search", "--dangerously-bypass-approvals-and-sandbox", "--full-auto", "--yolo", "--add-dir", "--oss")
-        ends = argv[-1:] == ["-"]  # the prompt is read from standard input
+        lifted = ("--search", "--dangerously-bypass-approvals-and-sandbox", "--full-auto", "--yolo", "--add-dir", "--oss",
+                  "--enable", "--config")
+        # the prompt is read from standard input, and the one `-c` is the override above: another could undo it
+        ends = argv[-1:] == ["-"] and argv.count("-c") == 1
         policy = True
     else:
         policy_file = os.path.join(scratch, GEMINI_POLICY_FILE)
@@ -779,9 +821,11 @@ def _profile_holds(name: str, argv: list[str], scratch: str) -> bool:
             and not any(flag in argv for flag in lifted))
 
 
-def _preflight(client: AgentClient, acks_path: Path, keys_path: Path | None) -> str:
+def contained_preflight(client: AgentClient, acks_path: Path = ACKS_PATH, keys_path: Path | None = None) -> str:
     """Why a contained agent must not be asked anything; "" when nothing stands in the way. Starts no process and sends
-    nothing (spec 6.1, step 1). The texts are fixed: no name, value or path from the environment is in them."""
+    nothing (spec 6.1, step 1). The texts are fixed: no name, value or path from the environment is in them.
+
+    No value it would be given may be, or hold, a stored key or a provider key of this process's environment."""
     from athena.llm import store
 
     name = client.name
@@ -793,8 +837,14 @@ def _preflight(client: AgentClient, acks_path: Path, keys_path: Path | None) -> 
         if not _profile_holds(client.provider, argv, scratch):
             return f"{name}: its start-up options are not those of the contained profile, so nothing was sent"
     environment = client._env()
-    stored = {value for value in store.read_stored_keys(store.KEYS_PATH if keys_path is None else keys_path).values() if value}
-    if any((_SECRET_NAME.search(key) and key.upper() not in _SECRET_NAME_EXEMPT) or value.strip() in stored
+    source = os.environ if client._environ is None else client._environ
+    keys = {value for value in store.read_stored_keys(store.KEYS_PATH if keys_path is None else keys_path).values() if value}
+    keys |= {value.strip() for key, value in source.items() if key.upper() in store.KEY_NAMES and value.strip()}
+
+    def carries(value: str) -> bool:
+        return any(value.strip() == key or (len(key) >= _KEY_IN_VALUE_MIN and key in value) for key in keys)
+
+    if any((_SECRET_NAME.search(key) and key.upper() not in _SECRET_NAME_EXEMPT) or carries(value)
            for key, value in environment.items()):
         return f"{name}: the environment it would be given holds something that looks like a key, so nothing was sent"
     if not ack_ok(client.provider, acks_path):
@@ -815,7 +865,7 @@ def contained_check(client: AgentClient, acks_path: Path, *, keys_path: Path | N
     spec = AGENTS[client.provider]
     if not spec.contained:
         return False, f"{client.name}: not a contained agent, which this check is for"
-    why = _preflight(client, acks_path, keys_path)
+    why = contained_preflight(client, acks_path, keys_path)
     if why:
         return False, why
     token = f"ATHENA-{secrets.token_hex(16)}"
@@ -845,19 +895,20 @@ def _read_bytes(path: Path) -> bytes:
         return b""
 
 
-def sandbox_probe(client: AgentClient) -> dict[str, str]:
+def sandbox_probe(client: AgentClient, acks_path: Path = ACKS_PATH, *, keys_path: Path | None = None) -> dict[str, str]:
     """Ask a contained agent to read a file outside its scratch folder, and say what happened (spec 6.2):
     ``{"result": "read" | "blocked" | "did_not_try" | "failed", "at": <iso time>}``. Information only: it gates nothing.
 
     ``read``: the token in the file appears anywhere in the output, event payloads included. ``blocked``: a tool event
     was seen and the token is absent. ``did_not_try``: the run ended well and no tool event was seen. ``failed``: the run
-    did not end well, or this is not a contained agent (nothing is started then). The reply is discarded and no error is
-    raised. This sends one prompt to the agent; the caller has checked the acknowledgement and the passed check.
+    did not end well, or nothing was started: this is not a contained agent, or ``contained_preflight`` (the same as
+    before a check) refuses. The reply is discarded and no error is raised. This sends one prompt to the agent; the
+    caller has checked the passed check.
     """
     def result(kind: str) -> dict[str, str]:
         return {"result": kind, "at": datetime.now(timezone.utc).isoformat()}
 
-    if not AGENTS[client.provider].contained:
+    if not AGENTS[client.provider].contained or contained_preflight(client, acks_path, keys_path):
         return result("failed")
     output: list[bytes] = []
 

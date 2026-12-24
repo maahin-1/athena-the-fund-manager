@@ -206,6 +206,34 @@ def test_a_probe_that_did_not_run_to_the_end_is_recorded_and_reported_as_a_failu
     assert world.record("codex")["probe"]["result"] == "failed"
 
 
+@pytest.mark.parametrize("name", CONTAINED)
+def test_probe_runs_the_preflight_and_starts_nothing_when_a_key_would_travel(world, monkeypatch, name):
+    world.ack(name)
+    assert check(name)["ok"]
+    world.argvs.clear()
+    world.prompts.clear()
+    store.set_key("OPENAI_API_KEY", "sk-test-0123456789", world.keys)
+    monkeypatch.setenv("NO_PROXY", "sk-test-0123456789")
+
+    got = check(name, probe=True)
+
+    assert got["ok"] is False and "key" in got["error"] and "sk-test" not in json.dumps(got)
+    assert world.argvs == [] and world.prompts == [] and "probe" not in world.record(name)
+
+
+def test_a_failed_probe_is_reported_and_an_earlier_read_stays(world):
+    world.ack("codex")
+    assert check("codex")["ok"]
+    assert check("codex", probe=True)["data"]["probe"]["result"] == "read"
+    earlier = world.record("codex")["probe"]
+    world.probe = "failed"
+
+    got = check("codex", probe=True)
+
+    assert got["ok"] is False and "probe" in got["error"]
+    assert world.record("codex")["probe"] == earlier
+
+
 def test_probe_is_refused_for_an_agent_that_is_not_contained(world):
     got = check("claude-code", probe=True)
 
