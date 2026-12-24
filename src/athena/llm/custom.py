@@ -211,32 +211,58 @@ def _checked_addresses(host: str, resolver: Resolver) -> list[str]:
 _connect = create_connection  # the one place a socket is opened; tests replace it
 
 
-def _pinned_connection(base: type, addresses: Sequence[str], track: Callable[[Any], None] | None = None) -> type:
+class _DeadlineHit(Exception):
+    """The watchdog's deadline passed (or it fired) before a connection could be made or kept. Carries no text."""
+
+
+def _kill(sock: Any) -> None:
+    for step in (lambda: sock.shutdown(socket.SHUT_RDWR), sock.close):
+        try:
+            step()
+        except Exception:  # noqa: BLE001 - already closed, detached or never connected
+            pass
+
+
+def _pinned_connection(base: type, addresses: Sequence[str], owner: Any = None) -> type:
     """``base`` (urllib3's HTTP or HTTPS connection) with its socket opened to one of the checked ``addresses`` only,
     never to a name looked up again. ``self.host`` stays the host name, so the Host header, the TLS server name and the
-    certificate check still use it. The peer of the connected socket must be one of the checked addresses."""
+    certificate check still use it. The peer of the connected socket must be one of the checked addresses.
+
+    With an ``owner`` (the pinned adapter): no address is tried once the owner is aborted or its deadline has passed,
+    each connect gets at most the time left, and every socket made is handed to the owner, which refuses and closes it
+    if it was aborted meanwhile (``_DeadlineHit``)."""
     allowed = {_address(a) for a in addresses}
 
     class Pinned(base):  # type: ignore[valid-type, misc]
         def _new_conn(self) -> Any:
             for ip in addresses:
+                timeout = self.timeout
+                if owner is not None:
+                    left = owner._gate()
+                    if left is not None:
+                        timeout = left if not isinstance(timeout, (int, float)) else min(timeout, left)
                 try:
-                    sock = _connect((ip, self.port), self.timeout, source_address=self.source_address,
+                    sock = _connect((ip, self.port), timeout, source_address=self.source_address,
                                     socket_options=self.socket_options)
                 except OSError:
                     continue
                 if _address(str(sock.getpeername()[0])) in allowed:
-                    if track is not None:
-                        track(sock)  # so a watchdog can shut it down while a connect or a read is blocked
+                    if owner is not None:
+                        owner._adopt(sock)  # a watchdog can now shut it down; or it is closed here and refused
                     return sock
                 sock.close()
+            if owner is not None:
+                owner._gate()  # a failure caused by the deadline reads as the deadline
             raise NewConnectionError(self, "no checked address could be reached")
 
         def connect(self) -> None:
-            super().connect()
-            if track is not None and getattr(self, "sock", None) is not None:
-                track(self.sock)  # the TLS-wrapped socket, once it replaces the raw one
-
+            try:
+                super().connect()
+                if owner is not None and getattr(self, "sock", None) is not None:
+                    owner._adopt(self.sock)  # the TLS-wrapped socket; refused if the deadline passed during the handshake
+            except _DeadlineHit:
+                self.close()
+                raise
 
     return Pinned
 
@@ -244,25 +270,75 @@ def _pinned_connection(base: type, addresses: Sequence[str], track: Callable[[An
 class _PinnedAdapter(HTTPAdapter):
     def __init__(self, addresses: Sequence[str]):
         self._addresses = tuple(addresses)
-        self._live: list[Any] = []
+        self._live: list[Any] = []  # sockets, to lower their read timeout
+        self._aliases: list[Any] = []  # dup handles of the same kernel sockets, which outlive an SSL wrap's detach
         self._lock = threading.Lock()
+        self._aborted = False
+        self._deadline_at: float | None = None
         super().__init__()
 
-    def _track(self, sock: Any) -> None:
+    def set_deadline(self, at: float | None) -> None:
+        """``at`` is a ``time.monotonic`` value; no connection is made after it."""
+        self._deadline_at = at
+
+    def _gate(self) -> float | None:
+        """The seconds left to the deadline (None if there is none); ``_DeadlineHit`` once aborted or past it."""
         with self._lock:
-            self._live.append(sock)
+            if self._aborted:
+                raise _DeadlineHit()
+        if self._deadline_at is None:
+            return None
+        left = self._deadline_at - time.monotonic()
+        if left <= 0:
+            raise _DeadlineHit()
+        return left
+
+    def _adopt(self, sock: Any) -> None:
+        """Keep ``sock`` so ``abort`` can reach it. After an abort the socket is shut and closed instead, and
+        ``_DeadlineHit`` is raised, so nothing opened after the deadline survives it."""
+        alias = None
+        dup = getattr(sock, "dup", None)
+        if callable(dup):
+            try:
+                alias = dup()
+            except Exception:  # noqa: BLE001 - an SSL socket cannot be duplicated
+                alias = None
+        with self._lock:
+            if not self._aborted:
+                self._live.append(sock)
+                if alias is not None:
+                    self._aliases.append(alias)
+                return
+        _kill(sock)
+        if alias is not None:
+            _kill(alias)
+        raise _DeadlineHit()
 
     def _sockets(self) -> list[Any]:
         with self._lock:
             return list(self._live)
 
     def abort(self) -> None:
-        """Shut down every socket this adapter dialled, so a read blocked in another thread ends at once."""
-        for sock in self._sockets():
+        """Shut down every socket this adapter dialled, now and from here on, so a blocked read, connect or handshake in
+        another thread ends at once."""
+        with self._lock:
+            self._aborted = True
+            everything = list(self._live) + list(self._aliases)
+        for sock in everything:
             try:
                 sock.shutdown(socket.SHUT_RDWR)
             except Exception:  # noqa: BLE001 - already closed, detached or not connected
                 pass
+
+    def close(self) -> None:
+        with self._lock:
+            everything = list(self._live) + list(self._aliases)
+        for sock in everything:
+            try:
+                sock.close()
+            except Exception:  # noqa: BLE001
+                pass
+        super().close()
 
     def tighten(self, seconds: float) -> None:
         """Lower the per-read timeout of every live socket to ``seconds``."""
@@ -275,9 +351,9 @@ class _PinnedAdapter(HTTPAdapter):
     def init_poolmanager(self, *args: Any, **kwargs: Any) -> None:
         super().init_poolmanager(*args, **kwargs)
         http = type("PinnedHTTPPool", (HTTPConnectionPool,), {
-            "ConnectionCls": _pinned_connection(HTTPConnection, self._addresses, self._track)})
+            "ConnectionCls": _pinned_connection(HTTPConnection, self._addresses, self)})
         https = type("PinnedHTTPSPool", (HTTPSConnectionPool,), {
-            "ConnectionCls": _pinned_connection(HTTPSConnection, self._addresses, self._track)})
+            "ConnectionCls": _pinned_connection(HTTPSConnection, self._addresses, self)})
         self.poolmanager.pool_classes_by_scheme = {"http": http, "https": https}
 
 
@@ -292,6 +368,9 @@ class _PinnedSession(requests.Session):
 
     def abort(self) -> None:
         self.pinned.abort()
+
+    def set_deadline(self, at: float | None) -> None:
+        self.pinned.set_deadline(at)
 
     def tighten(self, seconds: float) -> None:
         self.pinned.tighten(seconds)
@@ -463,12 +542,16 @@ def guarded_get(
                 live.append(session)
                 if expired.is_set():
                     raise fixed(_MSG_TIMED_OUT, timed_out=True)
+                set_deadline = getattr(session, "set_deadline", None)
+                if callable(set_deadline):
+                    set_deadline(due)
                 response = session.get(url, **kwargs)
                 return _read_capped(response, prefix, due, getattr(session, "tighten", None))
         except ProviderError:
             raise
         except Exception as error:  # noqa: BLE001 - the library's text may hold the URL or the key; nothing of it is kept
-            if expired.is_set() or isinstance(error, requests.exceptions.Timeout):
+            if (expired.is_set() or isinstance(error, (requests.exceptions.Timeout, _DeadlineHit))
+                    or time.monotonic() >= due):
                 raise fixed(_MSG_TIMED_OUT, timed_out=True) from None
             raise fixed(_MSG_UNREACHED) from None
         finally:

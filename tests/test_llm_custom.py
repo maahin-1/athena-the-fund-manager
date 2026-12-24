@@ -737,7 +737,8 @@ class LoopbackServer:
     """A one-purpose HTTP server on 127.0.0.1 (a local host, so the address checks pass it without any exception).
     ``behave(conn, record)`` runs per connection after the request head was read; ``record`` counts bytes handed out."""
 
-    def __init__(self, behave):
+    def __init__(self, behave, http=True):
+        self.http = http
         self.sent = 0
         self.stop = threading.Event()
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -767,8 +768,8 @@ class LoopbackServer:
     def _serve(self, conn):
         conn.settimeout(5)
         try:
-            head = b""
-            while b"\r\n\r\n" not in head:
+            head = b"" if self.http else conn.recv(4096)
+            while self.http and b"\r\n\r\n" not in head:
                 head += conn.recv(4096)
             head, _, rest = head.partition(b"\r\n\r\n")
             for line in head.lower().split(b"\r\n"):
@@ -828,8 +829,8 @@ def loopback(monkeypatch):
     monkeypatch.setattr(custom, "_connect", dial)
     servers = []
 
-    def make(behave):
-        servers.append(LoopbackServer(behave))
+    def make(behave, http=True):
+        servers.append(LoopbackServer(behave, http))
         return servers[-1]
 
     yield make
@@ -940,3 +941,185 @@ def test_guarded_get_each_read_is_held_to_the_time_left(monkeypatch):
     assert reply.body == b"ab"
     assert asked["timeout"] == 7.0  # the smaller of the asked timeout, read_timeout and deadline
     assert len(tightened) == 2 and all(0 < t <= 30.0 for t in tightened)
+
+
+# ---- the watchdog is sticky: nothing dialled or wrapped after the deadline survives it ----
+
+
+class RecSock:
+    def __init__(self, peer="93.184.216.34"):
+        self.peer = peer
+        self.calls = []
+
+    def getpeername(self):
+        return (self.peer, 80)
+
+    def shutdown(self, how):
+        self.calls.append("shutdown")
+
+    def close(self):
+        self.calls.append("close")
+
+    def settimeout(self, seconds):
+        self.calls.append(("settimeout", seconds))
+
+
+def _drip_body_finite(conn, server):
+    server.send(conn, b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n")
+    for _ in range(30):  # six seconds at most, so a call that is not cut fails the test instead of hanging it
+        if server.stop.is_set():
+            return
+        server.send(conn, b"x")
+        time.sleep(0.2)
+
+
+def _drip_headers_finite(conn, server):
+    server.send(conn, b"HTTP/1.1 200 OK\r\nX-Pad: ")
+    for _ in range(30):  # a header line that does not end for six seconds; no body chunk ever reaches the reader
+        if server.stop.is_set():
+            return
+        server.send(conn, b"x")
+        time.sleep(0.2)
+
+
+def _drip_tls(conn, server):
+    server.send(conn, b"\x16\x03\x03\x40\x00")  # a TLS record header promising 16 KiB, then a byte every 0.2 s
+    for _ in range(30):
+        if server.stop.is_set():
+            return
+        server.send(conn, b"\x02")
+        time.sleep(0.2)
+
+
+def test_adapter_abort_is_sticky_a_socket_adopted_afterwards_is_closed():
+    adapter = custom._PinnedAdapter(["93.184.216.34"])
+    early = RecSock()
+    adapter._adopt(early)
+    adapter.abort()
+    assert "shutdown" in early.calls
+    late = RecSock()
+    with pytest.raises(custom._DeadlineHit):
+        adapter._adopt(late)
+    assert late.calls[:2] == ["shutdown", "close"]
+    with pytest.raises(custom._DeadlineHit):
+        adapter._gate()
+
+
+def test_a_connection_does_not_try_the_next_address_once_aborted(monkeypatch):
+    from urllib3.connection import HTTPConnection
+
+    adapter = custom._PinnedAdapter(["93.184.216.34", "8.8.8.8"])
+    dialled = []
+
+    def fake_connect(address, timeout, **kwargs):
+        dialled.append(address[0])
+        adapter.abort()  # the deadline arrives while the first address is being tried
+        raise OSError("blackholed")
+
+    monkeypatch.setattr(custom, "_connect", fake_connect)
+    conn = custom._pinned_connection(HTTPConnection, ["93.184.216.34", "8.8.8.8"], adapter)("api.example.com", 80)
+    with pytest.raises(custom._DeadlineHit):
+        conn._new_conn()
+    assert dialled == ["93.184.216.34"]
+
+
+def test_a_connect_timeout_is_limited_to_the_time_left(monkeypatch):
+    from urllib3.connection import HTTPConnection
+
+    adapter = custom._PinnedAdapter(["93.184.216.34"])
+    adapter.set_deadline(time.monotonic() + 0.3)
+    given = []
+
+    def fake_connect(address, timeout, **kwargs):
+        given.append(timeout)
+        return RecSock()
+
+    monkeypatch.setattr(custom, "_connect", fake_connect)
+    conn = custom._pinned_connection(HTTPConnection, ["93.184.216.34"], adapter)("api.example.com", 80, timeout=10)
+    conn._new_conn()
+    assert 0 < given[0] <= 0.3
+    adapter.set_deadline(time.monotonic() - 1)
+    with pytest.raises(custom._DeadlineHit):
+        conn._new_conn()
+    assert len(given) == 1  # nothing was dialled past the deadline
+
+
+def test_a_connection_finished_after_the_abort_is_closed_not_kept():
+    """The post-connect re-check: the TLS handshake ended after the deadline, so the connection is shut and refused."""
+    adapter = custom._PinnedAdapter(["93.184.216.34"])
+    wrapped = RecSock()
+
+    class Base:
+        sock = None
+
+        def connect(self):
+            self.sock = wrapped
+            adapter.abort()  # the watchdog fired while the handshake was running
+
+        def close(self):
+            self.sock = None
+
+    conn = custom._pinned_connection(Base, ["93.184.216.34"], adapter)()
+    with pytest.raises(custom._DeadlineHit):
+        conn.connect()
+    assert wrapped.calls[:2] == ["shutdown", "close"]
+    assert conn.sock is None
+
+
+def test_guarded_get_a_blackholed_first_address_does_not_outlive_the_deadline(loopback, monkeypatch):
+    """The first address never answers; when it gives up the deadline has passed, and the second (a dripping server)
+    must not be dialled and kept."""
+    server = loopback(_drip_headers_finite)
+    real = custom._connect
+    seen = []
+
+    def dial(address, timeout, **kwargs):
+        seen.append((address[0], timeout))
+        if address[0] == "::1":
+            time.sleep(timeout + 0.2)  # a SYN nobody answers; the give-up lands after the watchdog has fired
+            raise OSError("timed out")
+        return real(("127.0.0.1", address[1]), timeout)
+
+    monkeypatch.setattr(custom, "_connect", dial)
+    guarded = custom.guarded_get(server.base, lambda host: ["::1", "127.0.0.1"], deadline=1.0, read_timeout=30.0)
+    started = time.monotonic()
+    with pytest.raises(ProviderError) as caught:
+        guarded(server.base + "/models")
+    assert str(caught.value) == TIMED_OUT and caught.value.timed_out is True
+    assert time.monotonic() - started < 2.0
+    assert not _timers()
+
+
+def test_guarded_get_the_next_address_gets_only_the_time_left(loopback, monkeypatch):
+    server = loopback(_drip_headers_finite)
+    real = custom._connect
+    seen = []
+
+    def dial(address, timeout, **kwargs):
+        seen.append(timeout)
+        if address[0] == "::1":
+            time.sleep(0.5)
+            raise OSError("refused")
+        return real(("127.0.0.1", address[1]), timeout)
+
+    monkeypatch.setattr(custom, "_connect", dial)
+    guarded = custom.guarded_get(server.base, lambda host: ["::1", "127.0.0.1"], deadline=1.0, read_timeout=30.0)
+    started = time.monotonic()
+    with pytest.raises(ProviderError) as caught:
+        guarded(server.base + "/models")
+    assert str(caught.value) == TIMED_OUT
+    assert seen[1] <= 0.55, seen  # not the full 1.0 s again
+    assert time.monotonic() - started < 2.0
+
+
+def test_guarded_get_a_dripping_tls_handshake_is_cut_at_the_deadline(loopback):
+    """A byte every 0.2 s never trips the 1 s socket timeout; only the watchdog reaches a handshake in progress."""
+    server = loopback(_drip_tls, http=False)
+    base = f"https://127.0.0.1:{server.port}/v1"
+    guarded = custom.guarded_get(base, lambda host: ["127.0.0.1"], deadline=1.0, read_timeout=30.0)
+    started = time.monotonic()
+    with pytest.raises(ProviderError) as caught:
+        guarded(base + "/models")
+    assert str(caught.value) == TIMED_OUT and caught.value.timed_out is True
+    assert 0.9 <= time.monotonic() - started < 2.0
+    assert not _timers()
