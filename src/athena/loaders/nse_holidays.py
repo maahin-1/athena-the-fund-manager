@@ -49,7 +49,14 @@ class NseHolidayLoader:
     def refresh(self, dataset: str = DATASET, since: Any = None) -> RefreshResult:
         if dataset != DATASET:
             raise ValueError(f"this loader only provides {DATASET!r}, got {dataset!r}")
-        days = parse_holidays(self._fetch())
+        try:
+            payload = self._fetch()
+        except (ValueError, OSError) as exc:
+            # NSE often answers this feed with an empty or HTML body (a bad JSON parse is a ValueError) or drops the
+            # connection (OSError, which every ``requests`` error is). Say so as an athena error, so the caller carries
+            # on with a weekends-only calendar instead of the whole analysis stopping on "Expecting value".
+            raise EmptyRefreshError(f"NSE's holiday feed gave no usable data ({type(exc).__name__})") from exc
+        days = parse_holidays(payload)
         now = self._clock()
         by_year: dict[int, list[date]] = {}
         for day in days:

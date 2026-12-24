@@ -124,3 +124,29 @@ def test_a_feed_that_never_answers_returns_the_last_error_instead_of_raising():
 def test_a_feed_that_answers_first_time_is_not_retried_or_waited_for():
     loader, waits = FlakyLoader(0), []
     assert refresh_with_retry(loader, sleep=waits.append) is None and loader.calls == 1 and waits == []
+
+
+# ---- NSE answering with an empty or non-JSON body, or the request failing, must not escape as a bare ValueError / OSError
+
+import json  # noqa: E402
+
+
+def _empty_body():
+    return json.loads("")  # what ``requests`` raises as JSONDecodeError("Expecting value: line 1 column 1 (char 0)")
+
+
+def _refused():
+    raise ConnectionError("connection reset by peer")
+
+
+@pytest.mark.parametrize("fetch", [_empty_body, _refused])
+def test_a_feed_that_gives_no_data_is_an_athena_error_the_caller_can_survive(fetch):
+    loader = NseHolidayLoader(DataStore(), fetch=fetch, clock=lambda: NOW)
+    with pytest.raises(EmptyRefreshError, match="holiday"):
+        loader.refresh()
+
+
+def test_refresh_with_retry_returns_the_error_for_a_feed_that_answers_with_an_empty_body():
+    loader, waits = NseHolidayLoader(DataStore(), fetch=_empty_body, clock=lambda: NOW), []
+    error = refresh_with_retry(loader, attempts=3, sleep=waits.append)
+    assert isinstance(error, EmptyRefreshError) and waits == [1.0, 2.0]
