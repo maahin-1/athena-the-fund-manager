@@ -1,7 +1,8 @@
 """The ``status`` tool (is the dashboard up, how are the jobs, is the data fresh, which keys are set), the
-``models_status`` tool (how models are reached) and the ``models_check`` tool (may a coding agent be used as a model).
-The first two only read; ``models_check`` sends one prompt to the agent and records the result. Keys are entered in the
-dashboard."""
+``models_status`` tool (how models are reached), the ``models_check`` tool (may a coding agent be used as a model) and the
+``models_refresh`` tool (fetch the model names each route offers). The first two only read; ``models_check`` sends one
+prompt to the agent and records the result; ``models_refresh`` asks no model, only for a list of names, and records it.
+Keys are entered in the dashboard."""
 from __future__ import annotations
 
 import json
@@ -11,6 +12,7 @@ from datetime import datetime, timezone
 from athena.agent.envelope import fail, ok
 from athena.agent.tools import Param, Tool, redact, register
 from athena.contracts import AthenaError
+from athena.llm import models_lists
 from athena.llm.agent_client import AGENTS, find_agent, run_process
 from athena.llm.budget import USAGE_PATH, Meter
 from athena.llm.envfile import DEFAULT_ENV_FILE as ENV_FILE
@@ -226,6 +228,27 @@ register(
         run=_check_agent,
         read_only=False,
         calls_model=True,
+    )
+)
+
+
+def _refresh_models(args: dict) -> dict:
+    routes = args.get("route")
+    if routes is not None and not (isinstance(routes, list) and all(isinstance(route, str) for route in routes)):
+        raise ValueError("route must be a list of route names")
+    # an empty list is every route, as leaving it out is; an unknown name is a ValueError that does not repeat it
+    return ok({"routes": models_lists.refresh(routes or None)})
+
+
+register(
+    Tool(
+        name="models_refresh",
+        summary="Fetch the model names each route offers (OpenRouter, OpenAI, NVIDIA, other APIs, Codex) and save them in .athena/model_lists.json; "
+                "no prompt is sent, OpenRouter's list is fetched without a key, and a provider key goes only to its own address",
+        params=(Param("route", str, "a route to refresh (openrouter, openai, nvidia, codex, custom:<name>); all of them when left out",
+                      required=False, many=True),),
+        run=_refresh_models,
+        read_only=False,
     )
 )
 

@@ -490,3 +490,38 @@ def test_status_says_a_key_stored_from_the_dashboard_is_set_and_shows_no_value(q
 
     assert _states(res["data"]["keys"]) == {"OPENROUTER_API_KEY": "not set", "NVIDIA_API_KEY": "not set", "OPENAI_API_KEY": "set"}
     assert "stored-value" not in json.dumps(res)
+
+
+def test_models_refresh_is_a_tool_that_writes_and_asks_no_model():
+    tool = tools.REGISTRY["models_refresh"]
+    assert tool.cli_path == ["models", "refresh"]
+    assert tool.read_only is False and tool.calls_model is False
+    assert "model call" not in tool.summary.lower()
+    (param,) = tool.params
+    assert (param.name, param.required, param.many, param.kind) == ("route", False, True, str)
+
+
+def test_models_refresh_command_passes_every_route_and_prints_the_result(monkeypatch, capsys):
+    seen = []
+
+    def fake_refresh(routes=None, *, now=None):
+        seen.append(routes)
+        return {"openrouter": {"source": "detected", "shown": 2, "total": 2, "error": None}}
+
+    monkeypatch.setattr(t_status.models_lists, "refresh", fake_refresh)
+    assert cli.main(["models", "refresh"]) == 0
+    res = _only_line(capsys)
+    assert res["ok"] is True and res["data"] == {"routes": {"openrouter": {"source": "detected", "shown": 2, "total": 2, "error": None}}}
+    assert cli.main(["models", "refresh", "--route", "openrouter", "--route", "custom:ollama", "--route", "openai", "codex"]) == 0
+    _only_line(capsys)
+    assert seen == [None, ["openrouter", "custom:ollama", "openai", "codex"]]  # repeated flags add up, none is dropped
+
+
+def test_models_refresh_unknown_route_is_a_failure_that_does_not_repeat_it(monkeypatch, capsys):
+    called = []
+    monkeypatch.setattr(t_status.models_lists, "GET", lambda *a, **k: called.append(a) or None)
+    assert cli.main(["models", "refresh", "--route", "sk-looks-like-a-key"]) == 1
+    res = _only_line(capsys)
+    assert res["ok"] is False and "sk-looks-like-a-key" not in json.dumps(res) and called == []
+    assert tools.call("models_refresh", {"route": "openai"})["ok"] is False  # a string is not a list of routes
+    assert tools.call("models_refresh", {"route": [3]})["ok"] is False

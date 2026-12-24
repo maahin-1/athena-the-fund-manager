@@ -1,21 +1,40 @@
-"""Detected model lists: parsing a provider's answer, grouping the ids, and the cache file ``.athena/model_lists.json``.
+"""Detected model lists: fetching them (``refresh``), parsing a provider's answer, grouping the ids, and the cache file
+``.athena/model_lists.json``.
 
 An answer is untrusted. Every id must fullmatch ``agent_client.MODEL_ID`` or it is dropped; no id, body or key reaches an
-error text, a log line or the cache; an answer of a shape not known parses to an empty list. Nothing here fetches: the
-refresh lives elsewhere and goes through its own seams. The cache holds no key, only ids, groups, times and fixed texts."""
+error text, a log line or the cache; an answer of a shape not known parses to an empty list. The cache holds no key, only
+ids, groups, times and fixed texts.
+
+``refresh`` is the only code here that reaches out, and it does so through four seams the tests replace: ``GET`` (the
+three built-in providers), ``RESOLVER`` (an other API's host lookup; the other API's request itself goes through
+``custom.guarded_get``), ``RUNNER`` (``codex debug models``) and ``find_agent``. A key goes to its own route's fixed URL
+and nowhere else; the OpenRouter list is public and is fetched with no key. No agent's own folder (``~/.codex``,
+``~/.claude``, ``~/.gemini``) is ever opened: the Codex list is Codex's own standard output."""
 from __future__ import annotations
 
 import hashlib
 import json
+import tempfile
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from athena.llm.agent_client import MODEL_ID
+import requests
+
+from athena.llm import custom
+from athena.llm.agent_client import MODEL_ID, find_agent, launch_argv, reduced_environment, run_process
+from athena.llm.envfile import DEFAULT_ENV_FILE as SETTINGS_FILE
 from athena.llm.envfile import PROJECT_ROOT
-from athena.llm.store import write_private
+from athena.llm.store import (
+    KEYS_PATH,
+    SETTINGS_PATH,
+    environment_key,
+    load_settings,
+    read_stored_keys,
+    write_private,
+)
 
 LISTS_PATH = PROJECT_ROOT / ".athena" / "model_lists.json"
 LIST_BODY_MAX = 2_097_152  # 2 MiB of an HTTP answer
@@ -195,3 +214,263 @@ def stale(record: Mapping[str, Any] | None, now: float) -> bool:
 def now_iso(now: float | None = None) -> str:
     """The time as the cache writes it: ISO 8601, UTC."""
     return datetime.fromtimestamp(time.time() if now is None else now, timezone.utc).isoformat(timespec="seconds")
+
+
+# ---- refresh -------------------------------------------------------------------------------------------------------
+
+GET: Callable[..., Any] = requests.get  # the one HTTP call for the built-in providers; tests replace it
+RUNNER = run_process  # starts ``codex debug models``; tests replace it
+RESOLVER = custom.default_resolver  # the host lookup of an other API; tests replace it
+ENVIRON: Mapping[str, str] | None = None  # the process environment a provider key is looked up in; None is os.environ
+_REAL_GET = requests.get  # an injected GET reaches an other API unpinned, so only a replaced one is passed on to it
+
+FIXED_URLS: dict[str, str] = {
+    "openrouter": "https://openrouter.ai/api/v1/models",
+    "openai": "https://api.openai.com/v1/models",
+    "nvidia": "https://integrate.api.nvidia.com/v1/models",
+}
+_KEY_NAMES = {"openai": "OPENAI_API_KEY", "nvidia": "NVIDIA_API_KEY"}  # openrouter has none: its list is public
+_CHUNK = 65_536
+
+# Every text a refresh can record or return. Nothing else ever does: not a body, not a vendor's message, not a key, not a URL.
+ERR_UNREACHED = "could not be reached"
+ERR_TIMED_OUT = "timed out"
+ERR_TOO_LARGE = "the list was too large"
+ERR_REDIRECT = "answered with a redirect; nothing more was sent"
+ERR_NOT_SAVED = "the list could not be saved"
+ERR_PRIVATE = custom._MSG_PRIVATE_NOW
+ERR_UNRESOLVED = custom._MSG_UNRESOLVED
+ERR_OTHER_HOST = "the address is not this route's own; nothing was sent"
+SKIP_NO_KEY = "no key is set"
+SKIP_NOT_SET_UP = "this connection is not set up"
+SKIP_NOT_FOUND = "the codex command was not found"
+SKIP_UNDETECTABLE = "this agent has no command that lists its models"
+
+
+class _ListError(Exception):
+    """A refresh that failed; its text is one of the fixed ones above and is the only thing that is kept."""
+
+
+def _http_status_text(status: object, keyed: bool) -> str:
+    """The fixed text for an answer that is not a 2xx one. The body is never part of it."""
+    if not isinstance(status, int) or isinstance(status, bool):
+        return ERR_UNREACHED
+    if 300 <= status < 400:
+        return ERR_REDIRECT
+    if keyed and status in (401, 403):
+        return f"the key was refused (HTTP {status})"
+    return f"answered HTTP {status}"
+
+
+def _no_auth(request: Any) -> Any:
+    """An ``auth`` that changes nothing, so ``requests`` does not look for a ``.netrc`` login for the host."""
+    return request
+
+
+def _fetch_http(route: str, url: str, key: str) -> bytes:
+    """The body of ``GET url`` for a built-in provider. ``url`` must be that route's own fixed one, so a key can go nowhere
+    else; ``openrouter`` is sent none (its list is public). No redirect is followed, no proxy is read, the body is
+    streamed and at most ``LIST_BODY_MAX`` bytes long, and every failure is a ``_ListError`` with a fixed text."""
+    if FIXED_URLS.get(route) != url:
+        raise _ListError(ERR_OTHER_HOST)
+    headers = {"Accept": "application/json"}
+    keyed = route != "openrouter" and bool(key)
+    if keyed:
+        headers["Authorization"] = f"Bearer {key}"
+    deadline = time.monotonic() + LIST_TIMEOUT
+    response: Any = None
+    try:
+        response = GET(url, headers=headers, timeout=LIST_TIMEOUT, allow_redirects=False, stream=True,
+                       proxies={"http": None, "https": None}, auth=_no_auth)
+        status = getattr(response, "status_code", None)
+        if not isinstance(status, int) or isinstance(status, bool) or not 200 <= status < 300:
+            raise _ListError(_http_status_text(status, keyed))
+        body = bytearray()
+        for chunk in response.iter_content(_CHUNK):
+            body += chunk
+            if len(body) > LIST_BODY_MAX:
+                raise _ListError(ERR_TOO_LARGE)
+            if time.monotonic() > deadline:
+                raise _ListError(ERR_TIMED_OUT)
+        return bytes(body)
+    except _ListError:
+        raise
+    except requests.exceptions.Timeout:
+        raise _ListError(ERR_TIMED_OUT) from None
+    except Exception:  # noqa: BLE001 - the library's text can hold the URL, a header or the key; none of it is kept
+        raise _ListError(ERR_UNREACHED) from None
+    finally:
+        _close(response)
+
+
+def _close(response: Any) -> None:
+    close = getattr(response, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:  # noqa: BLE001 - closing must never replace the real outcome
+            pass
+
+
+def _fetch_custom(conn: custom.CustomConnection) -> bytes:
+    """The body of ``<base_url>/models`` of an other API, through ``custom.guarded_get`` (fresh address check, pinned
+    session, no redirect, capped body). The key sent is that connection's own stored one; the environment is not read."""
+    from athena.llm.store import custom_key
+
+    key = custom_key(conn.id, KEYS_PATH)
+    headers = {"Accept": "application/json"}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    guarded = custom.guarded_get(conn.base_url, RESOLVER, get=None if GET is _REAL_GET else GET, label="")
+    try:
+        reply = guarded(conn.base_url + "/models", headers=headers, timeout=LIST_TIMEOUT)
+    except Exception as exc:  # noqa: BLE001 - only the guard's own fixed texts are passed on, and as ours
+        status = getattr(exc, "status", None)
+        text = str(exc) if status is None else ""
+        if isinstance(status, int) and 300 <= status < 400:
+            raise _ListError(ERR_REDIRECT) from None
+        if getattr(exc, "timed_out", False):
+            raise _ListError(ERR_TIMED_OUT) from None
+        if text == custom._MSG_TOO_LARGE:
+            raise _ListError(ERR_TOO_LARGE) from None
+        if text in (ERR_PRIVATE, ERR_UNRESOLVED):
+            raise _ListError(text) from None
+        raise _ListError(ERR_UNREACHED) from None
+    if not 200 <= reply.status_code < 300:
+        raise _ListError(_http_status_text(reply.status_code, bool(key)))
+    return reply.body
+
+
+class _Stdout(bytes):
+    """What ``_fetch_codex`` returns: the bytes, and whether they came from ``--bundled``."""
+
+    bundled: bool = False
+
+
+def _codex_run(path: str, extra: tuple[str, ...], scratch: str, env: dict[str, str]) -> bytes:
+    try:
+        argv = [*launch_argv(path), "debug", "models", *extra]
+        result = RUNNER(argv, b"", scratch, env, CODEX_LIST_TIMEOUT)
+    except (OSError, ValueError):
+        raise _ListError(ERR_UNREACHED) from None
+    if result.timed_out:
+        raise _ListError(ERR_TIMED_OUT)
+    if result.returncode != 0:
+        raise _ListError(ERR_UNREACHED)
+    out = bytes(result.stdout)
+    if len(out) > CODEX_LIST_MAX:
+        raise _ListError(ERR_TOO_LARGE)
+    if not parse_codex_catalogue(out)[0]:
+        raise _ListError(NOT_A_LIST)
+    return out
+
+
+def _fetch_codex(path: str) -> bytes:
+    """The standard output of ``codex debug models``, else of ``codex debug models --bundled`` (offline; its
+    ``bundled`` attribute is then True). Fixed argv, no prompt, the reduced environment (no API key; ``CODEX_HOME`` is
+    passed on so Codex finds its own login) and an empty scratch directory. Codex's own folder is never opened. Raises
+    ``_ListError`` with the fixed text of the first failure when neither works."""
+    env = reduced_environment()
+    first: _ListError | None = None
+    with tempfile.TemporaryDirectory(prefix="athena-agent-", ignore_cleanup_errors=True) as scratch:
+        for extra in ((), ("--bundled",)):
+            try:
+                out = _Stdout(_codex_run(path, extra, scratch, env))
+            except _ListError as error:
+                first = first or error
+                continue
+            out.bundled = bool(extra)
+            return out
+    assert first is not None
+    raise first
+
+
+def _provider_key(route: str) -> str:
+    """The key of a built-in provider: the process environment or the settings file first, then the dashboard's store
+    (the router's order). Never printed or logged."""
+    name = _KEY_NAMES[route]
+    return environment_key(name, SETTINGS_FILE, ENVIRON) or read_stored_keys(KEYS_PATH).get(name, "")
+
+
+def _skipped(why: str) -> dict[str, Any]:
+    return {"source": "skipped", "shown": 0, "total": 0, "error": why}
+
+
+def _detect(route: str, connections: Mapping[str, custom.CustomConnection]) -> tuple[str, str, list[dict[str, str]], int] | dict[str, Any]:
+    """``(source, scope, models, total)`` of one route, or a skip result when it cannot be tried. Raises ``_ListError``."""
+    if route in FIXED_URLS:
+        key = ""
+        if route != "openrouter":
+            key = _provider_key(route)
+            if not key:
+                return _skipped(SKIP_NO_KEY)
+        models, total = parse_openai_style(_fetch_http(route, FIXED_URLS[route], key), route)
+        return "detected", "", models, total
+    if route.startswith("custom:"):
+        conn = connections.get(route[len("custom:"):])
+        if conn is None:
+            return _skipped(SKIP_NOT_SET_UP)
+        models, total = parse_openai_style(_fetch_custom(conn), route)
+        return "detected", scope_of(conn.base_url), models, total
+    if route == "codex":
+        path = find_agent("codex")
+        if path is None:
+            return _skipped(SKIP_NOT_FOUND)
+        out = _fetch_codex(path)
+        models, total = parse_codex_catalogue(out)
+        return ("bundled" if getattr(out, "bundled", False) else "detected"), "", models, total
+    return _skipped(SKIP_UNDETECTABLE)
+
+
+def _refresh_route(route: str, at: str, connections: Mapping[str, custom.CustomConnection]) -> dict[str, Any]:
+    scope = ""
+    try:
+        found = _detect(route, connections)
+        if isinstance(found, dict):
+            return found
+        source, scope, models, total = found
+        if not models:
+            raise _ListError(NOT_A_LIST)
+        error: str | None = None
+    except _ListError as exc:
+        source, models, total, error = "failed", [], 0, str(exc)
+    except Exception:  # noqa: BLE001 - nothing that went wrong is repeated
+        source, models, total, error = "failed", [], 0, ERR_UNREACHED
+    if route.startswith("custom:"):
+        conn = connections.get(route[len("custom:"):])
+        scope = scope_of(conn.base_url) if conn is not None else scope
+    try:
+        save_list(route, {"at": at, "source": source, "scope": scope, "error": error, "models": models}, LISTS_PATH)
+    except (OSError, ValueError):
+        return {"source": "failed", "shown": 0, "total": 0, "error": ERR_NOT_SAVED}
+    if source == "failed":  # the older list stays; say how many of it are shown
+        kept = usable(load_lists(LISTS_PATH), route, scope)
+        shown = len(kept["models"]) if kept is not None else 0
+        return {"source": source, "shown": shown, "total": shown, "error": error}
+    return {"source": source, "shown": len(models), "total": total, "error": error}
+
+
+def refresh(routes: Sequence[str] | None = None, *, now: float | None = None) -> dict[str, dict[str, Any]]:
+    """Fetch and cache the model list of each route: ``{route: {source, shown, total, error}}``.
+
+    ``routes`` is every route that can be listed when None (``openrouter``, ``openai``, ``nvidia``, each saved other API,
+    ``codex``). ``source`` is ``detected``, ``bundled``, ``failed`` or ``skipped`` (nothing was tried: no key, the agent is
+    not installed, the connection is gone, or the agent has no listing command; nothing is cached then). A failure keeps
+    the route's older list and records only a fixed text; ``shown`` and ``total`` then count that older list. Never raises
+    for a fetch; raises ``ValueError`` (no route echoed) for a route that cannot be one."""
+    if isinstance(routes, (str, bytes)):
+        raise ValueError("routes must be a list of route names")
+    wanted: list[str] = []
+    if routes is not None:
+        try:
+            wanted = list(dict.fromkeys(routes))
+        except TypeError:
+            raise ValueError("unknown route") from None
+        if not all(_known_route(route) for route in wanted):
+            raise ValueError("unknown route")
+    settings = load_settings(SETTINGS_PATH)
+    connections = {conn.id: conn for conn in (settings.custom if settings is not None else ())}
+    if routes is None:
+        wanted = ["openrouter", "openai", "nvidia", *(f"custom:{conn_id}" for conn_id in connections), "codex"]
+    at = now_iso(now)
+    return {route: _refresh_route(route, at, connections) for route in wanted}
