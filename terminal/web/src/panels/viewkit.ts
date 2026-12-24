@@ -16,6 +16,10 @@ export function why(status: number, body: unknown): string {
   return typeof error === 'string' && error ? error : `the server answered ${status}`;
 }
 
+/** Ask the server to fetch some routes' model lists again. It sends no prompt. */
+export const postRefresh = (routes: readonly string[] | 'all'): Promise<Response> =>
+  fetch('/api/models/refresh', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ routes }) });
+
 export const row = (cls = ''): HTMLElement => el('div', `set-row ${cls}`.trim());
 
 export function checkbox(label: string, on: boolean, disabled: boolean, onChange: (on: boolean) => void, cls: string): HTMLElement {

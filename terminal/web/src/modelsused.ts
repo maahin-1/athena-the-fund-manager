@@ -8,6 +8,8 @@ export interface ModelUsed {
   fallback: boolean;
   fromCache: number;
   badge: Record<string, string>;
+  /** Set only when a coding agent whose tools cannot be switched off gave an answer. */
+  contained?: boolean;
 }
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -30,6 +32,7 @@ function readRow(v: unknown): ModelUsed | null {
     fallback,
     fromCache: typeof fromCache === 'number' && Number.isFinite(fromCache) && fromCache > 0 ? Math.floor(fromCache) : 0,
     badge: shown,
+    ...(v.contained === true ? { contained: true } : {}),
   };
 }
 
@@ -63,6 +66,21 @@ export function modelsUsedText(rows: ModelUsed[]): { text: string; warn: boolean
     const named = parts.length > 0 ? parts.join(' · ') : unwrap(r.answered[0] ?? r.asked);
     return { text: `${who} ${named}${cache}`, warn: false };
   });
+}
+
+const CONTAINED_LABELS: Record<string, string> = { codex: 'Codex', 'gemini-cli': 'Gemini CLI' };
+
+/** What the line adds after the roles (more-agents design 4.7): one note for each contained agent that answered. An answer in which such an agent used a tool is refused, so none were used. */
+export function containedNotes(rows: ModelUsed[]): string[] {
+  const names = new Set<string>();
+  for (const r of rows) {
+    if (!r.contained) continue;
+    for (const source of r.answered) {
+      const label = CONTAINED_LABELS[unwrap(source).split(':', 1)[0]!];
+      if (label) names.add(label);
+    }
+  }
+  return [...names].map((name) => `(${name}: tools could not be switched off; none were used)`);
 }
 
 const WS = new Set([' ', '\t', '\n', '\r']);

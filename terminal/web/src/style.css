@@ -828,10 +828,13 @@ abbr.fact { text-decoration: underline dotted; cursor: help; }
 .picker-select, .picker-other-route, .picker-other-id { flex: 1; min-width: 100px; max-width: 100%; box-sizing: border-box; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 3px; padding: 2px 4px; font: inherit; }
 .picker-badge { display: flex; flex-wrap: wrap; gap: 0 10px; }
 .picker-badge-id { font-family: Consolas, monospace; overflow-wrap: anywhere; }
-.picker-problem, .picker-view-problem, .picker-issue, .picker-conflict, .picker-id-note, .picker-unsupported, .picker-tools-note, .picker-empty-text, .picker-route-off, .picker-same-family { overflow-wrap: anywhere; }
+.picker-problem, .picker-view-problem, .picker-issue, .picker-conflict, .picker-id-note, .picker-unsupported, .picker-tools-note, .picker-empty-text, .picker-route-off, .picker-same-family, .picker-list { overflow-wrap: anywhere; }
 .picker-same-family:empty { display: none; }
 .picker-conflict:empty, .picker-id-note:empty { display: none; }
 .picker-save { align-self: flex-start; }
+.picker-lists { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.picker-refresh { align-self: flex-start; }
+.picker-refresh-note { overflow-wrap: anywhere; }
 /* connections area of the chat column */
 .conn { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 /* Other APIs: every field shrinks with the column (it can be about 180 px wide) and nothing makes the view scroll sideways */
@@ -854,6 +857,10 @@ abbr.fact { text-decoration: underline dotted; cursor: help; }
 .conn-key-input { flex: 1; min-width: 80px; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 3px; padding: 2px 4px; font: inherit; }
 .conn-hint, .conn-install, .conn-reason, .conn-connect-note, .conn-agent-note, .conn-check-result, .conn-warning, .conn-problem { overflow-wrap: anywhere; }
 .conn-warning { color: var(--label); }
+.conn-ack-box { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.conn-ack-text { overflow-wrap: anywhere; color: var(--label); }
+.conn-ack-line { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.conn-probe, .conn-signin-note { overflow-wrap: anywhere; }
 .conn-models { margin: 0; padding-left: 16px; overflow-wrap: anywhere; }
 /* broker guide (Connections view and the Portfolio empty state) */
 .broker-guide { display: flex; flex-direction: column; gap: 6px; }

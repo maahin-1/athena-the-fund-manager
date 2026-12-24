@@ -70,6 +70,7 @@ let brokers: Record<string, unknown>;
 let oauth: { status: number; body: unknown };
 let login: { status: number; body: unknown };
 let checkAnswer: Record<string, unknown>;
+let ackAnswer: { status: number; body: unknown; then?: Record<string, unknown> };
 let calls: { method: string; url: string; body: Record<string, unknown> | null }[];
 let opened: ReturnType<typeof vi.spyOn>;
 
@@ -83,6 +84,7 @@ beforeEach(() => {
   oauth = { status: 200, body: { url: AUTH } };
   login = { status: 200, body: { agent: 'claude-code', started: true, next: 'Finish signing in in the window that opened, then press Check.' } };
   checkAnswer = { state: 'idle', agent: null, result: null };
+  ackAnswer = { status: 200, body: {} };
   calls = [];
   opened = vi.spyOn(window, 'open').mockImplementation(() => null);
   vi.stubGlobal(
@@ -95,6 +97,10 @@ beforeEach(() => {
       if (url === '/api/brokers/guide') return respond(200, brokers);
       if (url === '/api/models/oauth/openrouter') return respond(oauth.status, oauth.body);
       if (url.startsWith('/api/models/agents/') && url.endsWith('/login')) return respond(login.status, login.body);
+      if (url.startsWith('/api/models/agents/') && url.endsWith('/ack')) {
+        if (ackAnswer.then) conn = ackAnswer.then; // what the server says on the next read
+        return respond(ackAnswer.status, ackAnswer.body);
+      }
       if (url === '/api/models/check') return respond(method === 'POST' ? 202 : 200, checkAnswer);
       if (url.startsWith('/api/models/keys/')) return method === 'PUT' ? respond(204, null) : respond(200, {});
       if (url === '/api/models/settings') return respond(200, {});
@@ -381,6 +387,169 @@ describe('coding agents', () => {
   });
 });
 
+const CODEX_ACK = 'Codex is OpenAI’s coding agent. Its own tools cannot be switched off. <b>Athena cannot guarantee</b> that it will not read files on this computer.';
+const GEMINI_INSTALL = 'Install Gemini CLI (npm install -g @google/gemini-cli), run gemini once in your own terminal and choose Sign in with Google, then come back and press Check.';
+const codex = (over: Record<string, unknown> = {}) =>
+  agent({ name: 'codex', label: 'Codex', state: 'needs_ack', contained: true, acknowledged: false, ack_text: CODEX_ACK, ack_version: 'codex-2026-12-24', signed_in: true, sign_in_note: '', probe: null, version: '0.179.0', ...over });
+const gemini = (over: Record<string, unknown> = {}) =>
+  agent({ name: 'gemini-cli', label: 'Gemini CLI', state: 'needs_ack', can_sign_in: false, contained: true, acknowledged: false, ack_text: 'Gemini CLI is Google’s coding agent.', ack_version: 'gemini-cli-2026-12-24', signed_in: null, sign_in_note: 'Athena cannot tell whether Gemini CLI is signed in until Check', probe: null, version: '0.9.0', ...over });
+const acked = (over: Record<string, unknown> = {}) => codex({ state: 'needs_check', acknowledged: true, ...over });
+
+describe('contained coding agents (Codex and Gemini CLI)', () => {
+  const agentRow = (name = 'codex'): HTMLElement => q(`.conn-agent[data-agent="${name}"]`);
+  const inRow = <T extends HTMLElement>(sel: string, name = 'codex'): T => agentRow(name)?.querySelector(sel) as T;
+  const ackBox = (): HTMLInputElement => inRow<HTMLInputElement>('.conn-agent-ack input');
+  const check = (name = 'codex'): HTMLButtonElement => inRow<HTMLButtonElement>('.conn-agent-check', name);
+  const toggle = (): HTMLInputElement => inRow<HTMLInputElement>('.conn-agent-on input');
+  const ackCalls = () => calls.filter((c) => c.url.endsWith('/ack'));
+
+  it('codex row ack box gates Check', async () => {
+    conn = connections({ agents: [codex()] });
+    await open();
+    expect(agentRow().querySelector('.conn-ack-text')!.textContent).toBe(CODEX_ACK); // the whole text, as text, before it can be accepted
+    expect(agentRow().querySelector('b')).toBeNull();
+    expect(ackBox().checked).toBe(false);
+    expect(ackBox().disabled).toBe(false);
+    expect(check().disabled).toBe(true);
+    expect(toggle().disabled).toBe(true);
+    expect(inRow('.conn-ack-withdraw')).toBeNull();
+    expect(document.querySelector('.conn-ack')).toBeNull(); // Claude Code's per-request box is not offered for it
+    ackAnswer = { status: 200, body: { agent: 'codex', acknowledged: true }, then: connections({ agents: [acked()] }) };
+    ackBox().click();
+    await settle();
+    expect(ackCalls()).toEqual([{ method: 'PUT', url: '/api/models/agents/codex/ack', body: { version: 'codex-2026-12-24' } }]);
+    expect(ackBox().checked).toBe(true);
+    expect(ackBox().disabled).toBe(true); // withdrawing has its own button
+    expect(inRow('.conn-ack-text').textContent).toBe(CODEX_ACK);
+    expect(check().disabled).toBe(false);
+    expect(toggle().disabled).toBe(true); // not until a check passed
+    check().click();
+    await settle();
+    expect(calls.find((c) => c.method === 'POST' && c.url === '/api/models/check')?.body).toEqual({ agent: 'codex' }); // no `acknowledged` in the request: the server reads the stored one
+  });
+
+  it('a refused acknowledgement shows the server text and stays unticked', async () => {
+    conn = connections({ agents: [codex()] });
+    ackAnswer = { status: 400, body: { error: 'that is not the version of the text now in this program; reload the page' } };
+    await open();
+    ackBox().click();
+    await settle();
+    expect(inRow('.conn-agent-note').textContent).toContain('reload the page');
+    expect(ackBox().checked).toBe(false);
+    expect(check().disabled).toBe(true);
+  });
+
+  it('a row that carries no warning text cannot be accepted', async () => {
+    conn = connections({ agents: [codex({ ack_text: '' })] });
+    await open();
+    expect(ackBox().disabled).toBe(true);
+    expect(check().disabled).toBe(true);
+  });
+
+  it('withdraw ack calls DELETE and repaints', async () => {
+    conn = connections({ agents: [codex({ state: 'connected', acknowledged: true, enabled: true })] });
+    await open();
+    ackAnswer = { status: 200, body: { agent: 'codex', acknowledged: false, picks_cleared: true }, then: connections({ agents: [codex()] }) };
+    inRow<HTMLButtonElement>('.conn-ack-withdraw').click();
+    await settle();
+    expect(ackCalls()).toEqual([{ method: 'DELETE', url: '/api/models/agents/codex/ack', body: null }]);
+    expect(ackBox().checked).toBe(false);
+    expect(check().disabled).toBe(true);
+    expect(toggle().checked).toBe(false);
+    expect(inRow('.conn-ack-withdraw')).toBeNull();
+  });
+
+  it('a checked agent can be switched on, and is never made the chosen agent', async () => {
+    conn = connections({ agents: [codex({ state: 'ready', acknowledged: true })] });
+    models = modelsStatus({ agents: [mAgent({ name: 'codex' })] });
+    await open();
+    expect(toggle().disabled).toBe(false);
+    toggle().click();
+    await settle();
+    expect(saves()[0]!.body).toMatchObject({ enabled: { codex: true }, agent: null });
+    expect(saves()[0]!.body).not.toHaveProperty('acknowledged');
+  });
+
+  it('an agent that is on can be switched off even when its check no longer passes', async () => {
+    conn = connections({ agents: [codex({ state: 'needs_check', acknowledged: true, enabled: true })] });
+    models = modelsStatus({ agents: [mAgent({ name: 'codex', enabled: true })] });
+    await open();
+    expect(toggle().disabled).toBe(false);
+    toggle().click();
+    await settle();
+    expect(saves()[0]!.body).toMatchObject({ enabled: { codex: false } });
+  });
+
+  it('check button names the plan', async () => {
+    conn = connections({ agents: [agent(), acked(), gemini({ state: 'needs_check', acknowledged: true })] });
+    await open();
+    expect(check().textContent).toBe('Check (sends one prompt on your ChatGPT plan)');
+    expect(check('gemini-cli').textContent).toBe('Check (sends one prompt on your Google account)');
+    expect(check('claude-code').textContent).toBe('Check');
+  });
+
+  it('the row head names the version and the sign-in', async () => {
+    conn = connections({ agents: [codex({ state: 'ready', acknowledged: true })] });
+    await open();
+    expect(inRow('.conn-state').textContent).toBe('installed 0.179.0 · signed in · ready to switch on');
+    conn = connections({ agents: [codex({ signed_in: false, version: '' })] });
+    await view!.refresh();
+    expect(inRow('.conn-state').textContent).toBe('not signed in · read and accept the warning');
+  });
+
+  it('probe is offered only after a passed check, posts probe and then shows its line', async () => {
+    conn = connections({ agents: [acked()] });
+    await open();
+    expect(inRow('.conn-agent-probe')).toBeNull();
+    conn = connections({ agents: [codex({ state: 'ready', acknowledged: true })] });
+    await view!.refresh();
+    const probe = inRow<HTMLButtonElement>('.conn-agent-probe');
+    expect(probe.textContent).toBe('Probe the sandbox (one more prompt)');
+    checkAnswer = { state: 'running', agent: 'codex', result: null, seconds: 2 };
+    probe.click();
+    await settle();
+    expect(calls.find((c) => c.method === 'POST' && c.url === '/api/models/check')?.body).toEqual({ agent: 'codex', probe: true });
+    expect(inRow('.conn-check-result').textContent).toContain('probing');
+    checkAnswer = { state: 'done', agent: 'codex', result: { ok: true, data: { agent: 'codex', version: '', reason: '' } } };
+    conn = connections({ agents: [codex({ state: 'ready', acknowledged: true, probe: { result: 'blocked', at: new Date(2026, 11, 24, 14, 2).toISOString() } })] });
+    await settle(POLL_MS);
+    expect(inRow('.conn-probe').textContent).toBe('Sandbox probe: blocked, 24 Dec 14:02 (one probe, one path; not a guarantee)');
+    expect(inRow('.conn-check-result').textContent).toBe('the probe finished'); // not "passed": a probe never changes the check
+  });
+
+  it('probe result drawn with textContent', async () => {
+    const at = new Date(2026, 11, 24, 9, 5).toISOString();
+    const rows: [string, string][] = [
+      ['read', 'Sandbox probe: it read a file outside its folder, 24 Dec 09:05 (one probe, one path; not a guarantee)'],
+      ['did_not_try', 'Sandbox probe: it did not try, 24 Dec 09:05 (one probe, one path; not a guarantee)'],
+      ['failed', 'Sandbox probe: the probe did not finish, 24 Dec 09:05 (one probe, one path; not a guarantee)'],
+    ];
+    conn = connections({ agents: [codex({ state: 'ready', acknowledged: true })] });
+    await open();
+    for (const [result, line] of rows) {
+      conn = connections({ agents: [codex({ state: 'ready', acknowledged: true, probe: { result, at } })] });
+      await view!.refresh();
+      expect(inRow('.conn-probe').textContent).toBe(line);
+    }
+    conn = connections({ agents: [codex({ state: 'ready', acknowledged: true, version: '<img src=x>', probe: { result: 'blocked', at: '<img src=x onerror=alert(1)>' } })] });
+    await view!.refresh();
+    expect(inRow('.conn-probe').textContent).toContain('<img src=x onerror=alert(1)>');
+    expect(inRow('.conn-state').textContent).toContain('<img src=x>');
+    expect(document.querySelector('.conn img')).toBeNull();
+  });
+
+  it('gemini row shows terminal instruction, no Sign in', async () => {
+    conn = connections({ agents: [gemini({ state: 'not_detected', found: false, install: GEMINI_INSTALL, sign_in_note: '', version: '' })] });
+    await open();
+    expect(inRow('.conn-install', 'gemini-cli').textContent).toBe(GEMINI_INSTALL);
+    expect(agentRow('gemini-cli').querySelector('button, input')).toBeNull();
+    conn = connections({ agents: [gemini()] });
+    await view!.refresh();
+    expect(inRow('.conn-signin-note', 'gemini-cli').textContent).toBe('Athena cannot tell whether Gemini CLI is signed in until Check');
+    expect(inRow('.conn-signin', 'gemini-cli')).toBeNull();
+  });
+});
+
 describe('what is not supported', () => {
   it('Antigravity, Codex and Gemini CLI show not supported with their reasons and no Sign in button', async () => {
     conn = connections({ agents: [agent(), agent({ name: 'codex', label: 'Codex', state: 'not_supported', supported: false, reason: 'codex cannot be locked down', can_sign_in: true /* a server that says so is not believed */ }), agent({ name: 'gemini-cli', label: 'Gemini CLI', state: 'not_supported', supported: false, reason: 'Athena does not support Gemini CLI as a model yet', can_sign_in: true })] });
@@ -584,7 +753,7 @@ describe('other APIs (OpenAI-compatible)', () => {
   it('other coding tools row shows reason, no input for a program', async () => {
     await open();
     const box = q('.conn-tools');
-    expect(box.textContent).toContain('Other coding tools (Codex, opencode, any command-line tool)');
+    expect(box.textContent).toContain('Other coding tools (opencode, any command-line tool)');
     expect(box.textContent).toContain(NOTE);
     expect(box.textContent).toContain('docs/agents.md');
     expect(box.querySelector('input, textarea, select, button, a')).toBeNull(); // nothing to type a program, path or flag into
@@ -727,5 +896,79 @@ describe('other APIs (OpenAI-compatible)', () => {
       expect(q('.conn-custom-problem').textContent, id).toBe(R_ID);
     }
     expect(customCalls()).toEqual([]);
+  });
+});
+
+describe('the model lists are asked for again when a connection changes', () => {
+  const refreshes = () => calls.filter((c) => c.method === 'POST' && c.url === '/api/models/refresh').map((c) => c.body!.routes);
+  const listed = (name: string, stale: boolean) => ({ route: name, label: name, kind: 'api', usable: true, state: 'connected', reason: '', models: [], list: { source: 'built-in', at: null, stale, error: null, shown: 0, total: 0 } });
+
+  it('once on open for stale lists', async () => {
+    picker = pickerView({ routes: [listed('openai', true), listed('nvidia', false)], judge_other_family: true });
+    await open();
+    await view!.refresh();
+    expect(refreshes()).toEqual([['openai']]);
+  });
+
+  it('after a key is saved or deleted', async () => {
+    conn = connections({ providers: [prov({ name: 'nvidia', connect: ['key'], state: 'connected' })] });
+    await open();
+    q<HTMLInputElement>('.conn-provider[data-provider="nvidia"] .conn-key-input').value = 'nv-1';
+    q<HTMLButtonElement>('.conn-provider[data-provider="nvidia"] .conn-key-save').click();
+    await settle();
+    q<HTMLButtonElement>('.conn-provider[data-provider="nvidia"] .conn-key-delete').click();
+    await settle();
+    expect(refreshes()).toEqual([['nvidia'], ['nvidia']]);
+  });
+
+  it('after OpenRouter is connected', async () => {
+    await open();
+    q<HTMLButtonElement>('.conn-provider[data-provider="openrouter"] .conn-connect').click();
+    await settle();
+    expect(refreshes()).toEqual([]);
+    conn = connections({ providers: [prov({ state: 'off' })] });
+    await settle(POLL_MS);
+    expect(refreshes()).toEqual([['openrouter']]);
+  });
+
+  it('after another API is saved, and not when the save is refused', async () => {
+    await open();
+    fillForm();
+    q<HTMLButtonElement>('.conn-custom-save').click();
+    await settle();
+    expect(refreshes()).toEqual([['custom:ollama']]);
+    customAnswer = { status: 400, body: { error: 'no' } };
+    fillForm({ id: 'other' });
+    q<HTMLButtonElement>('.conn-custom-save').click();
+    await settle();
+    expect(refreshes()).toHaveLength(1);
+  });
+
+  it('after Codex passes its check, and not after a probe', async () => {
+    const codexRow = agent({ name: 'codex', label: 'Codex', state: 'ready', contained: true, acknowledged: true, ack_text: 'w', ack_version: 'codex-2026-12-24' });
+    conn = connections({ agents: [codexRow] });
+    await open();
+    checkAnswer = { state: 'running', agent: 'codex', result: null };
+    q<HTMLButtonElement>('.conn-agent[data-agent="codex"] .conn-agent-check').click();
+    await settle();
+    checkAnswer = { state: 'done', agent: 'codex', result: { ok: true, data: { version: '1', reason: 'passed' } } };
+    await settle(POLL_MS);
+    expect(refreshes()).toEqual([['codex']]);
+    checkAnswer = { state: 'running', agent: 'codex', result: null };
+    q<HTMLButtonElement>('.conn-agent[data-agent="codex"] .conn-agent-probe').click();
+    await settle();
+    checkAnswer = { state: 'done', agent: 'codex', result: { ok: true, data: {} } };
+    await settle(POLL_MS);
+    expect(refreshes()).toHaveLength(1);
+  });
+
+  it('a connection whose server lists its models does not put them in the form as if they had been typed', async () => {
+    const found = ['a', 'b', 'c'].map((id) => ({ model: id, label: id, cost: 'local', family: 'unknown', family_name: 'Unknown', line: 'Unknown', source: 'detected', group: 'chat' }));
+    picker = pickerView({ routes: [customRoute({ models: found })] });
+    await open();
+    expect(q('.conn-custom-row[data-custom="ollama"] .conn-custom-models-text').textContent).toBe('3 models listed by the server');
+    q<HTMLButtonElement>('.conn-custom-row[data-custom="ollama"] .conn-custom-edit').click();
+    expect(q<HTMLInputElement>('.conn-custom-models').value).toBe('');
+    expect(q('.conn-custom-retype').textContent).toContain('type the model ids again');
   });
 });
