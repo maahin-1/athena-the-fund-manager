@@ -38,10 +38,25 @@ def test_tier_models_are_in_the_catalogue():
             assert model in {e.model for e in entries_for(provider)}, (provider, model)
 
 
-def test_codex_and_gemini_have_no_entries():
-    assert entries_for("codex") == ()
-    assert entries_for("gemini-cli") == ()
+CODEX_IDS = ["default", "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol",
+             "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5"]
+GEMINI_IDS = ["default", "auto", "pro", "flash", "flash-lite"]
+
+
+def test_codex_and_gemini_entries_are_sourced():
+    assert [e.model for e in entries_for("codex")] == CODEX_IDS
+    assert [e.model for e in entries_for("gemini-cli")] == GEMINI_IDS
+    for route in ("codex", "gemini-cli"):
+        assert {e.cost for e in entries_for(route)} == {"subscription"}
     assert entries_for("nope") == ()
+
+
+def test_cost_of_agent_routes_is_subscription():
+    from athena.llm.agent_client import AGENTS
+    for route in AGENTS:
+        assert cost_of(route, "anything") == "subscription"
+    assert cost_of("codex", "gpt-6.2-sol") == "subscription"
+    assert cost_of("gemini-cli", "unlisted") == "subscription"
 
 
 def test_cost_of_free_suffix_and_nvidia():
