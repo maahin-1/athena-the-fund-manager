@@ -205,13 +205,15 @@ Every answer is `{ok, data, as_of}` or `{ok: false, error, hint}`. A rating come
 
 The terminal has two columns at its right edge, each of which collapses to a thin strip.
 
-**Portfolio column.** It shows the connected broker's funds and holdings with profit or loss, and the paper book on a second tab. It only reads: it calls `funds()` and `holdings()` and nothing else, so it cannot place, cancel or kill an order. Each holding is priced from a live quote if there is one, otherwise from the stored daily close labelled with its day. A broker that cannot be read shows `not connected: <reason>` instead of an empty book. With no broker set up it says how to connect one.
+**Portfolio column.** It shows the connected broker's funds and holdings with profit or loss, and the paper book on a second tab. It only reads: it calls `funds()` and `holdings()` and nothing else, so it cannot place, cancel or kill an order. Each holding is priced from a live quote if there is one, otherwise from the stored daily close labelled with its day. A broker that cannot be read shows `not connected: <reason>` instead of an empty book. With no broker set up it gives a step-by-step guide: one card per broker with the settings it needs (shown only as set or not set), what was checked against its documentation, whether it was tested with a real account (none of them has been), and a button that copies the check command.
 
-![Portfolio column with the Broker and Paper tabs and the note shown when no broker is connected](assets/dashboard-portfolio-column.png)
+![Portfolio column with the Broker and Paper tabs and the broker guide shown when no broker is connected](assets/dashboard-portfolio-column.png)
 
-**Chat column.** It answers questions and runs Athena through the same tool registry as the `athena` command, under a policy table (`src/athena/chat/policy.py`). Collapsed, it is a strip; the arrow opens it.
+**Chat column.** It answers questions and runs Athena through the same tool registry as the `athena` command, under a policy table (`src/athena/chat/policy.py`). Collapsed, it is a strip; the arrow opens it. A strip above the chat names the model that will answer, with its family and whether it is an API or a coding agent. It has four tabs: Chat, Connections, Settings and Help.
 
-![Chat column, open, with its Settings, Help and Clear buttons](assets/dashboard-chat-open-empty.png)
+![Chat column, open, with the model strip and the Chat, Connections, Settings and Help tabs](assets/dashboard-chat-open-empty.png)
+
+**Quick answers.** A plain question such as "price of TCS" is answered without a model: the name is matched exactly against the stored universe and the answer is the last stored daily close with its day, labelled as not a live price. A name that is not an exact match, or any other question, goes to the model. A turn of this kind takes about a second.
 
 - Reads (status, research, a stored verdict, fundamentals, valuation, screen, search) run at once. A tool runs only when the model's answer names it in one fixed JSON form and the policy allows it. A message gets at most 8 steps.
 - Anything that changes state or spends model calls (a fresh analysis or verdict, a backtest, a paper order) stops at a **confirm card**: Run or Dismiss. A card can be clicked for 15 minutes.
@@ -221,15 +223,19 @@ The terminal has two columns at its right edge, each of which collapses to a thi
 
 > **Placeholder for the maintainer:** a screenshot of a real chat conversation with a confirm card belongs here. It needs a real model, so it is not included yet.
 
-**Settings** (the Settings button in the chat column) keep provider keys, the provider order, the coding agent, the judge preference and the broker-tools switch. A key is shown back only as "set" or "not set". The providers are listed in the order saved in that install; the built-in order is OpenRouter, then NVIDIA, then OpenAI.
+**Connections** shows which model routes are usable and lets you connect them: OpenRouter (sign in with your OpenRouter account, or paste a key), OpenAI and NVIDIA keys, and the Claude Code coding agent (installed, signed in, switched on, checked). Codex, Gemini CLI and Antigravity are listed as not supported, each with the reason. A key is shown back only as "set" or "not set". The broker guide and the notes are here too.
 
-![Settings: keys, providers, coding agent with its warning, judge and chat options](assets/dashboard-chat-settings.png)
+![Connections: OpenRouter, OpenAI and NVIDIA keys, Claude Code, and the routes that are not supported (top of the tab)](assets/dashboard-connections.png)
 
-**First run and help.** The first time the page opens, a "Before you start" screen says what Athena is, that it is not investment advice, that trading is paper by default and what leaves your computer. It stays until you press "I understand". The same text is the help page ([docs/help.md](docs/help.md)), available from the Help button.
+**Settings** keep the provider order, the judge preference and the chat options (broker tools, free model tiers, quick answers). The providers are listed in the order saved in that install; the built-in order is OpenRouter, then NVIDIA, then OpenAI.
+
+![Settings: provider order, vendor-terms warning, judge and chat options](assets/dashboard-chat-settings.png)
+
+**First run and help.** The first time the page opens, a "Before you start" screen says what Athena is, that it is not investment advice, that trading is paper by default and what leaves your computer. It stays until you press "I understand". The same text is the help page ([docs/help.md](docs/help.md)), available from the Help tab.
 
 ![First-run screen](assets/dashboard-first-run-dialog.png)
 
-![Help page in the chat column](assets/dashboard-help-page.png)
+![Help tab (top of the page)](assets/dashboard-help-page.png)
 
 **Safety of the page.** Each start of the terminal makes a random launch token, kept in memory and put in the page it serves. Every private `/api/` route (chat, keys, settings, portfolio and the rest) needs it, and the Host and Origin headers are checked, so another web page cannot drive the chat or read the portfolio. The token does not stop another program on your computer. Details: [docs/agents.md](docs/agents.md#dashboard-safety).
 
