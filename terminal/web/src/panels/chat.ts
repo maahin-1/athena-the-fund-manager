@@ -1,6 +1,7 @@
 import { badgeText, CHAT_FOOTER, DEFAULT_WIDE_PX, FIRST_POLL_MS, FIRST_POLL_WINDOW_MS, liveCardId, LOST_CONTACT, MAX_POLL_FAILURES, messageToSend, MESSAGE_MAX, noticeFor, POLL_MS, readHistory, RETRY_POLL_MS, readJob, stepText, STRIP_PX, type ChatCard, type ChatEntry, type JobStatus, type ModelBadge } from '../chat';
 import { readConnections, type ConnectionsData } from '../connections';
 import { HELP_TEXT, renderHelp } from '../helptext';
+import { modelsUsedLine } from '../verdictview';
 import { el, Panel, type AppContext } from './base';
 import { ConnectionsView } from './connectionsview';
 import { SettingsView } from './settingsview';
@@ -450,6 +451,8 @@ export class ChatPanel extends Panel {
     if (e.role === 'tool') {
       const box = el('details', `chat-msg chat-tool${e.ok === false ? ' chat-tool-bad' : ''}`);
       box.append(el('summary', '', `tool: ${e.tool ?? 'unknown'}${e.ok === false ? ' (failed)' : ''}`), el('div', 'chat-text', e.text));
+      const models = modelsUsedLine(e.modelsUsed);
+      if (models) box.append(models);
       return box;
     }
     if (e.role === 'card' && e.card) return this.cardNode(e.card, live === e.card.id);
@@ -465,6 +468,8 @@ export class ChatPanel extends Panel {
       for (const line of card.lines) list.append(el('li', '', line));
       box.append(list);
     }
+    const models = modelsUsedLine(card.modelsUsed);
+    if (models) box.append(models);
     if (live) {
       const run = el('button', 'btn chat-card-run', 'Run');
       const dismiss = el('button', 'btn chat-card-dismiss', 'Dismiss');
