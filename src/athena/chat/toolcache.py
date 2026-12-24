@@ -93,7 +93,7 @@ def storable(name: str, result: dict) -> bool:
 
 def cacheable(name: str) -> bool:
     """Whether a call of this tool may be kept: it names its sources, is read-only, runs without a click, calls no model and is no broker tool."""
-    tool = tools.load_all().get(name)
+    tool = tools.REGISTRY.get(name) or tools.load_all().get(name)  # a tool already registered needs no other tool module: a quote does not load the backtester
     rule = policy.RULES.get(name)
     return (
         tool is not None and rule is not None and bool(tool.cache_sources) and tool.read_only and not tool.calls_model

@@ -317,6 +317,19 @@ class Warehouse:
         names = [d[0] for d in cursor.description]
         return [dict(zip(names, row, strict=True)) for row in cursor.fetchall()]
 
+    def screen_rows_for(self, symbols: Iterable[str], columns: Iterable[str] | None = None) -> list[dict[str, Any]]:
+        """The screen rows of only these symbols (the ones that exist, in no set order), each as a dict of `columns` (every column of the row when None), in symbol order. The same values `screen_rows` gives for
+        those rows, without reading the thousands of others. The symbols go into the query as quoted text, not as parameters: the first parameterised query of a process makes DuckDB
+        load its numpy, pandas and pyarrow support, about a second, which a one-row lookup must not pay."""
+        wanted = list(dict.fromkeys(symbols))
+        if not wanted:
+            return []
+        literals = ", ".join("'" + str(symbol).replace("'", "''") + "'" for symbol in wanted)
+        cursor = self._con.execute(f"SELECT * FROM screen WHERE symbol IN ({literals}) ORDER BY symbol")
+        names = [d[0] for d in cursor.description]
+        rows = [dict(zip(names, row, strict=True)) for row in cursor.fetchall()]
+        return rows if columns is None else [{name: row.get(name) for name in columns} for row in rows]  # a column the table lacks (an old database) is None, as `screen_rows` rows give with .get
+
     def packet(self, symbol: str, kind: str) -> dict[str, Any] | None:
         """A stored packet with where it came from: {"packet", "flags", "data_as_of", "built_at"}, or None."""
         row = self._con.execute("SELECT data_as_of, built_at, flags, payload FROM packets WHERE symbol = ? AND kind = ?", [symbol, kind]).fetchone()
