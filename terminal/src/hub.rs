@@ -134,9 +134,7 @@ impl Hub {
     }
 
     pub fn update(&self, quote: Quote, now: Instant) {
-        // every price the hub is given goes into today's bars, at the exchange's time when the quote has one
         let at = quote.exchange_ms.filter(|ms| *ms > 100_000_000_000).map(|ms| ms / 1000).unwrap_or_else(|| chrono::Utc::now().timestamp());
-        self.2.record(&quote.symbol, quote.last, quote.volume, at);
         let mut g = self.0.lock().unwrap();
         let previous_stream_at = g.quotes.get(&quote.symbol).and_then(|e| e.stream_at);
         let stream_at = match quote.source {
@@ -148,6 +146,8 @@ impl Hub {
                 previous_stream_at
             }
         };
+        // every accepted price goes into today's bars, at the exchange's time when the quote has one
+        self.2.record(&quote.symbol, quote.last, quote.volume, at);
         // An identical quote changes nothing for the pages, so it keeps its revision (no frame is sent); only the stream's freshness moves.
         if let Some(e) = g.quotes.get_mut(&quote.symbol) {
             if e.quote == quote {
@@ -328,6 +328,15 @@ mod tests {
         hub.update(sample("SBIN", 810.0, Source::Stream), t0);
         hub.update(sample("SBIN", 790.0, Source::Poll), t0 + Duration::from_secs(5));
         assert_eq!(hub.frame(c).unwrap().0[0].last, 810.0);
+    }
+
+    #[test]
+    fn a_rejected_poll_leaves_the_chart_bars_alone() {
+        let hub = Hub::new();
+        let t0 = Instant::now();
+        hub.update(sample("SBIN", 810.0, Source::Stream), t0);
+        hub.update(sample("SBIN", 790.0, Source::Poll), t0 + Duration::from_secs(5));
+        assert!(hub.live_bars().bars("SBIN", 60).iter().all(|b| b.l == 810.0 && b.c == 810.0));
     }
 
     #[test]
