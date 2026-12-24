@@ -17,6 +17,7 @@ export class PickerPanel {
   readonly element = section('Models for the analysis', 'picker');
   private readonly body = el('div', 'picker-body');
   private readonly openConnections: (() => void) | undefined;
+  private readonly onView: ((v: PickerView) => void) | undefined;
   private view: PickerView | null = null;
   private problem = '';
   private saving = false;
@@ -30,8 +31,9 @@ export class PickerPanel {
   private conflictEl: HTMLElement | null = null;
   private idNotes = new Map<string, HTMLElement>();
 
-  constructor(opts: { openConnections?: () => void } = {}) {
+  constructor(opts: { openConnections?: () => void; onView?: (v: PickerView) => void } = {}) {
     this.openConnections = opts.openConnections;
+    this.onView = opts.onView;
     this.element.append(this.body);
     this.paint();
     void this.refresh();
@@ -56,6 +58,7 @@ export class PickerPanel {
         if (next) {
           const keep = !reset && this.view !== null && this.dirty();
           this.view = next;
+          this.onView?.(next); // the Settings note names who receives broker data from the saved chat pick
           if (!keep) this.reset(next);
           if (!keepProblem) this.problem = '';
         } else this.problem = UNREADABLE;

@@ -24,6 +24,8 @@ export interface PickerRoute {
   usable: boolean;
   state: string;
   reason: string;
+  /** Whether broker data may be sent here: a custom connection on this computer. Only the server says so; false when it does not. */
+  privateOk: boolean;
   models: PickerModel[];
 }
 
@@ -71,7 +73,7 @@ function readRoute(r: unknown): PickerRoute | null {
     models.push(one);
   }
   const kind = r.kind === 'agent' || r.kind === 'custom' ? r.kind : 'api';
-  return { route: r.route, label: str(r.label) || r.route, kind, usable: r.usable, state: str(r.state) ?? '', reason: str(r.reason) ?? '', models };
+  return { route: r.route, label: str(r.label) || r.route, kind, usable: r.usable, state: str(r.state) ?? '', reason: str(r.reason) ?? '', privateOk: r.private_ok === true, models };
 }
 
 function readPick(p: unknown): ShownPick | null | undefined {
