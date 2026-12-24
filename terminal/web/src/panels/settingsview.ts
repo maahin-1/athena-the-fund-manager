@@ -37,14 +37,16 @@ export class SettingsView {
     void this.refresh();
   }
 
-  async refresh(): Promise<void> {
+  /** Read the settings again. `keepProblem` is for a refused save: the server's refusal stays on the page while the controls are redrawn from what is really saved. */
+  async refresh(keepProblem = false): Promise<void> {
     try {
       const r = await fetch('/api/models/status');
       const body = await json(r);
       if (this.disposed) return;
       if (r.ok) {
         this.status = readStatus(body);
-        this.problem = this.status ? '' : 'the server sent model settings this page cannot read';
+        if (!this.status) this.problem = 'the server sent model settings this page cannot read';
+        else if (!keepProblem) this.problem = '';
       } else this.problem = why(r.status, body);
     } catch {
       if (this.disposed) return;
@@ -75,7 +77,7 @@ export class SettingsView {
       this.problem = 'the server could not be reached';
     }
     void this.picker.refresh(); // the judge rule and the provider order both change what the picker may offer and refuse
-    await this.refresh();
+    await this.refresh(true); // the answer to this save (the refusal text, or none) stays; the controls show what is saved
   }
 
   private async saveChat(change: (c: ChatSettings) => void): Promise<void> {
@@ -91,7 +93,7 @@ export class SettingsView {
     } catch {
       this.problem = 'the server could not be reached';
     }
-    await this.refresh();
+    await this.refresh(true);
   }
 
   // ---- drawing -------------------------------------------------------------------------------------------------------------------------
