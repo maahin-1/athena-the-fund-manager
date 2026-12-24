@@ -20,6 +20,7 @@ NOW = datetime(2026, 12, 21, 10, 0, tzinfo=IST)
 TOKEN = "PAPERTOKEN-7f3a9c1d5b2e8a40"
 NOTICE = "Software-generated rating, not investment advice."
 TOO_LONG = "That is too long to show in full on a confirm card, so I will not ask you to approve it. Save it from the Strategy panel instead."
+TOO_LONG_PLAIN = "That is too long to show in full on a confirm card, so I will not ask you to approve it."
 ORDER = {"symbol": "SBIN", "side": "BUY", "quantity": 5, "price": 800.0, "reason": "a test"}
 
 
@@ -754,9 +755,29 @@ def test_an_order_card_too_long_to_show_is_not_made(chat):
 
     result = chat.send("buy", FakeLLM(say("trade_preview", **ORDER)), call, broker_tools=True)
 
-    assert (result.reply, result.card, result.stopped) == (TOO_LONG, None, "error")
+    assert (result.reply, result.card, result.stopped) == (TOO_LONG_PLAIN, None, "error")
     assert [name for name, _ in call.made] == ["trade_preview"]
     assert chat.files("pending.json") == "" and TOKEN not in chat.files()
+
+
+@pytest.mark.parametrize("step,message", [(say("strategies_save", name="Long", strategy="y" * 11_000), TOO_LONG),
+                                          (say("jobs_off", name="y" * 11_000), TOO_LONG_PLAIN),
+                                          (say("trade_preview", **ORDER), TOO_LONG_PLAIN)],
+                         ids=["strategy", "tool", "order"])
+def test_a_card_too_long_after_a_click_still_says_what_ran(chat, tmp_path, monkeypatch, step, message):
+    from athena.strategies import saved
+
+    monkeypatch.setattr(saved, "SAVED_PATH", tmp_path / "strategies.json")
+    first = chat.send("go", FakeLLM(say("analyse", symbol="SBIN")))
+    long = preview()
+    long["data"]["lines"] = ["z" * 11_000]
+    call = FakeCall(trade_preview=long)
+
+    result = chat.click(first.card.id, FakeLLM(step), call, broker_tools=True)
+
+    assert (result.reply, result.card, result.stopped) == ("analyse ran (done). " + message, None, "error")
+    assert call.made[0] == ("analyse", {"symbol": "SBIN"})
+    assert history.open_cards(chat.root, NOW) == set()
 
 
 def test_card_lines_are_split_not_cut():

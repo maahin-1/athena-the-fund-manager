@@ -68,6 +68,7 @@ STEP_LIMIT = f"I stopped at the step limit ({protocol.MAX_STEPS} steps) before f
 NO_CARD = "That card is no longer waiting: it has run, was dismissed or has expired. Ask again."
 EMPTY = "The model gave an empty answer."
 CARD_TOO_LONG = "That is too long to show in full on a confirm card, so I will not ask you to approve it. Save it from the Strategy panel instead."
+CARD_TOO_LONG_PLAIN = "That is too long to show in full on a confirm card, so I will not ask you to approve it."  # every card but a strategy save
 TOKEN_KEPT = "token kept for the confirm card"
 FAST_SAY = "looked up directly"
 SCREEN_TOO_LONG = "the whole market is too long to show; call screen with symbols, or with sort and limit, or call quote"
@@ -185,11 +186,14 @@ class _Turn:
         return str(getattr(self.llm, "last_source", "")) if self.steps > 0 and self.route == "model" else ""
 
     def ask(self, kind: Literal["tool", "paper_order"], tool: str, args: dict, title: str, lines: list[str], steps_left: int,
-            secret: str | None = None) -> TurnResult:
-        """End the turn with a card; when it cannot be shown in full, with ``CARD_TOO_LONG`` and nothing waiting."""
+            secret: str | None = None, done: str = "") -> TurnResult:
+        """End the turn with a card; when it cannot be shown in full, with a reply that says so and nothing waiting.
+
+        ``done`` says what a click has just run, as in ``run``, and leads that reply.
+        """
         shown = card_lines(lines)
         if shown is None:  # a person approves what they can read, so there is no partial card
-            return self.done(CARD_TOO_LONG, "error")
+            return self.done(done + (CARD_TOO_LONG if tool == "strategies_save" else CARD_TOO_LONG_PLAIN), "error")
         card = Card(secrets.token_hex(8), kind, tool, title, shown)
         history.save_pending(Pending(card.id, kind, tool, args, steps_left, self.now().isoformat(), secret), self.root)
         self.add("card", card.title, tool=tool, args=args, card=asdict(card), disclaimer=self.disclaimer)
@@ -231,7 +235,7 @@ class _Turn:
             text = text.replace(secret, TOKEN_KEPT)
         self.add("tool", text, tool=name[:_NAME_CHARS], args=args or None, ok=result.get("ok") is True, disclaimer=rated, refused=refused)
 
-    def preview(self, args: dict, result: dict, steps_left: int) -> TurnResult | None:
+    def preview(self, args: dict, result: dict, steps_left: int, done: str = "") -> TurnResult | None:
         """``trade_preview``: the token leaves the answer here. In paper mode an order that passed becomes a card."""
         result, token = _without_token(result)
         self.record("trade_preview", args, result, secret=token)
@@ -246,7 +250,7 @@ class _Turn:
             return None
         shown = [line for line in lines if line != TOKEN_KEPT]
         return self.ask("paper_order", "trade_confirm", args, _PAPER_TITLE, [*shown, *_argument_lines({"reason": args.get("reason")})],
-                        steps_left, secret=token)
+                        steps_left, secret=token, done=done)
 
     def run(self, budget: int, used: int = 0, done: str = "") -> TurnResult:
         """Ask the model for steps until it replies, a card is needed or ``budget`` model calls are made.
@@ -285,9 +289,9 @@ class _Turn:
                     described += _lazy("t_backtest").strategies_save_card_line(args)
                     title = _REPLACE_TITLE if args.get("replace") is True else title
                 lines = [*described, *_argument_lines(args)]
-                return self.ask("tool", name, args, title, lines, budget - self.steps)
+                return self.ask("tool", name, args, title, lines, budget - self.steps, done=done)
             elif name == "trade_preview":
-                card = self.preview(args, self.call(name, args), budget - self.steps)
+                card = self.preview(args, self.call(name, args), budget - self.steps, done)
                 if card is not None:
                     return card
             else:
