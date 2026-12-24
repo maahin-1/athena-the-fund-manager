@@ -41,3 +41,14 @@ def test_rust_roles_equal_python():
 def test_the_custom_id_pattern_is_the_one_in_the_design():
     assert custom._ID.pattern == r"[a-z][a-z0-9-]{0,23}"
     assert custom.CUSTOM_ID_MAX == 1 + 23
+
+
+def rust_text(name: str) -> str:
+    found = re.search(rf'pub const {name}: &str = "([^"]*)";', RUST)
+    assert found, f"{name} is not a text constant of models.rs"
+    return found.group(1)
+
+
+def test_rust_custom_id_texts_equal_python():
+    assert rust_text("CUSTOM_ID_SHAPE_TEXT") == custom._MSG_ID
+    assert rust_text("CUSTOM_ID_CLASH_TEXT") == custom._MSG_CLASH

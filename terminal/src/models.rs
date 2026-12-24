@@ -56,14 +56,31 @@ pub const BASE_URL_MAX: usize = 200;
 pub const CUSTOM_MODELS_MAX: usize = 8;
 pub const MODEL_ID_MAX: usize = 100;
 
-/// `^[a-z][a-z0-9-]{0,23}$`, and not the name of a provider or a coding agent (a route named `openai` is the provider).
-pub fn custom_id_ok(s: &str) -> bool {
+/// The words of section 6 of the design for a custom id of the wrong shape. Python's `_MSG_ID`; `tests/test_model_picker_limits.py` keeps the two equal.
+pub const CUSTOM_ID_SHAPE_TEXT: &str = "A name is 1 to 24 lowercase letters, digits and -, starting with a letter.";
+/// The words of section 6 for a well-formed custom id that is a provider's or a coding agent's name. Python's `_MSG_CLASH`; kept equal by the same test.
+pub const CUSTOM_ID_CLASH_TEXT: &str = "That name belongs to a built-in provider or coding agent.";
+
+/// `^[a-z][a-z0-9-]{0,23}$`, the shape alone.
+fn custom_id_shape_ok(s: &str) -> bool {
     let b = s.as_bytes();
-    (1..=CUSTOM_ID_MAX).contains(&b.len())
-        && b[0].is_ascii_lowercase()
-        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
-        && !provider_ok(s)
-        && !agent_ok(s)
+    (1..=CUSTOM_ID_MAX).contains(&b.len()) && b[0].is_ascii_lowercase() && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+}
+
+/// Why a custom id is refused, in the words of section 6, or `None`: the wrong shape (checked first, as Python does) or a built-in name (a route named `openai` is the provider).
+pub fn custom_id_refusal(s: &str) -> Option<&'static str> {
+    if !custom_id_shape_ok(s) {
+        Some(CUSTOM_ID_SHAPE_TEXT)
+    } else if provider_ok(s) || agent_ok(s) {
+        Some(CUSTOM_ID_CLASH_TEXT)
+    } else {
+        None
+    }
+}
+
+/// `^[a-z][a-z0-9-]{0,23}$`, and not the name of a provider or a coding agent.
+pub fn custom_id_ok(s: &str) -> bool {
+    custom_id_refusal(s).is_none()
 }
 
 /// A provider, a coding agent, or `custom:<id>`. Whether the route is usable is Python's to say (`codex` has a name but is not supported).
