@@ -20,13 +20,16 @@ class FakeStore:
     """Days by date; a date not in `files` has no file; a date in `fail` raises like a refused request."""
 
     def __init__(self, files=None, fail=()):
-        self.files, self.fail, self.asked = files or {}, set(fail), []
+        self.files, self.fail, self.asked, self.forgotten = files or {}, set(fail), [], []
 
     def day(self, day, remember_missing=True):
         self.asked.append((day, remember_missing))
         if day in self.fail:
             raise AthenaError("price file refused: HTTP 403")
         return self.files.get(day)
+
+    def forget_missing(self, day):
+        self.forgotten.append(day)
 
 
 def test_a_day_loads_replaces_and_reads_back_as_bars_stamped_like_the_other_adapters():
@@ -91,6 +94,55 @@ def test_an_old_missing_file_is_a_holiday_and_is_remembered():
     store = FakeStore()
     ingest_prices(Warehouse(":memory:"), store, date(2026, 9, 2), NOW, until=date(2026, 9, 2))
     assert store.asked == [(date(2026, 9, 2), True)]
+
+
+def test_a_day_missing_for_less_than_a_month_is_asked_for_again():
+    w, store = Warehouse(":memory:"), FakeStore()  # 25 Sep 2026 is 17 days before NOW
+    ingest_prices(w, store, date(2026, 9, 25), NOW, until=date(2026, 9, 25))
+    assert w.day_status(date(2026, 9, 25), date(2026, 9, 25)) == {date(2026, 9, 25): "pending"}
+    assert store.asked == [(date(2026, 9, 25), False)]
+
+
+def test_a_day_becomes_a_holiday_only_when_it_is_more_than_thirty_days_old():
+    w, store = Warehouse(":memory:"), FakeStore()
+    ingest_prices(w, store, date(2026, 9, 8), datetime(2026, 10, 9, 20, 30, tzinfo=IST), until=date(2026, 9, 9))  # 31 and 30 days old
+    assert w.day_status(date(2026, 9, 8), date(2026, 9, 9)) == {date(2026, 9, 8): "no_session", date(2026, 9, 9): "pending"}
+
+
+def test_a_long_run_of_missing_days_is_not_taken_for_holidays():
+    w, store = Warehouse(":memory:"), FakeStore({date(2026, 8, 7): {"TCS": row("TCS")}})  # 3 to 6 Aug missing
+    summary = ingest_prices(w, store, date(2026, 8, 3), NOW, until=date(2026, 8, 7))
+    status = w.day_status(date(2026, 8, 3), date(2026, 8, 7))
+    assert [status[date(2026, 8, d)] for d in (3, 4, 5, 6, 7)] == ["pending"] * 4 + ["loaded"]
+    assert summary["no_session"] == 0 and summary["stopped"]
+
+
+def test_three_missing_days_are_holidays_and_a_settled_day_ends_the_run_but_four_are_not():
+    w = Warehouse(":memory:")
+    w.upsert_day(date(2026, 8, 6), {"TCS": row("TCS")}, NOW)  # already held: 3 to 5 Aug and 7 to 11 Aug are two runs of three
+    store = FakeStore({date(2026, 8, d): {"TCS": row("TCS")} for d in (12, 19)})  # 13 to 18 Aug is a run of four
+    summary = ingest_prices(w, store, date(2026, 8, 3), NOW, until=date(2026, 8, 19))
+    status = w.day_status(date(2026, 8, 3), date(2026, 8, 19))
+    assert [status[date(2026, 8, d)] for d in (3, 4, 5, 7, 10, 11)] == ["no_session"] * 6
+    assert [status[date(2026, 8, d)] for d in (13, 14, 17, 18)] == ["pending"] * 4
+    assert store.forgotten == [date(2026, 8, d) for d in (13, 14, 17, 18)]
+    assert (summary["loaded"], summary["no_session"], summary["pending"], summary["stopped"]) == (2, 6, 4, True)
+
+
+def test_a_failed_fetch_does_not_end_a_run_of_missing_days():
+    w = Warehouse(":memory:")
+    store = FakeStore(fail=[date(2026, 8, 5)])  # two missing, one refused, two missing
+    summary = ingest_prices(w, store, date(2026, 8, 3), NOW, until=date(2026, 8, 7))
+    assert [w.day_status(date(2026, 8, 3), date(2026, 8, 7)).get(date(2026, 8, d)) for d in (3, 4, 5, 6, 7)] == ["pending", "pending", None, "pending", "pending"]
+    assert summary["stopped"] and summary["failed"] == ["2026-08-05"]
+
+
+def test_missing_days_before_a_run_that_gave_up_are_not_judged():
+    w = Warehouse(":memory:")
+    store = FakeStore(fail=[date(2026, 8, d) for d in (5, 6, 7)])  # the exchange starts refusing: what follows 3 and 4 Aug is not known
+    summary = ingest_prices(w, store, date(2026, 8, 3), NOW, until=date(2026, 8, 7))
+    assert w.day_status(date(2026, 8, 3), date(2026, 8, 7)) == {date(2026, 8, 3): "pending", date(2026, 8, 4): "pending"}
+    assert summary["stopped"] and summary["no_session"] == 0 and store.forgotten == [date(2026, 8, 3), date(2026, 8, 4)]
 
 
 def test_a_refused_day_is_a_gap_and_three_in_a_row_stop_the_run():
