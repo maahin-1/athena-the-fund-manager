@@ -817,6 +817,7 @@ def models(monkeypatch, tmp_path):
         return RunResult(0, "\n".join(map(json.dumps, lines)).encode(), False)
 
     monkeypatch.setattr(t_status, "CHECKS_PATH", Paths.checks)
+    monkeypatch.setattr(t_status, "ACKS_PATH", tmp_path / ".athena" / "agent_acks.json")  # none accepted, and not the owner's
     monkeypatch.setattr(t_status, "AGENT_RUNNER", runner)
 
     monkeypatch.setattr(t_status, "SETTINGS_PATH", Paths.settings)
@@ -848,7 +849,9 @@ def test_models_status_without_any_settings(models):
     agents = {row["name"]: row for row in data["agents"]}
     assert set(agents) == set(AGENTS)
     assert agents["claude-code"] == {"name": "claude-code", "found": True, "supported": True, "reason": "", "enabled": False, "chosen": False, "check": "not checked"}
-    assert agents["codex"]["supported"] is False and agents["codex"]["found"] is False and "apply_patch" in agents["codex"]["reason"]
+    for name in ("codex", "gemini-cli"):  # supported but contained: the reason says what cannot be done, and none is installed here
+        assert agents[name]["supported"] is True and agents[name]["found"] is False and "cannot be switched off" in agents[name]["reason"]
+        assert agents[name]["enabled"] is False and agents[name]["check"] == "not checked"
     assert data["judge_other_family"] is False and data["judge_note"] is None
     assert data["last_answer"] is None and data["settings_problem"] is None
     assert not models.settings.parent.exists()  # reading creates nothing
@@ -936,7 +939,7 @@ def test_models_check_says_what_it_spends_and_is_not_read_only():
     tool = tools.REGISTRY["models_check"]
     assert tool.read_only is False and tool.calls_model is True and tool.cli_path == ["models", "check"]
     assert "one small prompt on your subscription" in tool.summary
-    assert [(p.name, p.required) for p in tool.params] == [("agent", False)]
+    assert [(p.name, p.required) for p in tool.params] == [("agent", False), ("probe", False)]
 
 
 def test_models_check_records_a_pass_and_status_shows_it(models):
@@ -967,11 +970,24 @@ def test_a_failed_models_check_is_an_error_and_is_not_recorded_as_checked(models
     assert rows["claude-code"]["check"] == "not checked"
 
 
-@pytest.mark.parametrize(("agent", "said"), [("codex", "apply_patch"), ("gemini-cli", "not installed"), ("other", "unknown agent")])
-def test_models_check_starts_nothing_for_an_agent_it_cannot_check(models, agent, said):
+@pytest.mark.parametrize(
+    ("agent", "installed", "said"),
+    [
+        ("codex", False, "not found"),
+        ("gemini-cli", False, "not found"),
+        ("codex", True, "accept the warning for Codex"),  # installed, its warning not accepted
+        ("gemini-cli", True, "accept the warning for Gemini CLI"),
+        ("other", False, "unknown agent"),
+    ],
+)
+def test_models_check_starts_nothing_for_an_agent_it_cannot_check(models, monkeypatch, agent, installed, said):
+    if installed:
+        monkeypatch.setattr(t_status, "find_agent", lambda name, path=None: models.executable)
+
     got = tools.call("models_check", {"agent": agent})
 
     assert got["ok"] is False and said in got["error"] and models.sent == []
+    assert not models.checks.exists()
 
 
 def test_dashboard_start_uses_the_shared_detached_spawn(dash, tmp_path, monkeypatch):
