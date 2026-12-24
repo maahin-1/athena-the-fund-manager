@@ -12,6 +12,9 @@ export const NO_PRIVATE_ROUTE = 'With free models left out, no model is set up t
 export const CHECK_NOTICE = "Check sends one prompt to this coding agent, on your own subscription or account, and uses some of its allowance.";
 export const JUDGE_LABEL = 'Ask a judge from another model family than the analysts, when one is set up';
 
+/** The coding agents whose own tools cannot be switched off (`models::CONTAINED_AGENTS` in Rust). Broker data is never sent to one. */
+export const CONTAINED_AGENTS: readonly string[] = ['codex', 'gemini-cli'];
+
 export interface ProviderRow {
   name: string;
   key: 'set' | 'not set';
@@ -83,12 +86,12 @@ export function canEnableAgent(a: AgentRow): { ok: boolean; why: string } {
   return { ok: true, why: '' };
 }
 
-/** The model providers that would receive broker data if broker tools were on: each provider with a key that is switched on, and the coding agent that is switched on and chosen. Unless free models are allowed, OpenRouter
+/** The model providers that would receive broker data if broker tools were on: each provider with a key that is switched on, and the coding agent that is switched on and chosen (never a contained one). Unless free models are allowed, OpenRouter
  * (its models for the chat are the free ones) and NVIDIA (its catalogue is a free tier) are left out. A custom connection is named by its label when it is the chat pick and
  * the server marks it as on this computer (`privateOk`); a remote one is left out of broker data chat by the server, so it is not named (spec 3.6). */
 export function brokerDataRecipients(s: ModelsStatus, allowFree = false, picker: PickerView | null = null): string[] {
   const keyed = s.providers.filter((p) => p.key === 'set' && p.enabled && (allowFree || !FREE_TIER_PROVIDERS.includes(p.name))).map((p) => p.name);
-  const agents = s.agents.filter((a) => a.enabled && a.chosen).map((a) => a.name);
+  const agents = s.agents.filter((a) => a.enabled && a.chosen && !CONTAINED_AGENTS.includes(a.name)).map((a) => a.name);
   const pick = picker?.picks.chat ?? null;
   const route = pick && pick.route.startsWith('custom:') ? picker?.routes.find((r) => r.route === pick.route) : undefined;
   const custom = route && route.kind === 'custom' && route.usable && route.privateOk ? [route.label] : [];

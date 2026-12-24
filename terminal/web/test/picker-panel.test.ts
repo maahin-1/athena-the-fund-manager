@@ -304,6 +304,15 @@ describe('PickerPanel', () => {
     expect(p.element.querySelector('.picker-tools-note')!.textContent).toBe('Other coding tools are not supported.');
   });
 
+  it('contained route note in models line', async () => {
+    current = view({ routes: [route('openai', 'OpenAI key', [m('gpt-5.4', 'openai', 'OpenAI', 'GPT')]), route('codex', 'Codex', [m('default', 'openai', 'OpenAI', 'GPT', 'subscription')], { kind: 'agent' }), route('gemini-cli', 'Gemini CLI', [], { kind: 'agent', usable: false, state: 'needs_ack', reason: 'its warning has not been accepted' })] });
+    const p = await make();
+    const line = p.element.querySelector('.picker-list[data-route="codex"]')!;
+    expect(line.textContent).toContain('Codex');
+    expect(line.querySelector('.picker-contained')!.textContent).toBe('its own tools cannot be switched off: an answer in which it used one is refused, and broker data is never sent to it');
+    expect(p.element.querySelectorAll('.picker-contained')).toHaveLength(1); // not for another route, and not for one that offers nothing
+  });
+
   describe('a long selected text', () => {
     it('is in the select\'s title (tooltip), for the saved pick and after a change', async () => {
       current = view({ picks: { specialist: sonnetPick, judge: null, chat: null } });

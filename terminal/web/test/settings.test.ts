@@ -102,6 +102,11 @@ describe('the settings data', () => {
     expect(brokerDataRecipients(readStatus(status())!)).toEqual([]);
   });
 
+  it('never lists a contained coding agent among the recipients, even one a hand edit switched on and chose', () => {
+    const s = readStatus(status({ providers: [{ name: 'openai', key: 'set', enabled: true }], agents: [agent({ name: 'codex', enabled: true, chosen: true }), agent({ name: 'gemini-cli', enabled: true, chosen: true })] }))!;
+    expect(brokerDataRecipients(s, true)).toEqual(['openai']);
+  });
+
   describe('custom routes among the broker data recipients (spec 3.6)', () => {
     const custom = (name: string, label: string, privateOk: boolean) => ({
       route: `custom:${name}`, label, kind: 'custom', usable: true, state: 'connected', reason: '', base_url: 'http://127.0.0.1:11434/v1', key: 'not set', private_ok: privateOk,

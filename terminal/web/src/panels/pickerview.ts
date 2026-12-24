@@ -2,6 +2,7 @@ import {
   AUTOMATIC_VALUE, analystFamily, findModel, judgeConflict, MODEL_ID, MODEL_ID_TEXT, optionGroups, optionValue, OTHER_VALUE, parseOptionValue, pickFamily, picksBody, readPicker, sameFamilyNote,
   type Pick, type PickerView,
 } from '../modelpicker';
+import { CONTAINED_AGENTS } from '../settings';
 import { el } from './base';
 import { checkbox, json, section, why } from './viewkit';
 
@@ -12,6 +13,7 @@ const CONNECT_HINT = 'Connect it in the Connections tab.';
 const UNREADABLE = 'the server sent a model picker this page cannot read';
 const UNREACHABLE = 'the server could not be reached';
 export const FAMILY_UNKNOWN = 'Family not known for this id: the "Judge from another family" rule cannot check it.';
+export const CONTAINED_ROUTE_NOTE = 'its own tools cannot be switched off: an answer in which it used one is refused, and broker data is never sent to it';
 const KNOWN_FAMILY = (family: string): boolean => family !== '' && family !== 'unknown';
 
 /** The "Models for the analysis" section of the Settings view: one select per role (analysts, judge, chat), the badge of what is picked,
@@ -189,6 +191,12 @@ export class PickerPanel {
     save.addEventListener('click', () => void this.save());
     this.saveBtn = save;
     this.body.append(this.conflictEl, save);
+    for (const r of v.routes.filter((x) => x.usable && CONTAINED_AGENTS.includes(x.route))) {
+      const line = el('div', 'note picker-list');
+      line.dataset.route = r.route;
+      line.append(el('span', 'picker-list-route', r.label), ' · ', el('span', 'picker-contained', CONTAINED_ROUTE_NOTE));
+      this.body.append(line);
+    }
     for (const r of v.routes.filter((x) => !x.usable && x.state !== 'not_supported')) {
       // a route that offers no group: say why, with the reason the server's view carries for it
       const off = el('div', 'note picker-route-off', r.reason ? `${r.label} is not connected: ${r.reason}. ${CONNECT_HINT}` : `${r.label} is not connected. ${CONNECT_HINT}`);

@@ -67,6 +67,26 @@ describe('readConnections', () => {
   });
 });
 
+describe('contained agent rows', () => {
+  const row = (over: Record<string, unknown> = {}) => agent({ name: 'codex', label: 'Codex', state: 'needs_ack', contained: true, acknowledged: false, ack_text: 'the warning', ack_version: 'codex-2026-12-24', signed_in: null, sign_in_note: '', probe: null, version: '0.179.0', ...over });
+
+  it('reads the new fields', () => {
+    const one = readConnections(body({ agents: [row({ signed_in: false, probe: { result: 'read', at: '2026-12-24T09:00:00+00:00', extra: 'x' } })] }))!.agents[0]!;
+    expect(one).toMatchObject({ state: 'needs_ack', contained: true, acknowledged: false, ackText: 'the warning', ackVersion: 'codex-2026-12-24', signedIn: false, signInNote: '', version: '0.179.0' });
+    expect(one.probe).toEqual({ result: 'read', at: '2026-12-24T09:00:00+00:00' });
+    expect(readConnections(body({ agents: [agent()] }))!.agents[0]).toMatchObject({ contained: false, acknowledged: false, ackText: '', ackVersion: '', signedIn: null, signInNote: '', probe: null, version: '' });
+    expect(stateLabel('needs_ack')).toBe('read and accept the warning');
+  });
+
+  it('a new field of the wrong type makes the whole answer unreadable', () => {
+    const bad: Record<string, unknown>[] = [
+      { contained: 'yes' }, { acknowledged: 1 }, { ack_text: 5 }, { ack_version: {} }, { signed_in: 'yes' }, { sign_in_note: 3 }, { version: 2 }, { probe: 'blocked' }, { probe: [] },
+      { probe: { result: 'safe', at: 'x' } }, { probe: { result: 'blocked', at: 4 } }, { probe: { at: 'x' } },
+    ];
+    for (const over of bad) expect(readConnections(body({ agents: [row(over)] })), JSON.stringify(over)).toBeNull();
+  });
+});
+
 describe('stateLabel', () => {
   it('stateLabel words', () => {
     expect(stateLabel('connected')).toBe('connected');
