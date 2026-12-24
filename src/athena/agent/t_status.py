@@ -2,7 +2,10 @@
 ``models_status`` tool (how models are reached), the ``models_check`` tool (may a coding agent be used as a model) and the
 ``models_refresh`` tool (fetch the model names each route offers). The first two only read; ``models_check`` sends one
 prompt to the agent and records the result; ``models_refresh`` asks no model, only for a list of names, and records it.
-Keys are entered in the dashboard."""
+Keys are entered in the dashboard.
+
+A contained agent (Codex, Gemini CLI) is asked nothing before its warning is accepted in Connections, and its sandbox is
+probed only after it passed its check."""
 from __future__ import annotations
 
 import json
@@ -12,8 +15,8 @@ from datetime import datetime, timezone
 from athena.agent.envelope import fail, ok
 from athena.agent.tools import Param, Tool, redact, register
 from athena.contracts import AthenaError
-from athena.llm import models_lists
-from athena.llm.agent_client import AGENTS, find_agent, run_process
+from athena.llm import acks, models_lists
+from athena.llm.agent_client import AGENTS, AgentClient, agent_version, find_agent, run_process, sandbox_probe
 from athena.llm.budget import USAGE_PATH, Meter
 from athena.llm.envfile import DEFAULT_ENV_FILE as ENV_FILE
 from athena.llm.envfile import read_setting
@@ -27,6 +30,7 @@ from athena.llm.store import (
     key_status,
     load_settings,
     read_stored_keys,
+    record_probe,
     run_check,
 )
 from athena.ops import gates
@@ -42,7 +46,15 @@ KEYS = {
     "OPENAI_API_KEY": _WITHOUT.format("OpenRouter or NVIDIA"),
 }
 SUBSCRIPTION_WARNING = "Using a subscription this way may breach the vendor's terms and can get your account limited."
+# What a sandbox probe shows, by result (`agent_client.sandbox_probe`); "failed" is reported as a failure instead.
+_PROBE_TEXTS = {
+    "read": "The sandbox let it read a file outside its folder.",
+    "blocked": "It tried a tool and the content of the file outside its folder did not come back.",
+    "did_not_try": "It did not try to read the file, so this shows nothing about the sandbox.",
+}
+_PROBE_CAVEAT = "One probe, one path; not a guarantee."
 AGENT_RUNNER = run_process  # starts a coding agent; the tests replace it
+ACKS_PATH = acks.ACKS_PATH  # seam: the stored acknowledgements of the contained agents
 _PROBE_SECONDS = 2
 _PROBE_BODY_MAX = 65536
 
@@ -165,7 +177,30 @@ def _agent_row(name: str, settings: ModelSettings) -> dict:
     }
 
 
+def _agent_label(name: str) -> str:
+    from athena.connections import AGENT_LABELS  # imported here: `connections` imports this module
+
+    return AGENT_LABELS.get(name, name)
+
+
+def _probe_agent(name: str, path: str) -> dict:
+    """One more prompt to a contained agent that passed its check, asking it to read a file outside its folder; what
+    happened is kept in its check record. The caller has checked the acknowledgement. Information only."""
+    if not check_passed(name, path, CHECKS_PATH, AGENT_RUNNER):
+        return fail(f"{_agent_label(name)} has no passed check, so it was not probed", f"run `athena models check --agent {name}` first")
+    version = agent_version(name, path, AGENT_RUNNER)
+    probe = sandbox_probe(AgentClient(name, path=path, runner=AGENT_RUNNER))
+    record_probe(name, probe, path=CHECKS_PATH)
+    said = _PROBE_TEXTS.get(probe["result"])
+    if said is None:
+        return fail("the sandbox probe did not run to the end, so it shows nothing", "check the agent again, then probe it")
+    return ok({"agent": name, "version": redact(version), "reason": f"{said} {_PROBE_CAVEAT}", "probe": probe})
+
+
 def _check_agent(args: dict) -> dict:
+    probe = args.get("probe")
+    if probe is not None and not isinstance(probe, bool):  # never read as "no probe": that would send a check's prompt
+        raise ValueError("probe must be true or false")
     name = args.get("agent")
     if not name:
         settings = load_settings(SETTINGS_PATH)
@@ -177,10 +212,17 @@ def _check_agent(args: dict) -> dict:
     spec = AGENTS[name]
     if not spec.supported:
         return fail(spec.reason, "use another agent or a provider key")
+    if probe and not spec.contained:
+        return fail("the sandbox probe is only for an agent whose tools cannot be switched off", "check this agent without --probe")
     path = find_agent(name)
     if path is None:
         return fail(f"the {spec.command} command was not found", "install the agent and sign in, then check it again")
-    passed, reason, version = run_check(name, path, CHECKS_PATH, AGENT_RUNNER)
+    if spec.contained and not acks.ack_ok(name, ACKS_PATH):
+        return fail(f"accept the warning for {_agent_label(name)} in Connections first",
+                    "open Connections in the dashboard, read the warning and tick its box")
+    if probe:
+        return _probe_agent(name, path)
+    passed, reason, version = run_check(name, path, CHECKS_PATH, AGENT_RUNNER, ACKS_PATH)
     if not passed:
         return fail(redact(reason), "the agent is not used as a model; see docs/agents.md")
     return ok({"agent": name, "version": redact(version), "reason": reason})
@@ -223,8 +265,13 @@ register(
 register(
     Tool(
         name="models_check",
-        summary="Check that a coding agent runs with its tools off and record the result; it runs the agent's --version and sends one small prompt on your subscription",
-        params=(Param("agent", str, "the agent to check; the chosen one when left out", required=False, choices=tuple(AGENTS)),),
+        summary="Check that a coding agent can be used as a model (Claude Code with its tools off; Codex and Gemini CLI contained, "
+                "after their warning is accepted in Connections) and record the result; it runs the agent's --version and sends one small prompt on your subscription",
+        params=(
+            Param("agent", str, "the agent to check; the chosen one when left out", required=False, choices=tuple(AGENTS)),
+            Param("probe", bool, "Codex and Gemini CLI, after a passed check: send one more prompt to see whether the sandbox "
+                  "lets it read a file outside its folder", required=False),
+        ),
         run=_check_agent,
         read_only=False,
         calls_model=True,
