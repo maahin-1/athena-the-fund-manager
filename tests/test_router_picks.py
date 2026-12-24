@@ -208,6 +208,22 @@ def test_cached_reply_of_another_model_is_not_served_for_a_pick(build, tmp_path)
     assert other.complete("s", "u") == "fresh" and len(post.calls) == 2  # not the reply another pick made
 
 
+def test_a_custom_pick_is_not_served_the_reply_of_another_server_under_the_same_id(build, tmp_path):
+    cache = ReplyCache(tmp_path / "cache.sqlite")
+    post = Post("fresh")
+    first = CustomConnection("remote", "A remote API", "https://api.example.com/v1", ("m1",))
+    moved = CustomConnection("remote", "A remote API", "https://other.example.org/v1", ("m1",))
+    pick = {"specialist": Pick("custom:remote", "m1", False)}
+
+    one = build(pick, custom=[first], cache=cache, post=post).client_for("specialist")
+    assert one.complete("s", "u") == "fresh" and len(post.calls) == 1
+    again = build(pick, custom=[first], cache=cache, post=post).client_for("specialist")
+    assert again.complete("s", "u") == "fresh" and len(post.calls) == 1  # the same server: served from the cache
+
+    other = build(pick, custom=[moved], cache=cache, post=post).client_for("specialist")
+    assert other.complete("s", "u") == "fresh" and len(post.calls) == 2  # another server under the same id is asked
+
+
 def _collision(build, tmp_path, role):
     """NVIDIA off: the tier chain differs from the usual list, so the tier is cached under its model names. A pick equal to the tier's first model has the same chain."""
     cache = ReplyCache(tmp_path / "cache.sqlite")

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -438,6 +439,10 @@ def build_router(
             chain._timeouts = built[tier]._timeouts
         role_chains[role] = chain
         role_scopes[role] = "\n".join(chain.names)  # a pick never shares a cache key with the models of the tier it is asked under
+        if pick.route.startswith("custom:"):  # nor with another server saved under the same id: the base URL (no credential in it) is part of the scope
+            conn = next((c for c in settings.custom if c.id == pick.route[len("custom:"):]), None)
+            if conn is not None:
+                role_scopes[role] += "\x03" + hashlib.sha256(conn.base_url.encode()).hexdigest()[:16]
     if agent is None and not any(keys.values()) and not role_chains:
         raise AthenaError(
             "no LLM provider key is set for a provider that is switched on (NVIDIA_API_KEY, OPENROUTER_API_KEY or "
