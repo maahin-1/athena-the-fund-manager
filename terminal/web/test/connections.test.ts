@@ -43,6 +43,13 @@ describe('readConnections', () => {
     expect(readConnections({ providers: [], agents: 3 })).toBeNull();
   });
 
+  it('readConnections copies the reason for no chat model only when it is text', () => {
+    const note = 'no model for chat while broker tools are on';
+    expect(readConnections(body({ chat_model: null, chat_note: note }))!.chatNote).toBe(note);
+    expect(readConnections(body())!.chatNote).toBeNull();
+    for (const bad of [null, '', 3, true, { text: note }, [note]]) expect(readConnections(body({ chat_note: bad }))!.chatNote, JSON.stringify(bad)).toBeNull();
+  });
+
   it('readConnections rejects an unknown provider state', () => {
     expect(readConnections(body({ providers: [provider({ state: 'half' })] }))).toBeNull();
     expect(readConnections(body({ providers: [provider({ state: 'ready' })] }))).toBeNull(); // an agent word is not a provider state

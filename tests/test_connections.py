@@ -7,6 +7,8 @@ import pytest
 from athena import connections
 from athena.agent.envelope import dumps
 from athena.brokers.registry import BROKERS
+from athena.chat.history import ChatSettings, save_chat_settings
+from athena.contracts import AthenaError
 from athena.llm import router, store
 from athena.llm.agent_client import RunResult, profile_digest
 
@@ -382,6 +384,29 @@ def test_chat_model_is_a_badge_or_none():
     put_key("OPENROUTER_API_KEY")
     badge = connections.status()["chat_model"]
     assert badge["provider"] == "openrouter" and badge["route"] == "api" and badge["family"] == "nvidia"
+
+
+def test_a_free_model_left_out_for_broker_tools_is_said_so():
+    put_key("NVIDIA_API_KEY")  # a free catalogue: a chat that holds broker data does not use it unless the owner allows it
+    save_chat_settings(ChatSettings(broker_tools=True), connections.CHAT_SETTINGS_PATH)
+    data = connections.status()
+    assert data["chat_model"] is None and data["chat_note"] == "no model for chat while broker tools are on"
+    save_chat_settings(ChatSettings(broker_tools=True, allow_free_private=True), connections.CHAT_SETTINGS_PATH)
+    data = connections.status()
+    assert data["chat_model"]["provider"] == "nvidia" and data["chat_note"] is None
+
+
+def test_with_no_model_at_all_broker_tools_are_not_blamed(monkeypatch):
+    save_chat_settings(ChatSettings(broker_tools=True), connections.CHAT_SETTINGS_PATH)
+    data = connections.status()
+    assert data["chat_model"] is None and data["chat_note"] is None
+
+    def build(**kwargs):  # the second, non-private build fails: that is no model set up, not a failed page
+        raise OSError("unreadable") if not kwargs["private"] else AthenaError("none")
+
+    monkeypatch.setattr(connections, "build_router", build)
+    data = connections.status()
+    assert data["chat_model"] is None and data["chat_note"] is None
 
 
 def test_no_key_value_is_in_the_status():

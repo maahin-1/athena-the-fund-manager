@@ -361,6 +361,27 @@ describe('the model badge, tabs and strip', () => {
     expect(q(p, '.chat-badge-dot').classList.contains('ok')).toBe(false);
   });
 
+  it('a model withheld for broker tools is not called "no model set up", in the header or the strip', async () => {
+    const note = 'no model for chat while broker tools are on';
+    server.connections.body = { ...connectionsBody(null), chat_note: note };
+    const p = await open();
+    expect(badge(p)).toBe(note);
+    expect(q(p, '.chat-strip-line').textContent).toBe(note);
+    expect(q(p, '.chat-badge-dot').classList.contains('ok')).toBe(false);
+    server.job = { ...idle, id: 2, state: 'running' };
+    enter(type(p, 'what is SBIN'));
+    await settle();
+    expect(q(p, '.chat-strip').textContent).toBe(`${note}working`);
+    server.job = { ...idle, id: 2, state: 'failed', error: 'no model' };
+    await settle(POLL_MS);
+    server.connections.body = connectionsBody(null); // broker tools off and still nothing: the reason goes
+    tab(p, 'help').click();
+    tab(p, 'chat').click();
+    await settle();
+    expect(badge(p)).toBe('no model set up');
+    expect(q(p, '.chat-strip-line').textContent).toBe('no model');
+  });
+
   it('a connections answer that cannot be read does not claim that no model is set up', async () => {
     server.connections = { status: 502, body: { error: 'the connections could not be reached now' } };
     const p = await open();

@@ -11,6 +11,7 @@ import requests
 
 from athena import connections
 from athena.agent.envelope import dumps
+from athena.chat.history import ChatSettings, save_chat_settings
 from athena.llm import acks, agent_client, router, store
 from athena.llm.agent_client import AGENTS, RunResult
 
@@ -530,6 +531,30 @@ def test_other_tools_label_no_longer_names_codex():
     other = connections.status()["other_tools"]
     assert other["label"] == "Other coding tools (opencode, any command-line tool)"
     assert other["state"] == "not_supported" and set(other) == {"name", "label", "state", "reason"}
+
+
+BLOCKED = "no model for chat while broker tools are on"
+
+
+@pytest.mark.parametrize(("broker_tools", "fallback", "acknowledged", "model", "note"), [
+    (True, True, True, None, BLOCKED),
+    (True, False, True, None, BLOCKED),  # the pick alone: the private router refuses the role, it does not leave it empty
+    (False, True, True, "codex", None),
+    (True, True, False, None, None),  # its warning is not accepted: there is no model either way
+], ids=["withheld", "withheld-no-fallback", "broker-tools-off", "no-model-either-way"])
+def test_a_codex_chat_pick_withheld_for_broker_tools_is_said_so(monkeypatch, broker_tools, fallback, acknowledged, model, note):
+    use(monkeypatch, Fake())
+    found(monkeypatch, "codex")
+    if acknowledged:
+        acknowledge("codex")
+    passed(monkeypatch, "codex")
+    monkeypatch.setattr(router, "check_passed", lambda name, exe, path=None, runner=None: name == "codex")
+    store.save_settings(store.ModelSettings({"codex": True}, (), None, False, picks={"chat": store.Pick("codex", "default", fallback)}),
+                        connections.SETTINGS_PATH)
+    save_chat_settings(ChatSettings(broker_tools=broker_tools), connections.CHAT_SETTINGS_PATH)
+    data = connections.status()
+    assert (data["chat_model"] or {}).get("provider") == model
+    assert data["chat_note"] == note
 
 
 def test_no_secret_reaches_the_status(monkeypatch):
