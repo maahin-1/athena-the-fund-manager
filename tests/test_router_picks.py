@@ -208,6 +208,51 @@ def test_cached_reply_of_another_model_is_not_served_for_a_pick(build, tmp_path)
     assert other.complete("s", "u") == "fresh" and len(post.calls) == 2  # not the reply another pick made
 
 
+def _collision(build, tmp_path, role):
+    """NVIDIA off: the tier chain differs from the usual list, so the tier is cached under its model names. A pick equal to the tier's first model has the same chain."""
+    cache = ReplyCache(tmp_path / "cache.sqlite")
+    post = Post("fresh")
+    plain = build(enabled={"nvidia": False}, cache=cache, post=post).client_for(role)
+    names = plain.names
+    tier = routing.ROLE_TIERS[role]
+    cache.put(cache_key(tier, "s", "u", "\n".join(names)), names[1], "reply made by " + names[1])
+    assert plain.complete("s", "u") == "reply made by " + names[1] and post.calls == []  # the control: the tier is served what it holds
+    provider, model = names[0].split(":", 1)
+    return cache, post, names, Pick(provider, model, True)
+
+
+@pytest.mark.parametrize("role", ["specialist", "chat", "judge"])
+def test_a_pick_is_not_served_a_reply_another_model_made_under_an_equal_chain(build, tmp_path, role):
+    cache, post, names, pick = _collision(build, tmp_path, role)
+
+    picked = build({role: pick}, enabled={"nvidia": False}, cache=cache, post=post).client_for(role)
+    assert picked.names == names  # the collision: the pick's chain equals the tier's
+    assert picked.complete("s", "u") == "fresh" and len(post.calls) == 1  # the model was asked
+    assert picked.complete("s", "u") == "fresh" and len(post.calls) == 1  # its own earlier reply is served from the cache
+
+
+def test_a_picked_judge_with_the_rule_on_is_not_served_another_models_reply(build, tmp_path):
+    cache = ReplyCache(tmp_path / "cache.sqlite")
+    post = Post("fresh")
+    router = build({"judge": Pick("openrouter", "x", True)}, judge_other_family=True, cache=cache, post=post)
+    chain = router.client_for("judge").names
+    ordered = [chain[0], *sorted(chain[1:], key=lambda name: routing.family_of(name) == routing.family_of("openai:gpt"))]
+    cache.put(cache_key("judge-other", "s", "u", "\n".join(ordered)), "openai:other", "reply made by openai:other")  # the key the picked judge used to share
+
+    client, _ = router.judge_client("openai:gpt")
+    assert client.complete("s", "u") == "fresh" and len(post.calls) == 1
+
+
+def test_a_pick_is_served_only_what_the_asked_model_made(build, tmp_path):
+    """The read check holds even for a key that does carry the pick marker: a stored entry made by another model is skipped."""
+    cache = ReplyCache(tmp_path / "cache.sqlite")
+    post = Post("fresh")
+    picked = build({"specialist": Pick("openrouter", "x", False)}, cache=cache, post=post).client_for("specialist")
+    picked.complete("s", "u")
+    cache.put(picked._last_key, "openrouter:y", "reply made by y")  # a stored entry under the pick's own key, made by another model
+    assert picked.complete("s", "u") == "fresh" and len(post.calls) == 2
+
+
 def test_a_picked_judge_is_metered_under_the_judge_tier(build, tmp_path):
     (tmp_path / "b.json").write_text(json.dumps({"judge": {"calls_per_month": 1}}), encoding="utf-8")
     meter = Meter(tmp_path / "u.jsonl", tmp_path / "b.json")
