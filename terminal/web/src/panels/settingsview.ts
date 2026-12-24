@@ -1,54 +1,24 @@
-import { POLL_MS } from '../chat';
 import {
-  brokerDataRecipients, BROKER_TOOLS_NOTICE, canEnableAgent, CHECK_NOTICE, FREE_MODELS_NOTICE, JUDGE_LABEL, NO_PRIVATE_ROUTE, readCheck, readStatus, settingsBody, SUBSCRIPTION_WARNING,
-  type AgentRow, type CheckStatus, type ModelsStatus, type SettingsForm,
+  brokerDataRecipients, BROKER_TOOLS_NOTICE, formOf, FREE_MODELS_NOTICE, JUDGE_LABEL, NO_PRIVATE_ROUTE, readStatus, settingsBody, SUBSCRIPTION_WARNING,
+  type ModelsStatus, type SettingsForm,
 } from '../settings';
 import { el } from './base';
+import { checkbox, json, row, section, why } from './viewkit';
 
 interface ChatSettings {
   brokerTools: boolean;
   allowFree: boolean;
+  alwaysUseModel: boolean;
 }
 
-async function json(r: Response): Promise<unknown> {
-  try {
-    return await r.json();
-  } catch {
-    return null;
-  }
-}
-
-/** The server's own `error` text when it sent one (a fixed line it wrote), else the status. Drawn as text. */
-function why(status: number, body: unknown): string {
-  const error = typeof body === 'object' && body !== null ? (body as { error?: unknown }).error : null;
-  return typeof error === 'string' && error ? error : `the server answered ${status}`;
-}
-
-const row = (cls = ''): HTMLElement => el('div', `set-row ${cls}`.trim());
-
-function checkbox(label: string, on: boolean, disabled: boolean, onChange: (on: boolean) => void, cls: string): HTMLElement {
-  const box = el('label', `set-check ${cls}`);
-  const input = el('input');
-  input.type = 'checkbox';
-  input.checked = on;
-  input.disabled = disabled;
-  input.addEventListener('change', () => onChange(input.checked));
-  box.append(input, el('span', '', label));
-  return box;
-}
-
-/** The settings area of the chat column: keys, providers and their order, the coding agent, the judge and the broker tools. A key field is never filled from anything the server sent.
- * Everything the server or an agent says is drawn with `textContent`. */
+/** The settings area of the chat column: the provider order, the judge, and the chat options (broker tools, free models, simple answers without a model). Keys and coding agents are in the Connections view.
+ * Everything the server says is drawn with `textContent`. */
 export class SettingsView {
   readonly element = el('div', 'settings');
   private status: ModelsStatus | null = null;
   private chat: ChatSettings | null = null;
   private problem = '';
-  private ack = false; // the box beside the subscription warning
-  private check: CheckStatus | null = null;
-  private timer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
-  private readonly keyInputs = new Map<string, HTMLInputElement>();
 
   constructor() {
     this.paint();
@@ -70,9 +40,9 @@ export class SettingsView {
     }
     try {
       const r = await fetch('/api/chat/settings');
-      const body = (await json(r)) as { broker_tools?: unknown; allow_free_private?: unknown } | null;
+      const body = (await json(r)) as { broker_tools?: unknown; allow_free_private?: unknown; always_use_model?: unknown } | null;
       if (this.disposed) return;
-      if (r.ok && body && typeof body.broker_tools === 'boolean') this.chat = { brokerTools: body.broker_tools, allowFree: body.allow_free_private === true };
+      if (r.ok && body && typeof body.broker_tools === 'boolean') this.chat = { brokerTools: body.broker_tools, allowFree: body.allow_free_private === true, alwaysUseModel: body.always_use_model === true };
     } catch {
       /* the model part of the page tells that the server is down */
     }
@@ -81,18 +51,9 @@ export class SettingsView {
 
   // ---- changes -------------------------------------------------------------------------------------------------------------------------
 
-  private form(): SettingsForm {
-    const s = this.status!;
-    const enabled: Record<string, boolean> = {};
-    for (const p of s.providers) enabled[p.name] = p.enabled;
-    for (const a of s.agents) enabled[a.name] = a.enabled;
-    // No saved order: send none (an empty list), so the router's built-in order stays in force until the person moves a provider.
-    return { enabled, order: s.orderSaved ? [...s.order] : [], agent: s.agents.find((a) => a.chosen)?.name ?? null, judgeOtherFamily: s.judgeOtherFamily, acknowledged: this.ack };
-  }
-
   private async saveModels(change: (f: SettingsForm) => void): Promise<void> {
     if (!this.status) return;
-    const form = this.form();
+    const form = formOf(this.status, false);
     change(form);
     try {
       const r = await fetch('/api/models/settings', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(settingsBody(form, this.status.agents.map((a) => a.name))) });
@@ -104,81 +65,20 @@ export class SettingsView {
     await this.refresh();
   }
 
-  private async saveKey(provider: string): Promise<void> {
-    const input = this.keyInputs.get(provider);
-    if (!input || !input.value) return;
-    try {
-      const r = await fetch(`/api/models/keys/${provider}`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ value: input.value }) });
-      input.value = ''; // empty after every save, good or not
-      this.problem = r.ok ? '' : why(r.status, await json(r));
-    } catch {
-      input.value = '';
-      this.problem = 'the server could not be reached';
-    }
-    await this.refresh();
-  }
-
-  private async deleteKey(provider: string): Promise<void> {
-    const input = this.keyInputs.get(provider);
-    if (input) input.value = '';
-    try {
-      const r = await fetch(`/api/models/keys/${provider}`, { method: 'DELETE' });
-      this.problem = r.ok ? '' : why(r.status, await json(r));
-    } catch {
-      this.problem = 'the server could not be reached';
-    }
-    await this.refresh();
-  }
-
   private async saveChat(change: (c: ChatSettings) => void): Promise<void> {
-    const next = { ...(this.chat ?? { brokerTools: false, allowFree: false }) };
+    const next = { ...(this.chat ?? { brokerTools: false, allowFree: false, alwaysUseModel: false }) };
     change(next);
     try {
-      const r = await fetch('/api/chat/settings', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ broker_tools: next.brokerTools, allow_free_private: next.allowFree }) });
+      const r = await fetch('/api/chat/settings', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ broker_tools: next.brokerTools, allow_free_private: next.allowFree, always_use_model: next.alwaysUseModel }),
+      });
       this.problem = r.ok ? '' : why(r.status, await json(r));
     } catch {
       this.problem = 'the server could not be reached';
     }
     await this.refresh();
-  }
-
-  private async startCheck(agent: string): Promise<void> {
-    try {
-      const r = await fetch('/api/models/check', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ agent, acknowledged: this.ack }) });
-      const body = await json(r);
-      if (this.disposed) return;
-      if (r.status === 202) {
-        this.check = readCheck(body);
-        this.problem = '';
-        this.poll();
-      } else this.problem = r.status === 409 ? 'a check is already running' : why(r.status, body);
-    } catch {
-      this.problem = 'the server could not be reached';
-    }
-    this.paint();
-  }
-
-  /** Poll the check while it runs, and only then. */
-  private poll(): void {
-    if (this.disposed || this.timer) return;
-    this.timer = setTimeout(() => {
-      this.timer = null;
-      void this.pollOnce();
-    }, POLL_MS);
-  }
-
-  private async pollOnce(): Promise<void> {
-    try {
-      const r = await fetch('/api/models/check');
-      const next = r.ok ? readCheck(await json(r)) : null;
-      if (this.disposed) return;
-      if (next) this.check = next;
-    } catch {
-      /* the next poll tells */
-    }
-    if (this.check?.state === 'running') this.poll();
-    else if (this.check) void this.refresh(); // a passed check changes what the status says
-    this.paint();
   }
 
   // ---- drawing -------------------------------------------------------------------------------------------------------------------------
@@ -197,44 +97,13 @@ export class SettingsView {
       return;
     }
     if (s.settingsProblem) this.element.append(el('div', 'note pf-bad', s.settingsProblem));
-    this.element.append(this.keysSection(s), this.providersSection(s), this.agentsSection(s), this.judgeSection(s), this.chatSection(s));
-  }
-
-  private section(title: string, cls: string): HTMLElement {
-    const box = el('section', `set-section ${cls}`);
-    box.append(el('h3', 'set-title', title));
-    return box;
-  }
-
-  private keysSection(s: ModelsStatus): HTMLElement {
-    const box = this.section('Keys', 'set-keys');
-    box.append(el('div', 'note', 'A key is kept in this computer’s .athena folder and sent only to its own provider. It is never shown again.'));
-    for (const p of s.providers) {
-      let input = this.keyInputs.get(p.name);
-      if (!input) {
-        input = el('input', 'set-key-input');
-        input.type = 'password';
-        input.autocomplete = 'off';
-        input.spellcheck = false;
-        this.keyInputs.set(p.name, input);
-      }
-      input.setAttribute('aria-label', `${p.name} key`);
-      const line = row('set-key');
-      line.dataset.provider = p.name;
-      const save = el('button', 'btn set-key-save', 'Save');
-      const del = el('button', 'btn set-key-delete', 'Delete');
-      save.type = del.type = 'button';
-      save.addEventListener('click', () => void this.saveKey(p.name));
-      del.addEventListener('click', () => void this.deleteKey(p.name));
-      line.append(el('span', 'set-name', p.name), el('span', `set-state ${p.key === 'set' ? 'up' : 'flat'}`, p.key), input, save, del);
-      box.append(line);
-    }
-    return box;
+    this.element.append(this.providersSection(s), this.judgeSection(s), this.chatSection(s));
   }
 
   private providersSection(s: ModelsStatus): HTMLElement {
-    const box = this.section('Providers', 'set-providers');
-    box.append(el('div', 'note', 'The chat and the analyses try these in this order.'));
+    const box = section('Providers', 'set-providers');
+    box.append(el('div', 'note', 'The chat and the analyses try these in this order. Keys and coding agents are set up in the Connections tab.'));
+    box.append(el('div', 'note set-warning-text', s.warning ?? SUBSCRIPTION_WARNING)); // the vendor-terms warning stays in view where the order is chosen
     const byName = new Map(s.providers.map((p) => [p.name, p]));
     s.order.forEach((name, i) => {
       const p = byName.get(name);
@@ -264,55 +133,15 @@ export class SettingsView {
     return box;
   }
 
-  private agentsSection(s: ModelsStatus): HTMLElement {
-    const box = this.section('Coding agent', 'set-agents');
-    const warning = row('set-warning');
-    const anyOff = s.agents.some((a) => !a.enabled);
-    warning.append(el('div', 'set-warning-text', SUBSCRIPTION_WARNING));
-    if (anyOff) warning.append(checkbox('I understand, and I accept the risk to my account', this.ack, false, (on) => { this.ack = on; this.paint(); }, 'set-ack'));
-    box.append(warning, el('div', 'note set-check-note', CHECK_NOTICE));
-    for (const a of s.agents) box.append(this.agentRow(a));
-    return box;
-  }
-
-  private agentRow(a: AgentRow): HTMLElement {
-    const line = row('set-agent');
-    line.dataset.agent = a.name;
-    const can = canEnableAgent(a);
-    line.append(el('span', 'set-name', a.name), el('span', 'note set-found', `${a.found ? 'found' : 'not found'}, ${a.supported ? 'supported' : 'not supported'}`));
-    if (!can.ok) {
-      line.append(el('div', 'note set-reason', can.why)); // no switch: the reason instead
-      return line;
-    }
-    const mayEnable = a.enabled || this.ack;
-    line.append(checkbox('switched on', a.enabled, !mayEnable, (on) => void this.saveModels((f) => {
-      f.enabled[a.name] = on;
-      if (on) f.agent = a.name;
-      else if (f.agent === a.name) f.agent = null;
-      f.acknowledged = this.ack;
-    }), 'set-agent-on'));
-    if (!mayEnable) line.append(el('div', 'note set-hint', 'Tick the box beside the warning to switch it on or to check it.'));
-    const check = el('button', 'btn set-agent-check', 'Check');
-    check.type = 'button';
-    check.title = CHECK_NOTICE;
-    check.disabled = this.check?.state === 'running' || !mayEnable; // a check uses the subscription: the warning must be accepted first, unless the agent is already on
-    check.addEventListener('click', () => void this.startCheck(a.name));
-    line.append(check, el('span', 'note set-checked', a.check));
-    if (this.check && this.check.agent === a.name && this.check.state !== 'idle') {
-      line.append(el('div', `note set-check-result${this.check.state === 'failed' || (this.check.state === 'done' && !this.check.passed) ? ' pf-bad' : ''}`, this.check.state === 'running' ? `checking… ${this.check.seconds} s` : this.check.line));
-    }
-    return line;
-  }
-
   private judgeSection(s: ModelsStatus): HTMLElement {
-    const box = this.section('Judge', 'set-judge');
+    const box = section('Judge', 'set-judge');
     box.append(checkbox(JUDGE_LABEL, s.judgeOtherFamily, false, (on) => void this.saveModels((f) => void (f.judgeOtherFamily = on)), 'set-judge-on'));
     if (s.judgeNote) box.append(el('div', 'note set-judge-note', s.judgeNote));
     return box;
   }
 
   private chatSection(s: ModelsStatus | null): HTMLElement {
-    const box = this.section('Chat', 'set-chat');
+    const box = section('Chat', 'set-chat');
     box.append(el('div', 'note set-broker-notice', BROKER_TOOLS_NOTICE)); // shown before the switch is on
     if (s) {
       const to = brokerDataRecipients(s, this.chat?.allowFree === true);
@@ -321,12 +150,12 @@ export class SettingsView {
     const c = this.chat;
     box.append(checkbox('Let the chat use broker tools', c?.brokerTools ?? false, c === null, (on) => void this.saveChat((n) => void (n.brokerTools = on)), 'set-broker-on'));
     box.append(checkbox(FREE_MODELS_NOTICE, c?.allowFree ?? false, c === null, (on) => void this.saveChat((n) => void (n.allowFree = on)), 'set-free-on'));
+    // the server's word is the inverse: always_use_model. Ticked is the default, and it answers a plain price question from the stored close with no model.
+    box.append(checkbox('Answer simple questions without a model', !(c?.alwaysUseModel ?? false), c === null, (on) => void this.saveChat((n) => void (n.alwaysUseModel = !on)), 'set-simple-on'));
     return box;
   }
 
   dispose(): void {
     this.disposed = true;
-    if (this.timer) clearTimeout(this.timer);
-    this.timer = null;
   }
 }

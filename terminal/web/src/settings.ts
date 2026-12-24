@@ -97,6 +97,14 @@ export interface SettingsForm {
   acknowledged: boolean; // the warning's box
 }
 
+/** The form the status describes, to change one thing in and save. With no saved order it holds none (an empty list), so the router's built-in order stays in force until a person moves a provider. */
+export function formOf(s: ModelsStatus, acknowledged: boolean): SettingsForm {
+  const enabled: Record<string, boolean> = {};
+  for (const p of s.providers) enabled[p.name] = p.enabled;
+  for (const a of s.agents) enabled[a.name] = a.enabled;
+  return { enabled, order: s.orderSaved ? [...s.order] : [], agent: s.agents.find((a) => a.chosen)?.name ?? null, judgeOtherFamily: s.judgeOtherFamily, acknowledged };
+}
+
 /** The body of `PUT /api/models/settings`. `acknowledged` is in it only when a coding agent is switched on and the box is ticked. */
 export function settingsBody(form: SettingsForm, agentNames: readonly string[]): Record<string, unknown> {
   const agentOn = agentNames.some((n) => form.enabled[n] === true);
