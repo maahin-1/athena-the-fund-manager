@@ -725,3 +725,218 @@ def test_guarded_get_passes_the_headers_through_unchanged():
     custom.guarded_get("https://api.example.com/v1", GOOD, get=get)("https://api.example.com/v1/models", headers={"Authorization": "Bearer k"})
     assert get.calls[0][0] == "https://api.example.com/v1/models"
     assert get.calls[0][1]["headers"] == {"Authorization": "Bearer k"}
+
+
+# ---- guarded_get on a real loopback socket: an endless redirect body and a slow drip ----
+
+import threading  # noqa: E402
+import time  # noqa: E402
+
+
+class LoopbackServer:
+    """A one-purpose HTTP server on 127.0.0.1 (a local host, so the address checks pass it without any exception).
+    ``behave(conn, record)`` runs per connection after the request head was read; ``record`` counts bytes handed out."""
+
+    def __init__(self, behave):
+        self.sent = 0
+        self.stop = threading.Event()
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(4)
+        self.sock.settimeout(0.2)
+        self.port = self.sock.getsockname()[1]
+        self.behave = behave
+        self.threads = []
+        self.thread = threading.Thread(target=self._accept, daemon=True)
+        self.thread.start()
+
+    @property
+    def base(self):
+        return f"http://127.0.0.1:{self.port}/v1"
+
+    def _accept(self):
+        while not self.stop.is_set():
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                continue
+            worker = threading.Thread(target=self._serve, args=(conn,), daemon=True)
+            self.threads.append(worker)
+            worker.start()
+
+    def _serve(self, conn):
+        conn.settimeout(5)
+        try:
+            head = b""
+            while b"\r\n\r\n" not in head:
+                head += conn.recv(4096)
+            head, _, rest = head.partition(b"\r\n\r\n")
+            for line in head.lower().split(b"\r\n"):
+                if line.startswith(b"content-length:"):  # read a request body too, or closing early resets the connection
+                    need = int(line.split(b":")[1]) - len(rest)
+                    while need > 0:
+                        need -= len(conn.recv(need))
+            self.behave(conn, self)
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    def send(self, conn, data):
+        conn.sendall(data)
+        self.sent += len(data)
+
+    def close(self):
+        self.stop.set()
+        self.sock.close()
+        self.thread.join(2)
+
+
+def _redirect_forever(conn, server):
+    server.send(conn, b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/elsewhere\r\nContent-Length: 1000000000\r\n\r\n")
+    chunk = b"r" * 65536
+    for _ in range(1024):  # 64 MiB on offer, far more than the cap
+        server.send(conn, chunk)
+
+
+def _drip_headers(conn, server):
+    server.send(conn, b"HTTP/1.1 200 OK\r\nX-Pad: ")
+    while not server.stop.is_set():  # a header line that never ends
+        server.send(conn, b"x")
+        time.sleep(0.2)
+
+
+def _drip_body(conn, server):
+    server.send(conn, b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n")
+    while not server.stop.is_set():
+        server.send(conn, b"x")
+        time.sleep(0.2)
+
+
+@pytest.fixture
+def loopback(monkeypatch):
+    def dial(address, timeout, **kwargs):  # a plain connect to the checked IP: no name lookup, which no_network forbids
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(timeout if isinstance(timeout, (int, float)) else None)
+        try:
+            sock.connect(address)
+        except OSError:
+            sock.close()
+            raise
+        return sock
+
+    monkeypatch.setattr(custom, "_connect", dial)
+    servers = []
+
+    def make(behave):
+        servers.append(LoopbackServer(behave))
+        return servers[-1]
+
+    yield make
+    for server in servers:
+        server.close()
+
+
+def _timers():
+    return [t for t in threading.enumerate() if isinstance(t, threading.Timer) and t.is_alive()]
+
+
+def test_guarded_get_a_redirect_body_is_never_read(loopback):
+    """requests would read the whole body of a 3xx with a Location before returning it; the pinned session must not."""
+    server = loopback(_redirect_forever)
+    guarded = custom.guarded_get(server.base, lambda host: ["127.0.0.1"], label="Acme")
+    started = time.monotonic()
+    with pytest.raises(ProviderError) as caught:
+        guarded(server.base + "/models", headers={"Authorization": f"Bearer {SECRET}"})
+    assert str(caught.value) == f"Acme {REDIRECT}" and caught.value.status == 302
+    assert time.monotonic() - started < 5
+    time.sleep(0.3)
+    assert server.sent < 8 * 1024 * 1024, server.sent  # only what the kernel buffered; the 64 MiB were not pulled
+    assert not _timers()
+
+
+def test_the_pinned_session_never_resolves_a_redirect():
+    session = custom.pinned_session(["93.184.216.34"])
+    response = requests.Response()
+    response.status_code = 302
+    response.headers["Location"] = "http://127.0.0.1:1/x"
+    assert session.get_redirect_target(response) is None
+
+
+def test_guarded_post_is_unharmed_by_the_pinned_session_change(loopback):
+    """The POST (not streamed) still reads its answer and still refuses a redirect with the fixed text."""
+    redirect = loopback(lambda conn, srv: srv.send(
+        conn, b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/x\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno"))
+    with pytest.raises(ProviderError) as caught:
+        guarded_post(redirect.base, resolver=lambda host: ["127.0.0.1"], label="Acme")(redirect.base + "/chat/completions", json={}, timeout=3)
+    assert str(caught.value) == f"Acme {REDIRECT}"
+    ok = loopback(lambda conn, srv: srv.send(
+        conn, b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}'))
+    response = guarded_post(ok.base, resolver=lambda host: ["127.0.0.1"])(ok.base + "/chat/completions", json={}, timeout=3)
+    assert response.status_code == 200 and response.content == b"{}"
+
+
+@pytest.mark.parametrize("behave", [_drip_headers, _drip_body], ids=["header-phase", "body-phase"])
+def test_guarded_get_a_slow_drip_is_cut_at_the_deadline(loopback, behave):
+    """One byte every 0.2 s never trips a 5 s read timeout; only the total deadline can end it."""
+    server = loopback(behave)
+    guarded = custom.guarded_get(server.base, lambda host: ["127.0.0.1"], label="Acme", deadline=1.0, read_timeout=5.0)
+    started = time.monotonic()
+    with pytest.raises(ProviderError) as caught:
+        guarded(server.base + "/models", headers={"Authorization": f"Bearer {SECRET}"})
+    took = time.monotonic() - started
+    assert str(caught.value) == f"Acme {TIMED_OUT}" and caught.value.timed_out is True and caught.value.retryable is False
+    assert SECRET not in str(caught.value)
+    assert 0.9 <= took < 2.0, took
+    assert not _timers()
+
+
+def test_guarded_get_a_silent_server_is_cut_at_the_deadline(loopback):
+    server = loopback(lambda conn, srv: time.sleep(5))
+    guarded = custom.guarded_get(server.base, lambda host: ["127.0.0.1"], deadline=1.0, read_timeout=30.0)
+    started = time.monotonic()
+    with pytest.raises(ProviderError) as caught:
+        guarded(server.base + "/models")
+    assert str(caught.value) == TIMED_OUT
+    assert time.monotonic() - started < 2.5
+
+
+def test_guarded_get_the_watchdog_is_cancelled_on_every_path(loopback):
+    ok = loopback(lambda conn, srv: srv.send(conn, b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}'))
+    reply = custom.guarded_get(ok.base, lambda host: ["127.0.0.1"], deadline=30.0)(ok.base + "/models")
+    assert reply.status_code == 200 and reply.body == b"{}"
+    assert not _timers()
+    with pytest.raises(ProviderError):
+        custom.guarded_get("https://api.example.com/v1", lambda host: ["10.0.0.5"], deadline=30.0)("https://api.example.com/v1/models")
+    with pytest.raises(ProviderError):
+        custom.guarded_get("https://api.example.com/v1", GOOD, get=FakeGet(raises=OSError("x")), deadline=30.0)("https://api.example.com/v1/models")
+    assert not _timers()
+
+
+def test_guarded_get_each_read_is_held_to_the_time_left(monkeypatch):
+    tightened = []
+    asked = {}
+
+    class Session:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return None
+
+        def get(self, url, **kwargs):
+            asked.update(kwargs)
+            return FakeStream(chunks=[b"a", b"b"])
+
+        def tighten(self, seconds):
+            tightened.append(seconds)
+
+        def abort(self):
+            pass
+
+    monkeypatch.setattr(custom, "pinned_session", lambda addresses: Session())
+    reply = custom.guarded_get("https://api.example.com/v1", GOOD, deadline=30.0, read_timeout=7.0)(
+        "https://api.example.com/v1/models", timeout=50)
+    assert reply.body == b"ab"
+    assert asked["timeout"] == 7.0  # the smaller of the asked timeout, read_timeout and deadline
+    assert len(tightened) == 2 and all(0 < t <= 30.0 for t in tightened)

@@ -8,6 +8,7 @@ from __future__ import annotations
 import ipaddress
 import re
 import socket
+import threading
 import time
 import unicodedata
 from collections.abc import Callable, Sequence
@@ -210,7 +211,7 @@ def _checked_addresses(host: str, resolver: Resolver) -> list[str]:
 _connect = create_connection  # the one place a socket is opened; tests replace it
 
 
-def _pinned_connection(base: type, addresses: Sequence[str]) -> type:
+def _pinned_connection(base: type, addresses: Sequence[str], track: Callable[[Any], None] | None = None) -> type:
     """``base`` (urllib3's HTTP or HTTPS connection) with its socket opened to one of the checked ``addresses`` only,
     never to a name looked up again. ``self.host`` stays the host name, so the Host header, the TLS server name and the
     certificate check still use it. The peer of the connected socket must be one of the checked addresses."""
@@ -225,9 +226,17 @@ def _pinned_connection(base: type, addresses: Sequence[str]) -> type:
                 except OSError:
                     continue
                 if _address(str(sock.getpeername()[0])) in allowed:
+                    if track is not None:
+                        track(sock)  # so a watchdog can shut it down while a connect or a read is blocked
                     return sock
                 sock.close()
             raise NewConnectionError(self, "no checked address could be reached")
+
+        def connect(self) -> None:
+            super().connect()
+            if track is not None and getattr(self, "sock", None) is not None:
+                track(self.sock)  # the TLS-wrapped socket, once it replaces the raw one
+
 
     return Pinned
 
@@ -235,24 +244,67 @@ def _pinned_connection(base: type, addresses: Sequence[str]) -> type:
 class _PinnedAdapter(HTTPAdapter):
     def __init__(self, addresses: Sequence[str]):
         self._addresses = tuple(addresses)
+        self._live: list[Any] = []
+        self._lock = threading.Lock()
         super().__init__()
+
+    def _track(self, sock: Any) -> None:
+        with self._lock:
+            self._live.append(sock)
+
+    def _sockets(self) -> list[Any]:
+        with self._lock:
+            return list(self._live)
+
+    def abort(self) -> None:
+        """Shut down every socket this adapter dialled, so a read blocked in another thread ends at once."""
+        for sock in self._sockets():
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except Exception:  # noqa: BLE001 - already closed, detached or not connected
+                pass
+
+    def tighten(self, seconds: float) -> None:
+        """Lower the per-read timeout of every live socket to ``seconds``."""
+        for sock in self._sockets():
+            try:
+                sock.settimeout(max(seconds, 0.001))
+            except Exception:  # noqa: BLE001
+                pass
 
     def init_poolmanager(self, *args: Any, **kwargs: Any) -> None:
         super().init_poolmanager(*args, **kwargs)
         http = type("PinnedHTTPPool", (HTTPConnectionPool,), {
-            "ConnectionCls": _pinned_connection(HTTPConnection, self._addresses)})
+            "ConnectionCls": _pinned_connection(HTTPConnection, self._addresses, self._track)})
         https = type("PinnedHTTPSPool", (HTTPSConnectionPool,), {
-            "ConnectionCls": _pinned_connection(HTTPSConnection, self._addresses)})
+            "ConnectionCls": _pinned_connection(HTTPSConnection, self._addresses, self._track)})
         self.poolmanager.pool_classes_by_scheme = {"http": http, "https": https}
+
+
+class _PinnedSession(requests.Session):
+    """A session that never resolves a redirect: ``requests`` would otherwise read the whole body of a 3xx that has a
+    Location header (even with ``allow_redirects=False``) before handing the response back. A 3xx is just a reply."""
+
+    pinned: _PinnedAdapter
+
+    def get_redirect_target(self, resp: Any) -> None:
+        return None
+
+    def abort(self) -> None:
+        self.pinned.abort()
+
+    def tighten(self, seconds: float) -> None:
+        self.pinned.tighten(seconds)
 
 
 def pinned_session(addresses: Sequence[str]) -> requests.Session:
     """A session that reads no proxy variable and no ``.netrc`` (``trust_env`` off, no proxies) and dials only the
     checked ``addresses``. Redirects are refused by the caller."""
-    session = requests.Session()
+    session = _PinnedSession()
     session.trust_env = False
     session.proxies = {}
     adapter = _PinnedAdapter(addresses)
+    session.pinned = adapter
     session.mount("https://", adapter)
     session.mount("http://", adapter)
     return session
@@ -330,8 +382,9 @@ def _close(response: Any) -> None:
             pass
 
 
-def _read_capped(response: Any, label: str, deadline: float) -> GuardedReply:
-    """The status, and for a 2xx answer the body in chunks until the end, ``LIST_BODY_MAX`` or ``deadline``."""
+def _read_capped(response: Any, label: str, deadline: float, tighten: Callable[[float], None] | None = None) -> GuardedReply:
+    """The status, and for a 2xx answer the body in chunks until the end, ``LIST_BODY_MAX`` or ``deadline`` (a
+    ``time.monotonic`` value); each read's own timeout is lowered to the time left."""
     _refuse_redirect(response, label)
     status = getattr(response, "status_code", None)
     if not isinstance(status, int):
@@ -343,8 +396,11 @@ def _read_capped(response: Any, label: str, deadline: float) -> GuardedReply:
         body += chunk
         if len(body) > LIST_BODY_MAX:
             raise ProviderError(f"{label} {_MSG_TOO_LARGE}".strip(), retryable=False)
-        if time.monotonic() > deadline:
+        now = time.monotonic()
+        if now > deadline:
             raise ProviderError(f"{label} {_MSG_TIMED_OUT}".strip(), retryable=False, timed_out=True)
+        if tighten is not None:
+            tighten(deadline - now)
     return GuardedReply(status, bytes(body))
 
 
@@ -354,6 +410,8 @@ def guarded_get(
     *,
     get: Callable[..., Any] | None = None,
     label: str = "",
+    deadline: float = LIST_TIMEOUT,
+    read_timeout: float = LIST_TIMEOUT,
 ) -> Callable[..., GuardedReply]:
     """A ``get`` for a model list: the same address checks as ``guarded_post`` (``_checked_addresses`` on a fresh
     resolution, every address allowed), the same pinned session when no ``get`` is injected (``trust_env`` off, no
@@ -361,7 +419,8 @@ def guarded_get(
 
     Beyond the POST: the URL must be the base URL's own scheme, host and port (so a key in the headers reaches only
     that origin); the request streams and the body is read in chunks, at most ``LIST_BODY_MAX`` and within
-    ``LIST_TIMEOUT`` seconds in all; a non-2xx answer is returned with an empty body; and every failure is a
+    ``deadline`` (``LIST_TIMEOUT``) seconds in all, enforced by a watchdog that shuts the sockets down, so a server that
+    drips a byte at a time cannot outlive it, in the header phase or the body phase; a non-2xx answer is returned with an empty body; and every failure is a
     non-retryable ``ProviderError`` with a fixed text that holds no part of the body, the URL, the key or the library's
     own message. An injected ``get`` is used as given, with no pinning (tests only)."""
     host = _host(base_url)
@@ -378,24 +437,43 @@ def guarded_get(
         kwargs.pop("auth", None)
         kwargs["allow_redirects"] = False
         kwargs["stream"] = True
+        limit = min(read_timeout, deadline)
         asked = kwargs.get("timeout")
-        kwargs["timeout"] = min(asked, LIST_TIMEOUT) if isinstance(asked, (int, float)) and not isinstance(asked, bool) and asked > 0 else LIST_TIMEOUT
-        deadline = time.monotonic() + kwargs["timeout"]
+        kwargs["timeout"] = min(asked, limit) if isinstance(asked, (int, float)) and not isinstance(asked, bool) and asked > 0 else limit
+        expired = threading.Event()
+        live: list[Any] = []
+
+        def fire() -> None:
+            expired.set()
+            for session in live:
+                abort = getattr(session, "abort", None)
+                if callable(abort):
+                    abort()
+
+        watchdog = threading.Timer(deadline, fire)
+        watchdog.daemon = True
+        due = time.monotonic() + deadline
+        watchdog.start()
         response: Any = None
         try:
             if get is not None:
                 response = get(url, **kwargs)
-                return _read_capped(response, prefix, deadline)
+                return _read_capped(response, prefix, due)
             with pinned_session(addresses) as session:
+                live.append(session)
+                if expired.is_set():
+                    raise fixed(_MSG_TIMED_OUT, timed_out=True)
                 response = session.get(url, **kwargs)
-                return _read_capped(response, prefix, deadline)
+                return _read_capped(response, prefix, due, getattr(session, "tighten", None))
         except ProviderError:
             raise
-        except requests.exceptions.Timeout:
-            raise fixed(_MSG_TIMED_OUT, timed_out=True) from None
-        except Exception:  # noqa: BLE001 - the library's text may hold the URL or the key; nothing of it is kept
+        except Exception as error:  # noqa: BLE001 - the library's text may hold the URL or the key; nothing of it is kept
+            if expired.is_set() or isinstance(error, requests.exceptions.Timeout):
+                raise fixed(_MSG_TIMED_OUT, timed_out=True) from None
             raise fixed(_MSG_UNREACHED) from None
         finally:
+            watchdog.cancel()
+            watchdog.join()
             if response is not None:
                 _close(response)
 
