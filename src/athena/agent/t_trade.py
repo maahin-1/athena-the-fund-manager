@@ -9,8 +9,8 @@ narrower than the console:
   when the dashboard is not running.
 - In live mode the token is never returned and ``trade_confirm`` and ``trade_cancel`` refuse without building a
   desk or logging in to a broker: a real order is typed back at a console by a person, and a person cancels it there.
-  ``trade_kill`` only writes the kill switch then, or when the limits cannot be read, and cancels no order: no tool
-  reaches a real one.
+  ``trade_kill`` only writes the kill switch and its audit line then, or when the limits cannot be read, and cancels
+  no order: no tool reaches a real one.
 - ``brokers_portfolio`` reads the configured broker with ``funds()`` and ``holdings()`` only, builds no desk and can place nothing.
 - Nothing here resumes trading, pins the limits file, resolves an unknown send or settles.
   Those stay at the console.
@@ -28,7 +28,7 @@ from typing import Any, Callable
 from athena.agent import t_research, t_status
 from athena.agent.envelope import fail, ok
 from athena.agent.tools import Param, Tool, clean_symbol, redact, register
-from athena.brokers import registry, safety
+from athena.brokers import audit, human, registry, safety
 from athena.brokers.desk import BrokerError, Refused
 from athena.brokers.lock import LockTimeout, exclusive
 from athena.brokers.model import Funds, OrderError, OrderRequest, strip_series
@@ -450,6 +450,28 @@ def _switch_off_without_a_desk(cause: Exception) -> dict:
     return ok({"switched_off": True, "open_orders_cancelled": False, "reason": reason})
 
 
+def _audit_unswept_kill(why: str) -> str | None:
+    """Write the desk's ``kill`` line for a switch set without one: signed, saying no order was cancelled. Returns why it was not written, or None."""
+    try:
+        key = human.audit_key()
+        if key is None:  # an unsigned line after signed ones makes the whole log fail to verify, so none is written
+            return "the key that signs it cannot be read"
+        audit.AuditLog(audit.AUDIT_PATH, key=key).append("kill", cancelled=[], orders_cancelled=False, why=why)
+    except Exception as exc:  # noqa: BLE001 - whatever the reason: the switch is already set, and the answer says the line is missing
+        return type(exc).__name__
+    return None
+
+
+def _switch_off_leaving_orders(cause: Exception) -> dict:
+    """Live mode, or limits that cannot be read: the switch, then its audit line. Nothing here builds a desk or reaches a broker."""
+    result = _switch_off_without_a_desk(cause)
+    if result["ok"]:  # the switch is set first, so nothing about the log can stop it
+        problem = _audit_unswept_kill(result["data"]["reason"])
+        if problem:
+            result["data"]["audit_warning"] = f"the switch is on, but this was NOT written to the audit log: {problem}"
+    return result
+
+
 def _kill(args: dict) -> dict:
     """Switch trading off. Only the paper desk also cancels: a real order is cancelled by a person at a console."""
     left_live = AthenaError(f"{REAL_ORDERS_AT_CONSOLE_CANCEL}: {ORDERS_LEFT_OPEN}")
@@ -457,15 +479,15 @@ def _kill(args: dict) -> dict:
         mode = _limits().mode
     except Exception as exc:  # noqa: BLE001 - a mode that cannot be read is not taken for paper
         unread = redact(str(exc) or type(exc).__name__)
-        return _switch_off_without_a_desk(AthenaError(f"the limits cannot be read, so {ORDERS_LEFT_OPEN}, or in the broker's own app if that command refuses too ({unread})"))
+        return _switch_off_leaving_orders(AthenaError(f"the limits cannot be read, so {ORDERS_LEFT_OPEN}, or in the broker's own app if that command refuses too ({unread})"))
     if mode != PAPER_MODE:  # decided before a desk exists, so no broker is built or logged in to
-        return _switch_off_without_a_desk(left_live)
+        return _switch_off_leaving_orders(left_live)
     try:
         desk, broker = _desk()
     except Exception as exc:  # noqa: BLE001 - whatever the reason, the switch is set by hand; if that fails too it is said not to be set
         return _switch_off_without_a_desk(exc)
     if not _is_paper(desk, broker):  # `_desk` reads the limits again: a switch to live between the two reads must not reach `kill`
-        return _switch_off_without_a_desk(left_live)
+        return _switch_off_leaving_orders(left_live)
     try:
         report = desk.kill()  # the same call as `python -m athena.brokers kill`
     except BrokerError as exc:  # the switch is written first, so trading is off even when the sweep could not finish

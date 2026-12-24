@@ -13,6 +13,7 @@ from datetime import date, datetime, timedelta
 import pytest
 
 from athena.agent import cli, schema, t_research, t_status, t_trade, tools
+from athena.brokers import audit, human
 from athena.brokers.desk import BrokerError, KillReport, Refused
 from athena.brokers.live.base import BrokerApiError
 from athena.brokers.model import Funds, Holding, Order, OrderError, OrderRequest
@@ -127,9 +128,11 @@ def _order(status: str = "filled") -> Order:
 
 @pytest.fixture
 def kill_path(monkeypatch, tmp_path):
-    """The kill file of the test, never the real ``.athena/broker/KILL``."""
+    """The kill file of the test, never the real ``.athena/broker/KILL``; the audit log beside it and its signing key are the test's too."""
     path = tmp_path / ".athena" / "broker" / "KILL"
     monkeypatch.setattr(safety, "KILL_PATH", path)
+    monkeypatch.setattr(audit, "AUDIT_PATH", path.parent / "audit.jsonl")
+    monkeypatch.setenv("ATHENA_USER_DIR", str(tmp_path / "user"))
     return path
 
 
@@ -583,6 +586,57 @@ def test_a_live_kill_that_cannot_write_the_switch_says_it_was_not_set(world, mon
     assert got["error"].startswith("the kill switch was NOT set: ")
     assert got["hint"] == "run python -m athena.brokers kill at a console"
     assert world.desk_calls == 0
+    assert _audit_rows() == []  # no switch was set, so no kill is recorded
+
+
+def _audit_rows() -> list[dict]:
+    return audit.AuditLog(audit.AUDIT_PATH).rows()
+
+
+@pytest.mark.parametrize("case", ["mode not paper", "unreadable limits", "live desk after a paper read"])
+def test_a_kill_that_leaves_orders_open_is_a_signed_line_in_the_audit_log(world, monkeypatch, case):
+    if case == "mode not paper":
+        world.limits = FakeLimits(LIVE, "zerodha")
+    elif case == "unreadable limits":
+        world.limits_error = LimitsError("the limits file is not valid JSON")
+    else:
+        world.desk_mode = LIVE
+    monkeypatch.setattr(t_trade, "_build_live", lambda name: pytest.fail("the broker was contacted"))
+    key = human.audit_key()
+    audit.AuditLog(audit.AUDIT_PATH, key=key).append("preview", ok=True)  # the log already holds signed lines
+    got = tools.call("trade_kill", {})
+    _left_to_a_person(got)
+    assert world.desk_calls == (1 if case == "live desk after a paper read" else 0) and world.kills == 0
+    rows = _audit_rows()
+    assert [row["event"] for row in rows] == ["preview", "kill"]
+    line = rows[-1]
+    assert line["data"]["cancelled"] == [] and line["data"]["orders_cancelled"] is False
+    assert "no open order was cancelled" in line["data"]["why"]
+    assert line["mac"]
+    assert audit.AuditLog(audit.AUDIT_PATH).verify(key) == (True, None)
+
+
+def _raise_os_error(*args, **kwargs):
+    raise OSError("disk full, token=abc12345")
+
+
+@pytest.mark.parametrize("fault", ["the log cannot be written", "the key cannot be had", "the key is damaged"])
+def test_an_audit_fault_never_stops_the_switch_and_is_said(world, monkeypatch, kill_path, tmp_path, fault):
+    world.limits = FakeLimits(LIVE, "zerodha")
+    if fault == "the log cannot be written":
+        monkeypatch.setattr(audit.AuditLog, "append", _raise_os_error)
+    elif fault == "the key cannot be had":
+        monkeypatch.setattr(human, "audit_key", _raise_os_error)
+    else:  # an unsigned line after signed ones would make the whole log fail to verify, so none is written
+        (tmp_path / "user").mkdir()
+        (tmp_path / "user" / human.AUDIT_KEY).write_text("not a key", encoding="utf-8")
+    got = tools.call("trade_kill", {})
+    assert got["ok"] is True
+    assert got["data"]["switched_off"] is True and got["data"]["open_orders_cancelled"] is False
+    assert "NOT written to the audit log" in got["data"]["audit_warning"]
+    assert "abc12345" not in json.dumps(got)
+    assert kill_path.is_file()
+    assert _audit_rows() == []
 
 
 def test_the_agents_guide_says_no_tool_cancels_a_real_order():
