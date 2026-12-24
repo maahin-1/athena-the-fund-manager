@@ -254,6 +254,7 @@ async fn run(given_open_key: Option<std::ffi::OsString>) {
             std::process::exit(1);
         }
     };
+    let open_code = Arc::new(launch_token::OpenCode::default());
     let hub = Hub::new();
     let (status, _keep) = watch::channel(if args.fake_feed { FeedStatus::On } else { FeedStatus::Connecting });
     let shutdown = CancellationToken::new();
@@ -356,11 +357,11 @@ async fn run(given_open_key: Option<std::ffi::OsString>) {
     work.register(flow_board.admission_view());
     work.register(adjusted_admission.view());
     let work_for_shutdown = work.clone();
-    let state = AppState { hub, status, port, web_dir: args.web_dir, bars, layouts, verdicts, analyse, work, fundamentals, flow_board, chart_explain, sentiment, ipo, forensic, indices: index_store, lists, search, fund_fetch, pyind, derivs, deriv_quotes, live_derivs: !args.fake_feed, portfolio, models, chat, models_check, models_refresh, token, open_key: open_key.clone() };
+    let state = AppState { hub, status, port, web_dir: args.web_dir, bars, layouts, verdicts, analyse, work, fundamentals, flow_board, chart_explain, sentiment, ipo, forensic, indices: index_store, lists, search, fund_fetch, pyind, derivs, deriv_quotes, live_derivs: !args.fake_feed, portfolio, models, chat, models_check, models_refresh, token, open_key: open_key.clone(), open_code: open_code.clone() };
     println!("athena-terminal on http://127.0.0.1:{port}{}", if args.fake_feed { " (fake feed)" } else { "" });
     println!("{}", launch_token::open_line(port, &open_key, open_key_is_new));
     // only now: the port is bound (a program that already had it was never sent the link), and a request that arrives before `serve` starts waits in the listener's queue
-    if let Some(problem) = browser::open_if_asked(args.open, port, &open_key, browser::start) {
+    if let Some(problem) = browser::open_if_asked(args.open, port, &open_code, browser::start) {
         println!("{problem}");
     }
     let stop = shutdown.clone();

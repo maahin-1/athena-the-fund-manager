@@ -1,7 +1,9 @@
-//! The two secrets of a run. The launch token is made at each start: the page the server hands out carries it, and private `/api/*` routes need it back, so another web page cannot drive them.
-//! The open key is in the launch link: only a browser that opened that link is given the page, so another program on this computer cannot fetch the token.
+//! The secrets of a run. The launch token is made at each start: the page the server hands out carries it, and private `/api/*` routes need it back, so another web page cannot drive them.
+//! The open key is in the launch link: only a browser that opened that link is given the page, so another program on this computer cannot fetch the token. The link the server opens itself
+//! carries a single-use code in the key's place.
 use std::ffi::OsString;
 use std::fmt;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// The request header the page sends the token in.
 pub const TOKEN_HEADER: &str = "x-athena-token";
@@ -79,9 +81,64 @@ pub fn open_line(port: u16, key: &LaunchToken, generated: bool) -> String {
     }
 }
 
+/// The single-use code in the link the server opens itself (`--open`), in place of the open key: that link goes on the opener's command line, and often stays on the browser's, where any
+/// program running as the same user can read it.
+#[derive(Default)]
+pub struct OpenCode(Mutex<Option<LaunchToken>>);
+
+impl OpenCode {
+    /// Makes a new code, holds it (in place of any before) and gives the launch link that carries it.
+    pub fn issue(&self, port: u16) -> Result<String, &'static str> {
+        let code = LaunchToken::generate()?;
+        let link = launch_link(port, &code);
+        *self.held() = Some(code);
+        Ok(link)
+    }
+
+    /// True once, for the code that is held, which is then gone. Any other value is false and changes nothing.
+    pub fn spend(&self, presented: &str) -> bool {
+        let mut held = self.held();
+        let right = held.as_ref().is_some_and(|code| code.matches(Some(presented)));
+        if right {
+            *held = None;
+        }
+        right
+    }
+
+    fn held(&self) -> MutexGuard<'_, Option<LaunchToken>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner) // the value inside is whole whatever happened to a holder of the lock
+    }
+
+    #[cfg(test)]
+    pub fn is_held(&self) -> bool {
+        self.0.lock().is_ok_and(|held| held.is_some())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_openers_code_is_spent_once_and_only_by_its_own_value() {
+        let code = OpenCode::default();
+        assert!(!code.spend("") && !code.spend(&"0".repeat(64)), "nothing is held before one is issued");
+        let link = code.issue(8700).unwrap();
+        let value = link.strip_prefix("http://127.0.0.1:8700/?k=").expect("a launch link").to_string();
+        assert!(value.len() == 64 && value.bytes().all(|c| c.is_ascii_hexdigit()), "{value}");
+        for wrong in ["", &"0".repeat(64), &value[..63], &format!("{value}0")] {
+            assert!(!code.spend(wrong), "{wrong:?}");
+        }
+        assert!(code.spend(&value), "a wrong value did not use it up");
+        assert!(!code.spend(&value), "once");
+        assert!(!code.is_held());
+    }
+
+    #[test]
+    fn each_issued_code_is_new() {
+        let code = OpenCode::default();
+        assert_ne!(code.issue(8700).unwrap(), code.issue(8700).unwrap());
+    }
 
     #[test]
     fn a_token_is_64_hex_characters_and_two_launches_differ() {

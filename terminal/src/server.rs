@@ -23,7 +23,7 @@ use crate::bars::{yahoo_params, Bars, DEFAULT_LIMIT};
 use crate::fundamentals::{FundError, FundamentalsJobs};
 use crate::helper::HelperOp;
 use crate::hub::Hub;
-use crate::launch_token::{LaunchToken, TOKEN_HEADER, TOKEN_META};
+use crate::launch_token::{LaunchToken, OpenCode, TOKEN_HEADER, TOKEN_META};
 use crate::layouts::{LayoutError, LayoutStore};
 
 pub const FRAME_INTERVAL: Duration = Duration::from_millis(16);
@@ -78,6 +78,8 @@ pub struct AppState {
     pub token: Arc<LaunchToken>,
     /// What the launcher's link carries: only a browser that opened the link is given the page, and so the token.
     pub open_key: Arc<LaunchToken>,
+    /// What the link the server opens itself (`--open`) carries in the key's place.
+    pub open_code: Arc<OpenCode>,
 }
 
 /// An Origin header is acceptable only when it is this server's own page.
@@ -194,13 +196,14 @@ fn closed_page() -> Response {
 }
 
 /// `/` and `/index.html`: the built page, read on each request (so a rebuild shows), with this launch's token in it. Never cached: the next launch has another token.
-/// The launch link (`?k=<open key>`) is answered with the cookie and a redirect to `/`, which takes the key out of the address bar; the page itself needs that cookie.
-async fn index_page(State(state): State<AppState>, RawQuery(query): RawQuery, headers: HeaderMap) -> Response {
+/// A launch link (`?k=`) is answered with the cookie and a redirect to `/`, which takes `k` out of the address bar; the page itself needs that cookie. `k` is the open key, or once, on a
+/// GET only (a HEAD or a link preview must not spend it), the code of the link the server opened itself.
+async fn index_page(State(state): State<AppState>, method: Method, RawQuery(query): RawQuery, headers: HeaderMap) -> Response {
     if !page_request_ok(header(&headers, "sec-fetch-mode"), header(&headers, "sec-fetch-site")) {
         return StatusCode::FORBIDDEN.into_response();
     }
     if let Some(presented) = query.as_deref().and_then(|q| q.split('&').find_map(|pair| pair.strip_prefix("k="))) {
-        if !state.open_key.matches(Some(presented)) {
+        if !(state.open_key.matches(Some(presented)) || method == Method::GET && state.open_code.spend(presented)) {
             return closed_page();
         }
         let cookie = format!("{}={}; HttpOnly; SameSite=Strict; Path=/", open_cookie_name(state.port), state.open_key.as_str());
@@ -2026,7 +2029,7 @@ mod tests {
         let web_dir = std::env::temp_dir().join(format!("athena-srv-web-{port}"));
         std::fs::create_dir_all(&web_dir).unwrap();
         std::fs::write(web_dir.join("index.html"), PAGE).unwrap();
-        let state = AppState { hub: Hub::new(), status, port, web_dir, bars, layouts, verdicts, analyse, work, fundamentals, flow_board: Arc::new(crate::flow_board::FlowBoard::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such-derivs.duckdb"))), chart_explain: Arc::new(crate::chart_explain::ChartExplain::new(vec!["no-such-program-xyz".into()])), sentiment: Arc::new(crate::sentiment::SentimentJobs::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such.duckdb"))), ipo: Arc::new(crate::ipo::IpoJobs::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such.duckdb"))), forensic: crate::forensic_job::ForensicJobs::new(Arc::new(|_u, _c, _k| tokio::process::Command::new("no-such-program-xyz"))), indices: crate::indices::IndexStore::new(), search: Arc::new(crate::search::SearchCache::new(PathBuf::from("no/such.duckdb"))), fund_fetch: crate::fund_fetch::FundFetch::new(Arc::new(|_m, _s| tokio::process::Command::new("no-such-program-xyz"))), lists: Arc::new(LayoutStore::new(std::env::temp_dir().join(format!("athena-srv-lists-{port}")))), pyind: crate::pyind::PyInd::new("no-such-python", std::path::Path::new("no/such/runner.py"), &std::env::temp_dir().join(format!("athena-srv-ind-{port}"))), derivs: crate::derivs::DerivsStore::new(), deriv_quotes: crate::deriv_quotes::DerivQuotes::new(), live_derivs, portfolio, models, chat: chat.unwrap_or_else(|| crate::chat_job::ChatJobs::new(Arc::new(|| tokio::process::Command::new("no-such-program-xyz")))), models_check: check.unwrap_or_else(|| crate::models::ModelsCheck::new(Arc::new(|_| tokio::process::Command::new("no-such-program-xyz")))), models_refresh: refresh.unwrap_or_else(|| crate::models::ModelsRefresh::new(Arc::new(|| tokio::process::Command::new("no-such-program-xyz")))), token: Arc::new(LaunchToken::fixed(TEST_TOKEN)), open_key: Arc::new(LaunchToken::fixed(TEST_OPEN_KEY)) };
+        let state = AppState { hub: Hub::new(), status, port, web_dir, bars, layouts, verdicts, analyse, work, fundamentals, flow_board: Arc::new(crate::flow_board::FlowBoard::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such-derivs.duckdb"))), chart_explain: Arc::new(crate::chart_explain::ChartExplain::new(vec!["no-such-program-xyz".into()])), sentiment: Arc::new(crate::sentiment::SentimentJobs::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such.duckdb"))), ipo: Arc::new(crate::ipo::IpoJobs::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such.duckdb"))), forensic: crate::forensic_job::ForensicJobs::new(Arc::new(|_u, _c, _k| tokio::process::Command::new("no-such-program-xyz"))), indices: crate::indices::IndexStore::new(), search: Arc::new(crate::search::SearchCache::new(PathBuf::from("no/such.duckdb"))), fund_fetch: crate::fund_fetch::FundFetch::new(Arc::new(|_m, _s| tokio::process::Command::new("no-such-program-xyz"))), lists: Arc::new(LayoutStore::new(std::env::temp_dir().join(format!("athena-srv-lists-{port}")))), pyind: crate::pyind::PyInd::new("no-such-python", std::path::Path::new("no/such/runner.py"), &std::env::temp_dir().join(format!("athena-srv-ind-{port}"))), derivs: crate::derivs::DerivsStore::new(), deriv_quotes: crate::deriv_quotes::DerivQuotes::new(), live_derivs, portfolio, models, chat: chat.unwrap_or_else(|| crate::chat_job::ChatJobs::new(Arc::new(|| tokio::process::Command::new("no-such-program-xyz")))), models_check: check.unwrap_or_else(|| crate::models::ModelsCheck::new(Arc::new(|_| tokio::process::Command::new("no-such-program-xyz")))), models_refresh: refresh.unwrap_or_else(|| crate::models::ModelsRefresh::new(Arc::new(|| tokio::process::Command::new("no-such-program-xyz")))), token: Arc::new(LaunchToken::fixed(TEST_TOKEN)), open_key: Arc::new(LaunchToken::fixed(TEST_OPEN_KEY)), open_code: Default::default() };
         let stop = CancellationToken::new();
         tokio::spawn(run_fake(state.hub.clone(), stop.clone()));
         let app = router(state.clone());
@@ -3610,6 +3613,65 @@ for line in sys.stdin:
         let r = reqwest::Client::new().get(format!("http://127.0.0.1:{port}/")).header("cookie", cookies).send().await.unwrap();
         assert_eq!(r.status(), 200);
         assert!(r.text().await.unwrap().contains(state.token.as_str()));
+        stop.cancel();
+    }
+
+    // ---- the link the server opens itself carries a single-use code, not the key: the opener's command line can be read ----
+
+    /// The value of `k` in a launch link.
+    fn k_of(link: &str) -> String {
+        link.split_once("/?k=").expect("a launch link").1.to_string()
+    }
+
+    #[tokio::test]
+    async fn the_openers_code_gives_the_cookie_once_and_is_refused_after() {
+        let (port, state, stop) = start().await;
+        let link = state.open_code.issue(port).unwrap();
+        assert!(!link.contains(state.open_key.as_str()), "the opener is not given the open key");
+        let r = unfollowing().get(&link).send().await.unwrap();
+        assert_eq!(r.status(), 303);
+        assert_eq!(r.headers()["location"], "/");
+        assert_eq!(r.headers()["set-cookie"].to_str().unwrap(), format!("athena_open_{port}={TEST_OPEN_KEY}; HttpOnly; SameSite=Strict; Path=/"), "the cookie carries the key, not the code");
+        for path in [format!("/?k={}", k_of(&link)), format!("/index.html?k={}", k_of(&link))] {
+            let again = unfollowing().get(format!("http://127.0.0.1:{port}{path}")).send().await.unwrap();
+            assert_eq!(again.status(), 403, "{path}");
+            assert!(again.headers().get("set-cookie").is_none(), "{path}");
+            assert!(again.text().await.unwrap().contains("the launcher's link"), "{path}");
+        }
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn nothing_but_opening_the_openers_link_uses_its_code_up() {
+        let (port, state, stop) = start().await;
+        let link = state.open_code.issue(port).unwrap();
+        let code = k_of(&link);
+        for k in [String::new(), "0".repeat(64), code[..63].to_string()] {
+            assert_eq!(unfollowing().get(format!("http://127.0.0.1:{port}/?k={k}")).send().await.unwrap().status(), 403, "{k:?}");
+        }
+        // the key's own link, a HEAD (a link preview), a fetch from another site, a foreign host, and the code as a cookie
+        assert_eq!(unfollowing().get(format!("http://127.0.0.1:{port}/?k={TEST_OPEN_KEY}")).send().await.unwrap().status(), 303);
+        let head = unfollowing().head(&link).send().await.unwrap();
+        assert!(head.status() == 403 && head.headers().get("set-cookie").is_none());
+        assert_eq!(unfollowing().get(&link).header("sec-fetch-mode", "no-cors").header("sec-fetch-site", "cross-site").send().await.unwrap().status(), 403);
+        assert_eq!(unfollowing().get(&link).header("Host", format!("evil.test:{port}")).send().await.unwrap().status(), 403);
+        assert_eq!(unfollowing().get(format!("http://127.0.0.1:{port}/")).header("cookie", format!("athena_open_{port}={code}")).send().await.unwrap().status(), 403, "the code is not the cookie");
+        assert_eq!(unfollowing().get(&link).send().await.unwrap().status(), 303, "the code was still there");
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn the_keys_own_link_keeps_working_before_and_after_the_code_is_spent() {
+        let (port, state, stop) = start().await;
+        let by_key = format!("http://127.0.0.1:{port}/?k={TEST_OPEN_KEY}");
+        let link = state.open_code.issue(port).unwrap();
+        for _ in 0..3 {
+            assert_eq!(unfollowing().get(&by_key).send().await.unwrap().status(), 303);
+        }
+        assert_eq!(unfollowing().get(&link).send().await.unwrap().status(), 303);
+        for _ in 0..3 {
+            assert_eq!(unfollowing().get(&by_key).send().await.unwrap().status(), 303);
+        }
         stop.cancel();
     }
 
