@@ -310,3 +310,115 @@ def test_client_error_status_is_returned_not_raised():
     post = FakePost(status_code=404)
     guarded = guarded_post("https://api.example.com/v1", resolver=lambda host: ["93.184.216.34"], post=post)
     assert guarded("https://api.example.com/v1/chat/completions").status_code == 404
+
+
+class FakeSocket:
+    def __init__(self, peer):
+        self.peer = peer
+        self.closed = False
+
+    def getpeername(self):
+        return (self.peer, 443)
+
+    def close(self):
+        self.closed = True
+
+
+def test_default_sender_session_reads_no_proxy_or_netrc(monkeypatch, tmp_path):
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid:3128")
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.invalid:3128")
+    monkeypatch.setenv("ALL_PROXY", "http://proxy.invalid:3128")
+    monkeypatch.setenv("NETRC", str(tmp_path / "netrc"))
+    session = custom.pinned_session(["93.184.216.34"])
+    assert session.trust_env is False
+    assert session.proxies == {}
+    assert session.rebuild_proxies(requests.Request("POST", "https://api.example.com/").prepare(), {}) == {}
+    assert isinstance(session.get_adapter("https://api.example.com/v1"), custom._PinnedAdapter)
+    assert isinstance(session.get_adapter("http://127.0.0.1/v1"), custom._PinnedAdapter)
+
+
+def test_pinned_connection_dials_the_checked_address_and_keeps_the_host_name(monkeypatch):
+    from urllib3.connection import HTTPSConnection
+
+    dialled = []
+
+    def fake_connect(address, timeout, **kwargs):
+        dialled.append(address)
+        return FakeSocket(address[0])
+
+    monkeypatch.setattr(custom, "_connect", fake_connect)
+    conn = custom._pinned_connection(HTTPSConnection, ["93.184.216.34", "8.8.8.8"])("api.example.com", 443)
+    sock = conn._new_conn()
+    assert dialled == [("93.184.216.34", 443)]  # an address, never the name
+    assert sock.peer == "93.184.216.34"
+    assert conn.host == "api.example.com"  # Host header, SNI and certificate check use this
+
+
+def test_pinned_connection_tries_the_next_checked_address(monkeypatch):
+    from urllib3.connection import HTTPConnection
+
+    dialled = []
+
+    def fake_connect(address, timeout, **kwargs):
+        dialled.append(address[0])
+        if address[0] == "8.8.4.4":
+            raise OSError("refused")
+        return FakeSocket(address[0])
+
+    monkeypatch.setattr(custom, "_connect", fake_connect)
+    conn = custom._pinned_connection(HTTPConnection, ["8.8.4.4", "8.8.8.8"])("api.example.com", 80)
+    assert conn._new_conn().peer == "8.8.8.8"
+    assert dialled == ["8.8.4.4", "8.8.8.8"]
+
+
+def test_pinned_connection_refuses_a_peer_that_was_not_checked(monkeypatch):
+    from urllib3.connection import HTTPConnection
+    from urllib3.exceptions import NewConnectionError
+
+    sockets = []
+
+    def fake_connect(address, timeout, **kwargs):
+        sockets.append(FakeSocket("10.0.0.5"))
+        return sockets[-1]
+
+    monkeypatch.setattr(custom, "_connect", fake_connect)
+    conn = custom._pinned_connection(HTTPConnection, ["93.184.216.34"])("api.example.com", 80)
+    with pytest.raises(NewConnectionError):
+        conn._new_conn()
+    assert sockets[0].closed
+
+
+def test_public_then_private_dns_is_never_dialled_at_the_private_address(monkeypatch):
+    answers = [["93.184.216.34"], ["10.0.0.5"]]
+    asked = []
+
+    def resolver(host):
+        asked.append(host)
+        return answers[len(asked) - 1]
+
+    dialled = []
+
+    def fake_connect(address, timeout, **kwargs):
+        dialled.append(address[0])
+        raise OSError("no real socket")
+
+    monkeypatch.setattr(custom, "_connect", fake_connect)
+    guarded = guarded_post("https://api.example.com/v1", resolver=resolver)
+    with pytest.raises(requests.exceptions.ConnectionError):
+        guarded("https://api.example.com/v1/chat/completions", json={}, timeout=2)
+    assert asked == ["api.example.com"]  # resolved once; requests never looks the name up again
+    assert dialled == ["93.184.216.34"]
+
+
+def test_default_sender_ignores_a_caller_proxy_and_auth(monkeypatch):
+    dialled = []
+
+    def fake_connect(address, timeout, **kwargs):
+        dialled.append(address[0])
+        raise OSError("no real socket")
+
+    monkeypatch.setattr(custom, "_connect", fake_connect)
+    guarded = guarded_post("http://localhost:11434/v1", resolver=lambda host: ["127.0.0.1"])
+    with pytest.raises(requests.exceptions.ConnectionError):
+        guarded("http://localhost:11434/v1/chat/completions", proxies={"http": "http://proxy.invalid:1"}, auth=("u", "p"))
+    assert dialled == ["127.0.0.1"]

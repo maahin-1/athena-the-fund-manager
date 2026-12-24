@@ -15,6 +15,11 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.connection import HTTPConnection, HTTPSConnection
+from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
+from urllib3.exceptions import NewConnectionError
+from urllib3.util.connection import create_connection
 
 from athena.llm.agent_client import AGENTS
 from athena.llm.errors import ProviderError
@@ -157,37 +162,109 @@ def _address(text: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
     return address
 
 
-def _resolves_safely(host: str, resolver: Resolver) -> bool:
+def _checked_addresses(host: str, resolver: Resolver) -> list[str]:
+    """The addresses ``host`` resolves to now, every one of them allowed (all loopback for a local host, else all global).
+    Raises a non-retryable ``ProviderError`` otherwise."""
     try:
         answers = resolver(host)
     except Exception:  # the resolver's own text may name the host; nothing of it is kept
         raise ProviderError(_MSG_UNRESOLVED, retryable=False) from None
     if not answers:
         raise ProviderError(_MSG_UNRESOLVED, retryable=False)
-    addresses = [_address(a) for a in answers]
-    if any(a is None for a in addresses):
-        return False
+    parsed = [_address(a) for a in answers]
+    if any(a is None for a in parsed):
+        raise ProviderError(_MSG_PRIVATE_NOW, retryable=False)
     if host in _LOCAL_HOSTS:
-        return all(a.is_loopback for a in addresses)  # type: ignore[union-attr]
-    return all(a.is_global for a in addresses)  # type: ignore[union-attr]
+        ok = all(a.is_loopback for a in parsed)  # type: ignore[union-attr]
+    else:
+        ok = all(a.is_global for a in parsed)  # type: ignore[union-attr]
+    if not ok:
+        raise ProviderError(_MSG_PRIVATE_NOW, retryable=False)
+    return [a.split("%", 1)[0] for a in answers]
+
+
+_connect = create_connection  # the one place a socket is opened; tests replace it
+
+
+def _pinned_connection(base: type, addresses: Sequence[str]) -> type:
+    """``base`` (urllib3's HTTP or HTTPS connection) with its socket opened to one of the checked ``addresses`` only,
+    never to a name looked up again. ``self.host`` stays the host name, so the Host header, the TLS server name and the
+    certificate check still use it. The peer of the connected socket must be one of the checked addresses."""
+    allowed = {_address(a) for a in addresses}
+
+    class Pinned(base):  # type: ignore[valid-type, misc]
+        def _new_conn(self) -> Any:
+            for ip in addresses:
+                try:
+                    sock = _connect((ip, self.port), self.timeout, source_address=self.source_address,
+                                    socket_options=self.socket_options)
+                except OSError:
+                    continue
+                if _address(str(sock.getpeername()[0])) in allowed:
+                    return sock
+                sock.close()
+            raise NewConnectionError(self, "no checked address could be reached")
+
+    return Pinned
+
+
+class _PinnedAdapter(HTTPAdapter):
+    def __init__(self, addresses: Sequence[str]):
+        self._addresses = tuple(addresses)
+        super().__init__()
+
+    def init_poolmanager(self, *args: Any, **kwargs: Any) -> None:
+        super().init_poolmanager(*args, **kwargs)
+        http = type("PinnedHTTPPool", (HTTPConnectionPool,), {
+            "ConnectionCls": _pinned_connection(HTTPConnection, self._addresses)})
+        https = type("PinnedHTTPSPool", (HTTPSConnectionPool,), {
+            "ConnectionCls": _pinned_connection(HTTPSConnection, self._addresses)})
+        self.poolmanager.pool_classes_by_scheme = {"http": http, "https": https}
+
+
+def pinned_session(addresses: Sequence[str]) -> requests.Session:
+    """A session that reads no proxy variable and no ``.netrc`` (``trust_env`` off, no proxies) and dials only the
+    checked ``addresses``. Redirects are refused by the caller."""
+    session = requests.Session()
+    session.trust_env = False
+    session.proxies = {}
+    adapter = _PinnedAdapter(addresses)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
+
+
+def _pinned_sender(addresses: Sequence[str]) -> Callable[..., Any]:
+    def send(url: str, **kwargs: Any) -> Any:
+        kwargs.pop("proxies", None)
+        kwargs.pop("auth", None)
+        with pinned_session(addresses) as session:
+            return session.post(url, **kwargs)
+
+    return send
 
 
 def guarded_post(
     base_url: str,
     resolver: Resolver = default_resolver,
-    post: Callable[..., Any] = requests.post,
+    post: Callable[..., Any] | None = None,
     label: str = "This connection",
 ) -> Callable[..., Any]:
-    """A ``post`` that first checks where the host resolves now (design 3.6 rule 7; best effort against DNS rebinding,
-    because ``requests`` resolves again), never follows a redirect (rule 8), and raises a non-retryable
-    ``ProviderError`` for either."""
+    """A ``post`` that resolves the host once, checks every address (design 3.6 rule 7), never follows a redirect
+    (rule 8), and raises a non-retryable ``ProviderError`` for either.
+
+    With no ``post`` given, the request goes through ``pinned_session``: no environment proxy, no ``.netrc``, and the
+    socket is opened to the checked addresses only (first that connects, peer verified), with the host name kept for
+    the Host header, SNI and certificate check. A DNS name that answers a public address first and a private one
+    second is therefore not dialled at the private one. Not covered: an injected ``post`` is used as given, with no
+    pinning (tests only); a response body is read from the pinned socket only, so nothing further is resolved."""
     host = _host(base_url)
 
     def guarded(url: str, **kwargs: Any) -> Any:
-        if not _resolves_safely(host, resolver):
-            raise ProviderError(_MSG_PRIVATE_NOW, retryable=False)
+        addresses = _checked_addresses(host, resolver)
+        sender = post if post is not None else _pinned_sender(addresses)
         kwargs["allow_redirects"] = False
-        response = post(url, **kwargs)
+        response = sender(url, **kwargs)
         status = getattr(response, "status_code", None)
         if isinstance(status, int) and 300 <= status < 400:
             raise ProviderError(f"{label} {_MSG_REDIRECT}", status=status, retryable=False)
