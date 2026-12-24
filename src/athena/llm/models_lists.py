@@ -6,7 +6,7 @@ error text, a log line or the cache; an answer of a shape not known parses to an
 ids, groups, times and fixed texts.
 
 ``refresh`` is the only code here that reaches out, and it does so through four seams the tests replace: ``GET`` (the
-three built-in providers), ``RESOLVER`` (an other API's host lookup; the other API's request itself goes through
+HTTP lists, only when replaced), ``RESOLVER`` (the host lookup; every HTTP list is fetched through
 ``custom.guarded_get``), ``RUNNER`` (``codex debug models``) and ``find_agent``. A key goes to its own route's fixed URL
 and nowhere else; the OpenRouter list is public and is fetched with no key. No agent's own folder (``~/.codex``,
 ``~/.claude``, ``~/.gemini``) is ever opened: the Codex list is Codex's own standard output."""
@@ -222,11 +222,11 @@ def now_iso(now: float | None = None) -> str:
 
 # ---- refresh -------------------------------------------------------------------------------------------------------
 
-GET: Callable[..., Any] = requests.get  # the one HTTP call for the built-in providers; tests replace it
+GET: Callable[..., Any] = requests.get  # left as is, the guard's pinned session does the request; tests replace it
 RUNNER = run_process  # starts ``codex debug models``; tests replace it
-RESOLVER = custom.default_resolver  # the host lookup of an other API; tests replace it
+RESOLVER = custom.default_resolver  # the host lookup before any list is fetched; tests replace it
 ENVIRON: Mapping[str, str] | None = None  # the process environment a provider key is looked up in; None is os.environ
-_REAL_GET = requests.get  # an injected GET reaches an other API unpinned, so only a replaced one is passed on to it
+_REAL_GET = requests.get  # an injected GET is used unpinned, so only a replaced one is passed on to the guard
 
 FIXED_URLS: dict[str, str] = {
     "openrouter": "https://openrouter.ai/api/v1/models",
@@ -234,7 +234,6 @@ FIXED_URLS: dict[str, str] = {
     "nvidia": "https://integrate.api.nvidia.com/v1/models",
 }
 _KEY_NAMES = {"openai": "OPENAI_API_KEY", "nvidia": "NVIDIA_API_KEY"}  # openrouter has none: its list is public
-_CHUNK = 65_536
 
 # Every text a refresh can record or return. Nothing else ever does: not a body, not a vendor's message, not a key, not a URL.
 ERR_UNREACHED = "could not be reached"
@@ -266,68 +265,19 @@ def _http_status_text(status: object, keyed: bool) -> str:
     return f"answered HTTP {status}"
 
 
-def _no_auth(request: Any) -> Any:
-    """An ``auth`` that changes nothing, so ``requests`` does not look for a ``.netrc`` login for the host."""
-    return request
-
-
-def _fetch_http(route: str, url: str, key: str) -> bytes:
-    """The body of ``GET url`` for a built-in provider. ``url`` must be that route's own fixed one, so a key can go nowhere
-    else; ``openrouter`` is sent none (its list is public). No redirect is followed, no proxy is read, the body is
-    streamed and at most ``LIST_BODY_MAX`` bytes long, and every failure is a ``_ListError`` with a fixed text."""
-    if FIXED_URLS.get(route) != url:
-        raise _ListError(ERR_OTHER_HOST)
-    headers = {"Accept": "application/json"}
-    keyed = route != "openrouter" and bool(key)
-    if keyed:
-        headers["Authorization"] = f"Bearer {key}"
-    deadline = time.monotonic() + LIST_TIMEOUT
-    response: Any = None
-    try:
-        response = GET(url, headers=headers, timeout=LIST_TIMEOUT, allow_redirects=False, stream=True,
-                       proxies={"http": None, "https": None}, auth=_no_auth)
-        status = getattr(response, "status_code", None)
-        if not isinstance(status, int) or isinstance(status, bool) or not 200 <= status < 300:
-            raise _ListError(_http_status_text(status, keyed))
-        body = bytearray()
-        for chunk in response.iter_content(_CHUNK):
-            body += chunk
-            if len(body) > LIST_BODY_MAX:
-                raise _ListError(ERR_TOO_LARGE)
-            if time.monotonic() > deadline:
-                raise _ListError(ERR_TIMED_OUT)
-        return bytes(body)
-    except _ListError:
-        raise
-    except requests.exceptions.Timeout:
-        raise _ListError(ERR_TIMED_OUT) from None
-    except Exception:  # noqa: BLE001 - the library's text can hold the URL, a header or the key; none of it is kept
-        raise _ListError(ERR_UNREACHED) from None
-    finally:
-        _close(response)
-
-
-def _close(response: Any) -> None:
-    close = getattr(response, "close", None)
-    if callable(close):
-        try:
-            close()
-        except Exception:  # noqa: BLE001 - closing must never replace the real outcome
-            pass
-
-
-def _fetch_custom(conn: custom.CustomConnection) -> bytes:
-    """The body of ``<base_url>/models`` of an other API, through ``custom.guarded_get`` (fresh address check, pinned
-    session, no redirect, capped body). The key sent is that connection's own stored one; the environment is not read."""
-    from athena.llm.store import custom_key
-
-    key = custom_key(conn.id, KEYS_PATH)
+def _guarded_fetch(base_url: str, url: str, key: str) -> bytes:
+    """The body of ``GET url`` for every HTTP list, built-in or other API, through ``custom.guarded_get``: the host is
+    resolved and checked, only the checked addresses are dialled, no proxy or ``.netrc`` is read, no redirect is followed,
+    the body is streamed and capped, and a watchdog holds headers and body together to ``LIST_TIMEOUT`` seconds. ``url``
+    must be on ``base_url``'s own origin. ``key`` is sent when there is one. Every failure is a ``_ListError`` with a fixed
+    text."""
     headers = {"Accept": "application/json"}
     if key:
         headers["Authorization"] = f"Bearer {key}"
-    guarded = custom.guarded_get(conn.base_url, RESOLVER, get=None if GET is _REAL_GET else GET, label="")
+    guarded = custom.guarded_get(base_url, RESOLVER, get=None if GET is _REAL_GET else GET, label="",
+                                 deadline=LIST_TIMEOUT, read_timeout=LIST_TIMEOUT)
     try:
-        reply = guarded(conn.base_url + "/models", headers=headers, timeout=LIST_TIMEOUT)
+        reply = guarded(url, headers=headers, timeout=LIST_TIMEOUT)
     except Exception as exc:  # noqa: BLE001 - only the guard's own fixed texts are passed on, and as ours
         status = getattr(exc, "status", None)
         text = str(exc) if status is None else ""
@@ -343,6 +293,22 @@ def _fetch_custom(conn: custom.CustomConnection) -> bytes:
     if not 200 <= reply.status_code < 300:
         raise _ListError(_http_status_text(reply.status_code, bool(key)))
     return reply.body
+
+
+def _fetch_http(route: str, url: str, key: str) -> bytes:
+    """The model list of a built-in provider. ``url`` must be that route's own fixed one, so a key can go nowhere else;
+    ``openrouter`` is sent none (its list is public). See ``_guarded_fetch`` for the limits."""
+    if FIXED_URLS.get(route) != url:
+        raise _ListError(ERR_OTHER_HOST)
+    return _guarded_fetch(url, url, "" if route == "openrouter" else key)
+
+
+def _fetch_custom(conn: custom.CustomConnection) -> bytes:
+    """The body of ``<base_url>/models`` of an other API. The key sent is that connection's own stored one; the
+    environment is not read."""
+    from athena.llm.store import custom_key
+
+    return _guarded_fetch(conn.base_url, conn.base_url + "/models", custom_key(conn.id, KEYS_PATH))
 
 
 class _Stdout(bytes):

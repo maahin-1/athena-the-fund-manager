@@ -18,6 +18,10 @@ from athena.llm import models_lists as ml
 from athena.llm import store
 from athena.llm.agent_client import RunResult, launch_argv
 from athena.llm.custom import CustomConnection
+from test_llm_custom import LoopbackServer, _drip_body, _drip_headers
+
+_REAL_CONNECT = socket.socket.connect  # kept before the autouse fixture refuses them; the drip test restores them
+_REAL_REQUEST = requests.sessions.Session.request
 
 
 @pytest.fixture(autouse=True)
@@ -553,6 +557,42 @@ def test_a_failed_refresh_keeps_the_old_list(lab: SimpleNamespace) -> None:
     lab.get.replies["http://localhost:8080/v1/models"] = Reply(500, b"x")
     again = ml.refresh(["custom:ollama"])["custom:ollama"]
     assert again == {"source": "failed", "shown": 0, "total": 0, "error": "answered HTTP 500"}
+
+
+@pytest.mark.parametrize("behave", [_drip_headers, _drip_body], ids=["header-phase", "body-phase"])
+@pytest.mark.parametrize("route", ["openrouter", "openai"])
+def test_a_dripping_vendor_is_cut_at_the_total_deadline(lab: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+                                                        behave: object, route: str) -> None:
+    """The real transport against a loopback server standing in for the vendor's fixed URL: one byte every 0.2 s never
+    trips a read timeout, so only the guard's watchdog can end the headers or the body."""
+    def dial(address, timeout, **kwargs):  # noqa: ANN001, ANN003, ANN202
+        assert address[0] == "127.0.0.1"
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(timeout if isinstance(timeout, (int, float)) else None)
+        _REAL_CONNECT(sock, address)
+        return sock
+
+    monkeypatch.setattr(socket.socket, "connect", _REAL_CONNECT)  # loopback only: ``dial`` asserts it
+    monkeypatch.setattr(requests.sessions.Session, "request", _REAL_REQUEST)
+    monkeypatch.setattr(ml.custom, "_connect", dial)
+    server = LoopbackServer(behave)
+    try:
+        monkeypatch.setitem(ml.FIXED_URLS, route, server.base + "/models")
+        monkeypatch.setattr(ml, "GET", requests.get)  # not replaced: the pinned session is used
+        monkeypatch.setattr(ml, "LIST_TIMEOUT", 1.0)
+        started = time.monotonic()
+        result = ml.refresh([route])[route]
+        took = time.monotonic() - started
+    finally:
+        server.close()
+    assert result == {"source": "failed", "shown": 0, "total": 0, "error": "timed out"}
+    assert 0.9 <= took < 2.0, took
+
+
+def test_a_vendor_host_that_resolves_privately_is_not_asked(lab: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ml, "RESOLVER", lambda host: ["10.0.0.5"])
+    result = ml.refresh(["openai"])["openai"]
+    assert result["source"] == "failed" and "private network" in result["error"] and lab.get.calls == []
 
 
 def test_ids_are_filtered_in_a_refresh(lab: SimpleNamespace) -> None:
