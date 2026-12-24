@@ -362,6 +362,142 @@ pub fn read_check(out: &[u8]) -> Result<Value, String> {
     }
 }
 
+/// The longest a refresh of the detected model lists has: it asks each provider, and Codex, for the names it offers.
+pub const REFRESH_LIMIT: Duration = Duration::from_secs(90);
+/// The most routes one refresh may name.
+pub const REFRESH_ROUTES_MAX: usize = 12;
+const REFRESH_MAX_OUTPUT: u64 = 64 * 1024;
+
+/// 1 to `REFRESH_ROUTES_MAX` route names, each `route_ok`, none twice.
+pub fn refresh_routes_ok(routes: &[String]) -> bool {
+    (1..=REFRESH_ROUTES_MAX).contains(&routes.len()) && routes.iter().enumerate().all(|(i, route)| route_ok(route) && !routes[..i].contains(route))
+}
+
+#[derive(Debug, PartialEq)]
+pub enum RefreshStart {
+    BadRequest,
+    /// A refresh is running: of which routes (`"all"`, or their names).
+    Busy(Value),
+}
+
+/// How the refresh is started, before its `--route` arguments are added. Replaced in tests.
+pub type RefreshLauncher = Arc<dyn Fn() -> Command + Send + Sync>;
+
+enum RefreshState {
+    Idle,
+    Running { routes: Value, since: Instant },
+    Done { routes: Value, result: Value },
+    Failed { routes: Value, error: String },
+}
+
+/// The refresh of the detected model lists: `python -m athena.agent models refresh [--route R]...`, one at a time. It sends no prompt. The program prints one JSON envelope; only `read_refresh`'s fields are kept.
+pub struct ModelsRefresh {
+    state: Mutex<RefreshState>,
+    launch: RefreshLauncher,
+    limit: Duration,
+}
+
+impl ModelsRefresh {
+    pub fn new(launch: RefreshLauncher) -> Arc<Self> {
+        Self::with_limit(launch, REFRESH_LIMIT)
+    }
+
+    pub fn with_limit(launch: RefreshLauncher, limit: Duration) -> Arc<Self> {
+        Arc::new(ModelsRefresh { state: Mutex::new(RefreshState::Idle), launch, limit })
+    }
+
+    pub fn standard(python: &str) -> Arc<Self> {
+        let python = python.to_string();
+        Self::new(Arc::new(move || {
+            let mut cmd = Command::new(&python);
+            cmd.args(["-m", "athena.agent", "models", "refresh"]);
+            cmd
+        }))
+    }
+
+    pub fn status(&self) -> Value {
+        match &*self.state.lock().unwrap() {
+            RefreshState::Idle => json!({"state": "idle", "routes": null, "result": null}),
+            RefreshState::Running { routes, since } => json!({"state": "running", "routes": routes, "result": null, "seconds": since.elapsed().as_secs()}),
+            RefreshState::Done { routes, result } => json!({"state": "done", "routes": routes, "result": result}),
+            RefreshState::Failed { routes, error } => json!({"state": "failed", "routes": routes, "result": {"ok": false, "error": error}}),
+        }
+    }
+
+    /// The program of one job: the launcher's command, and each route after it as its own `--route` argument. No route named is every route.
+    fn command_for(&self, routes: Option<&[String]>) -> Command {
+        let mut cmd = (self.launch)();
+        for route in routes.unwrap_or_default() {
+            cmd.args(["--route", route]);
+        }
+        cmd
+    }
+
+    /// Start the job for `routes`, or for every route when `None`.
+    pub fn start(self: &Arc<Self>, routes: Option<Vec<String>>) -> Result<(), RefreshStart> {
+        if routes.as_deref().is_some_and(|r| !refresh_routes_ok(r)) {
+            return Err(RefreshStart::BadRequest);
+        }
+        let shown = routes.as_ref().map_or_else(|| json!("all"), |r| json!(r));
+        {
+            let mut g = self.state.lock().unwrap();
+            if let RefreshState::Running { routes: running, .. } = &*g {
+                return Err(RefreshStart::Busy(running.clone()));
+            }
+            *g = RefreshState::Running { routes: shown.clone(), since: Instant::now() };
+        }
+        let me = self.clone();
+        tokio::spawn(async move {
+            let outcome = me.run(routes).await;
+            *me.state.lock().unwrap() = match outcome {
+                Ok(result) => RefreshState::Done { routes: shown, result },
+                Err(error) => RefreshState::Failed { routes: shown, error },
+            };
+        });
+        Ok(())
+    }
+
+    async fn run(&self, routes: Option<Vec<String>>) -> Result<Value, String> {
+        const NOT_STARTED: &str = "the refresh could not be started";
+        let mut cmd = self.command_for(routes.as_deref());
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+        crate::process::background(cmd.as_std_mut());
+        let mut child = cmd.spawn().map_err(|_| NOT_STARTED.to_string())?;
+        let stdout = child.stdout.take().ok_or_else(|| NOT_STARTED.to_string())?;
+        let read = async {
+            let mut out = Vec::new();
+            let _ = stdout.take(REFRESH_MAX_OUTPUT).read_to_end(&mut out).await;
+            out
+        };
+        let result = match tokio::time::timeout(self.limit, read).await {
+            Err(_) => Err("the refresh took too long and was stopped".to_string()),
+            Ok(out) => read_refresh(&out),
+        };
+        let _ = child.kill().await; // ended and waited for, whatever happened
+        result
+    }
+}
+
+/// The last line of the program's output as an envelope. Of each route only `route`, `source`, `shown` and `error` are kept (a key that is not a route name is dropped); of a failure the error and hint.
+pub fn read_refresh(out: &[u8]) -> Result<Value, String> {
+    const UNREADABLE: &str = "the refresh gave an answer this page cannot read";
+    let line = String::from_utf8_lossy(out).lines().rev().find(|l| !l.trim().is_empty()).map(str::to_string).ok_or_else(|| UNREADABLE.to_string())?;
+    let v: Value = serde_json::from_str(&line).map_err(|_| UNREADABLE.to_string())?;
+    match v["ok"].as_bool() {
+        Some(true) => {
+            let routes = v["data"]["routes"].as_object().ok_or_else(|| UNREADABLE.to_string())?;
+            let rows: Vec<Value> = routes
+                .iter()
+                .filter(|(route, row)| route_ok(route) && row.is_object())
+                .map(|(route, row)| json!({"route": route, "source": text(&row["source"]), "shown": row["shown"].as_u64(), "error": text(&row["error"])}))
+                .collect();
+            Ok(json!({"ok": true, "data": {"routes": rows}}))
+        }
+        Some(false) => Ok(json!({"ok": false, "error": text(&v["error"]).unwrap_or_default(), "hint": text(&v["hint"]).unwrap_or_default()})),
+        None => Err(UNREADABLE.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -586,5 +722,120 @@ for line in sys.stdin:
         let mut c = (ModelsCheck::standard("python").launch)("codex");
         let args: Vec<String> = c.as_std_mut().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(args, ["-m", "athena.agent", "models", "check", "--agent", "codex"]);
+    }
+
+    // ---- the refresh of the detected model lists ----
+
+    fn routes(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    async fn refreshed(r: &Arc<ModelsRefresh>) -> Value {
+        for _ in 0..400 {
+            let s = r.status();
+            if s["state"] != "running" {
+                return s;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        r.status()
+    }
+
+    fn running_code(code: &'static str) -> Option<RefreshLauncher> {
+        let py = python()?;
+        Some(Arc::new(move || {
+            let mut c = Command::new(py);
+            c.args(["-c", code]);
+            c
+        }))
+    }
+
+    #[test]
+    fn refresh_takes_one_to_twelve_different_known_routes() {
+        assert_eq!((REFRESH_LIMIT, REFRESH_ROUTES_MAX), (Duration::from_secs(90), 12));
+        let many = |n: usize| (0..n).map(|i| format!("custom:r{i}")).collect::<Vec<_>>();
+        assert!(refresh_routes_ok(&routes(&["openai"])));
+        assert!(refresh_routes_ok(&routes(&["openrouter", "nvidia", "openai", "codex", "claude-code", "gemini-cli", "custom:ollama"])));
+        assert!(refresh_routes_ok(&many(12)));
+        assert!(!refresh_routes_ok(&[]));
+        assert!(!refresh_routes_ok(&many(13)));
+        for bad in [&["openai", "openai"][..], &["openai", "codex", "openai"], &["all"], &["azure"], &["--help"], &["openai", ""], &["custom:openai"], &["openai --route codex"], &["OpenAI"]] {
+            assert!(!refresh_routes_ok(&routes(bad)), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn refresh_launcher_gives_each_route_its_own_argument() {
+        let refresh = ModelsRefresh::standard("python");
+        let args = |list: Option<&[&str]>| -> Vec<String> { refresh.command_for(list.map(routes).as_deref()).as_std_mut().get_args().map(|a| a.to_string_lossy().into_owned()).collect() };
+        assert_eq!(args(None), ["-m", "athena.agent", "models", "refresh"], "every route: none is named");
+        assert_eq!(args(Some(&["openai"])), ["-m", "athena.agent", "models", "refresh", "--route", "openai"]);
+        assert_eq!(args(Some(&["custom:ollama", "codex"])), ["-m", "athena.agent", "models", "refresh", "--route", "custom:ollama", "--route", "codex"]);
+    }
+
+    #[test]
+    fn read_refresh_keeps_only_route_source_shown_and_error() {
+        let long = "e".repeat(500);
+        let out = format!(
+            "noise\n{}\n\n",
+            json!({"ok": true, "as_of": "SECRETVALUE", "data": {"extra": "SECRETVALUE", "routes": {
+                "openai": {"source": "detected", "shown": 3, "total": 9, "error": null, "models": ["SECRETVALUE"]},
+                "custom:ollama": {"source": "failed", "shown": "SECRETVALUE", "error": long, "key": "SECRETVALUE"},
+                "SECRETVALUE": {"source": "detected", "shown": 1, "error": null},
+                "codex": "SECRETVALUE",
+            }}})
+        );
+        let read = read_refresh(out.as_bytes()).unwrap();
+        assert!(!read.to_string().contains("SECRETVALUE"), "{read}");
+        assert_eq!(read["ok"], true);
+        let mut rows = read["data"]["routes"].as_array().unwrap().clone();
+        rows.sort_by_key(|r| r["route"].as_str().unwrap().to_string());
+        assert_eq!(rows, vec![
+            json!({"route": "custom:ollama", "source": "failed", "shown": null, "error": "e".repeat(400)}),
+            json!({"route": "openai", "source": "detected", "shown": 3, "error": null}),
+        ]);
+        let failed = json!({"ok": false, "error": "x".repeat(500), "hint": "h", "extra": "SECRETVALUE"}).to_string();
+        assert_eq!(read_refresh(failed.as_bytes()).unwrap(), json!({"ok": false, "error": "x".repeat(400), "hint": "h"}));
+        for bad in ["", "   \n", "not json", "[]", "{}", r#"{"ok":true}"#, r#"{"ok":true,"data":{}}"#, r#"{"ok":true,"data":{"routes":[]}}"#, r#"{"ok":"yes"}"#] {
+            assert_eq!(read_refresh(bad.as_bytes()), Err("the refresh gave an answer this page cannot read".to_string()), "{bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_job_one_at_a_time_and_limit() {
+        // the stand-in reports its own extra arguments as the error text of the one route
+        let Some(launch) = running_code("import sys, json, time\ntime.sleep(0.4)\nprint(json.dumps({'ok': True, 'data': {'routes': {'openai': {'source': 'detected', 'shown': 2, 'total': 2, 'error': ' '.join(sys.argv[1:])}}}}))") else { return };
+        let r = ModelsRefresh::new(launch);
+        assert_eq!(r.status(), json!({"state": "idle", "routes": null, "result": null}));
+        assert_eq!(r.start(Some(routes(&[]))), Err(RefreshStart::BadRequest));
+        assert_eq!(r.start(Some(routes(&["nope"]))), Err(RefreshStart::BadRequest));
+        assert_eq!(r.status()["state"], "idle", "a refused start starts nothing");
+        r.start(Some(routes(&["openai", "codex"]))).unwrap();
+        let running = r.status();
+        assert_eq!((running["state"].as_str(), running["routes"].clone(), running["result"].clone()), (Some("running"), json!(["openai", "codex"]), Value::Null));
+        assert!(running["seconds"].is_u64());
+        assert_eq!(r.start(None), Err(RefreshStart::Busy(json!(["openai", "codex"]))));
+        assert_eq!(r.start(Some(routes(&["nvidia"]))), Err(RefreshStart::Busy(json!(["openai", "codex"]))));
+        let done = refreshed(&r).await;
+        assert_eq!(done, json!({"state": "done", "routes": ["openai", "codex"], "result": {"ok": true, "data": {"routes": [{"route": "openai", "source": "detected", "shown": 2, "error": "--route openai --route codex"}]}}}));
+        r.start(None).unwrap(); // the job is free again
+        let done = refreshed(&r).await;
+        assert_eq!((done["routes"].as_str(), done["result"]["data"]["routes"][0]["error"].as_str()), (Some("all"), Some("")));
+
+        let Some(launch) = running_code("import time\ntime.sleep(30)") else { return };
+        let r = ModelsRefresh::with_limit(launch, Duration::from_millis(300));
+        r.start(None).unwrap();
+        assert_eq!(refreshed(&r).await, json!({"state": "failed", "routes": "all", "result": {"ok": false, "error": "the refresh took too long and was stopped"}}));
+    }
+
+    #[tokio::test]
+    async fn a_refresh_that_cannot_start_or_be_read_fails_with_a_fixed_text() {
+        let r = ModelsRefresh::new(Arc::new(|| Command::new("no-such-program-xyz")));
+        r.start(None).unwrap();
+        assert_eq!(refreshed(&r).await["result"], json!({"ok": false, "error": "the refresh could not be started"}));
+        let Some(launch) = running_code("print('Traceback SECRETVALUE')") else { return };
+        let r = ModelsRefresh::new(launch);
+        r.start(None).unwrap();
+        assert_eq!(refreshed(&r).await["result"], json!({"ok": false, "error": "the refresh gave an answer this page cannot read"}));
     }
 }

@@ -72,6 +72,8 @@ pub struct AppState {
     pub chat: Arc<crate::chat_job::ChatJobs>,
     /// The Check button of a coding agent.
     pub models_check: Arc<crate::models::ModelsCheck>,
+    /// The refresh of the detected model lists.
+    pub models_refresh: Arc<crate::models::ModelsRefresh>,
     /// Made at this start; private routes need it back.
     pub token: Arc<LaunchToken>,
 }
@@ -1454,6 +1456,31 @@ async fn models_check_get(State(state): State<AppState>) -> Json<serde_json::Val
     Json(state.models_check.status())
 }
 
+const REFRESH_BODY_TEXT: &str = "the body must be JSON with routes: \"all\", or a list of 1 to 12 different route names";
+
+/// Ask for the detected model lists of some routes, or of all, to be fetched again. It sends no prompt; the answer is the job's status.
+async fn models_refresh_post(State(state): State<AppState>, body: Bytes) -> Response {
+    use crate::models::RefreshStart;
+    let map = json_object(&body);
+    let routes = match map.as_ref().and_then(|m| m.get("routes")) {
+        Some(serde_json::Value::String(all)) if all == "all" => None,
+        Some(serde_json::Value::Array(list)) => match list.iter().map(|r| r.as_str().map(str::to_string)).collect::<Option<Vec<_>>>() {
+            Some(names) => Some(names),
+            None => return models_bad_request(REFRESH_BODY_TEXT.into()),
+        },
+        _ => return models_bad_request(REFRESH_BODY_TEXT.into()),
+    };
+    match state.models_refresh.start(routes) {
+        Ok(()) => (StatusCode::ACCEPTED, Json(state.models_refresh.status())).into_response(),
+        Err(RefreshStart::BadRequest) => models_bad_request(REFRESH_BODY_TEXT.into()),
+        Err(RefreshStart::Busy(running)) => (StatusCode::CONFLICT, Json(serde_json::json!({"error": "a refresh is running", "routes": running}))).into_response(),
+    }
+}
+
+async fn models_refresh_get(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(state.models_refresh.status())
+}
+
 /// The answer to a refused or unavailable Connections operation. `bad` is the status for the helper's own refusal (502 for a read, 400 for something the person asked to be done). An operation that
 /// `changes` something (a sign-in window, a pending sign-in) whose request was sent and not answered says `may_have_run`; the three reasons that mean nothing was sent do not.
 fn connections_fault(fault: crate::models::Fault, bad: StatusCode, changes: bool) -> Response {
@@ -1799,6 +1826,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/models/custom/:id", axum::routing::put(models_custom_put).delete(models_custom_delete).layer(axum::extract::DefaultBodyLimit::max(SETTINGS_BODY_MAX)))
         .route("/api/models/custom/:id/key", axum::routing::put(models_custom_key_put).delete(models_custom_key_delete).layer(axum::extract::DefaultBodyLimit::max(KEY_BODY_MAX)))
         .route("/api/models/check", get(models_check_get).post(models_check_post).layer(axum::extract::DefaultBodyLimit::max(SETTINGS_BODY_MAX)))
+        .route("/api/models/refresh", get(models_refresh_get).post(models_refresh_post).layer(axum::extract::DefaultBodyLimit::max(SETTINGS_BODY_MAX)))
         .route("/api/connections", get(connections_get))
         .route("/api/brokers/guide", get(broker_guide_get))
         .route("/api/models/agents/:name/login", axum::routing::post(agent_login_post).layer(axum::extract::DefaultBodyLimit::max(1024)))
@@ -1926,6 +1954,11 @@ mod tests {
 
     #[allow(clippy::too_many_arguments)]
     async fn start_parts(warehouse: PathBuf, live_derivs: bool, adjust: crate::bars::AdjustFetcher, analyse: Arc<crate::analyse_worker::AnalyseWorker>, portfolio: Arc<crate::portfolio::PortfolioCache>, models: Arc<crate::models::ModelsAdmin>, chat: Option<Arc<crate::chat_job::ChatJobs>>, check: Option<Arc<crate::models::ModelsCheck>>) -> (u16, AppState, CancellationToken) {
+        start_parts_refresh(warehouse, live_derivs, adjust, analyse, portfolio, models, chat, check, None).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_parts_refresh(warehouse: PathBuf, live_derivs: bool, adjust: crate::bars::AdjustFetcher, analyse: Arc<crate::analyse_worker::AnalyseWorker>, portfolio: Arc<crate::portfolio::PortfolioCache>, models: Arc<crate::models::ModelsAdmin>, chat: Option<Arc<crate::chat_job::ChatJobs>>, check: Option<Arc<crate::models::ModelsCheck>>, refresh: Option<Arc<crate::models::ModelsRefresh>>) -> (u16, AppState, CancellationToken) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (status, _rx) = watch::channel(FeedStatus::On);
@@ -1939,7 +1972,7 @@ mod tests {
         let web_dir = std::env::temp_dir().join(format!("athena-srv-web-{port}"));
         std::fs::create_dir_all(&web_dir).unwrap();
         std::fs::write(web_dir.join("index.html"), PAGE).unwrap();
-        let state = AppState { hub: Hub::new(), status, port, web_dir, bars, layouts, verdicts, analyse, work, fundamentals, flow_board: Arc::new(crate::flow_board::FlowBoard::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such-derivs.duckdb"))), chart_explain: Arc::new(crate::chart_explain::ChartExplain::new(vec!["no-such-program-xyz".into()])), sentiment: Arc::new(crate::sentiment::SentimentJobs::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such.duckdb"))), ipo: Arc::new(crate::ipo::IpoJobs::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such.duckdb"))), forensic: crate::forensic_job::ForensicJobs::new(Arc::new(|_u, _c, _k| tokio::process::Command::new("no-such-program-xyz"))), indices: crate::indices::IndexStore::new(), search: Arc::new(crate::search::SearchCache::new(PathBuf::from("no/such.duckdb"))), fund_fetch: crate::fund_fetch::FundFetch::new(Arc::new(|_m, _s| tokio::process::Command::new("no-such-program-xyz"))), lists: Arc::new(LayoutStore::new(std::env::temp_dir().join(format!("athena-srv-lists-{port}")))), pyind: crate::pyind::PyInd::new("no-such-python", std::path::Path::new("no/such/runner.py"), &std::env::temp_dir().join(format!("athena-srv-ind-{port}"))), derivs: crate::derivs::DerivsStore::new(), deriv_quotes: crate::deriv_quotes::DerivQuotes::new(), live_derivs, portfolio, models, chat: chat.unwrap_or_else(|| crate::chat_job::ChatJobs::new(Arc::new(|| tokio::process::Command::new("no-such-program-xyz")))), models_check: check.unwrap_or_else(|| crate::models::ModelsCheck::new(Arc::new(|_| tokio::process::Command::new("no-such-program-xyz")))), token: Arc::new(LaunchToken::fixed(TEST_TOKEN)) };
+        let state = AppState { hub: Hub::new(), status, port, web_dir, bars, layouts, verdicts, analyse, work, fundamentals, flow_board: Arc::new(crate::flow_board::FlowBoard::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such-derivs.duckdb"))), chart_explain: Arc::new(crate::chart_explain::ChartExplain::new(vec!["no-such-program-xyz".into()])), sentiment: Arc::new(crate::sentiment::SentimentJobs::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such.duckdb"))), ipo: Arc::new(crate::ipo::IpoJobs::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such.duckdb"))), forensic: crate::forensic_job::ForensicJobs::new(Arc::new(|_u, _c, _k| tokio::process::Command::new("no-such-program-xyz"))), indices: crate::indices::IndexStore::new(), search: Arc::new(crate::search::SearchCache::new(PathBuf::from("no/such.duckdb"))), fund_fetch: crate::fund_fetch::FundFetch::new(Arc::new(|_m, _s| tokio::process::Command::new("no-such-program-xyz"))), lists: Arc::new(LayoutStore::new(std::env::temp_dir().join(format!("athena-srv-lists-{port}")))), pyind: crate::pyind::PyInd::new("no-such-python", std::path::Path::new("no/such/runner.py"), &std::env::temp_dir().join(format!("athena-srv-ind-{port}"))), derivs: crate::derivs::DerivsStore::new(), deriv_quotes: crate::deriv_quotes::DerivQuotes::new(), live_derivs, portfolio, models, chat: chat.unwrap_or_else(|| crate::chat_job::ChatJobs::new(Arc::new(|| tokio::process::Command::new("no-such-program-xyz")))), models_check: check.unwrap_or_else(|| crate::models::ModelsCheck::new(Arc::new(|_| tokio::process::Command::new("no-such-program-xyz")))), models_refresh: refresh.unwrap_or_else(|| crate::models::ModelsRefresh::new(Arc::new(|| tokio::process::Command::new("no-such-program-xyz")))), token: Arc::new(LaunchToken::fixed(TEST_TOKEN)) };
         let stop = CancellationToken::new();
         tokio::spawn(run_fake(state.hub.clone(), stop.clone()));
         let app = router(state.clone());
@@ -3191,6 +3224,7 @@ for line in sys.stdin:
         ("/api/models/custom/:id", "/api/models/custom/ollama", false),
         ("/api/models/custom/:id/key", "/api/models/custom/ollama/key", false),
         ("/api/models/check", "/api/models/check", false),
+        ("/api/models/refresh", "/api/models/refresh", false),
         ("/api/connections", "/api/connections", false),
         ("/api/brokers/guide", "/api/brokers/guide", false),
         ("/api/models/agents/:name/login", "/api/models/agents/codex/login", false),
@@ -5023,6 +5057,114 @@ for line in sys.stdin:
                 (HelperOp::AgentLogin, vec!["claude-code".to_string()]),
             ]
         );
+        stop.cancel();
+    }
+
+    // ---- the refresh of the detected model lists ----
+
+    /// A server whose refresh job runs what `command` makes, counting the starts.
+    async fn start_refresh(command: impl Fn() -> tokio::process::Command + Send + Sync + 'static) -> (u16, AppState, CancellationToken, Arc<std::sync::atomic::AtomicUsize>) {
+        let launched = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = launched.clone();
+        let refresh = crate::models::ModelsRefresh::new(Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            command()
+        }));
+        let adjust: crate::bars::AdjustFetcher = Arc::new(|_s| Box::pin(async { None }));
+        let portfolio = crate::portfolio::PortfolioCache::new(Arc::new(|| Box::pin(async { HelperResult::Failed("start_failed") })));
+        let analyse = Arc::new(crate::analyse_worker::AnalyseWorker::new(vec!["no-such-program-xyz".into()]));
+        let (port, state, stop) = start_parts_refresh(PathBuf::from("no/such.duckdb"), false, adjust, analyse, portfolio, no_models(), None, None, Some(refresh)).await;
+        (port, state, stop, launched)
+    }
+
+    async fn refresh_state(port: u16) -> serde_json::Value {
+        page_request(port, Method::GET, "/api/models/refresh").send().await.unwrap().json().await.unwrap()
+    }
+
+    async fn refresh_settles(port: u16) -> serde_json::Value {
+        for _ in 0..400 {
+            let v = refresh_state(port).await;
+            if v["state"] != "running" {
+                return v;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("the refresh did not finish");
+    }
+
+    #[tokio::test]
+    async fn refresh_body_rules() {
+        let (port, _state, stop, launched) = start_refresh(|| tokio::process::Command::new("no-such-program-xyz")).await;
+        let post = |body: String| async move { page_request(port, Method::POST, "/api/models/refresh").header("content-type", "application/json").body(body).send().await.unwrap() };
+        let listed = |names: &[String]| serde_json::json!({"routes": names}).to_string();
+        let many = |n: usize| (0..n).map(|i| format!("custom:r{i}")).collect::<Vec<_>>();
+        let mut bad: Vec<String> = ["", "not json SECRETVALUE", "[]", r#""all""#, "{}", r#"{"route":["openai"]}"#, r#"{"routes":null}"#, r#"{"routes":[]}"#, r#"{"routes":"openai"}"#, r#"{"routes":"ALL"}"#, r#"{"routes":{"openai":true}}"#,
+            r#"{"routes":[5]}"#, r#"{"routes":["openai",null]}"#, r#"{"routes":["openai","openai"]}"#, r#"{"routes":["SECRETVALUE"]}"#, r#"{"routes":["all"]}"#, r#"{"routes":["--help"]}"#, r#"{"routes":["custom:openai"]}"#].map(String::from).to_vec();
+        bad.push(listed(&many(13)));
+        for body in bad {
+            let r = post(body.clone()).await;
+            assert_eq!(r.status(), 400, "{body}");
+            assert!(!r.text().await.unwrap().contains("SECRETVALUE"), "{body}");
+        }
+        assert_eq!(post(serde_json::json!({"routes": "all", "pad": "x".repeat(8192)}).to_string()).await.status(), 413);
+        assert_eq!(launched.load(Ordering::SeqCst), 0, "nothing was started");
+        assert_eq!(refresh_state(port).await, serde_json::json!({"state": "idle", "routes": null, "result": null}));
+        // 12 routes and "all" start the job; the answer is the job's status
+        let r = post(listed(&many(12))).await;
+        assert_eq!(r.status(), 202);
+        assert_eq!(r.json::<serde_json::Value>().await.unwrap()["routes"], serde_json::json!(many(12)));
+        assert_eq!(refresh_settles(port).await["result"], serde_json::json!({"ok": false, "error": "the refresh could not be started"}));
+        let r = post(r#"{"routes":"all"}"#.into()).await;
+        assert_eq!(r.status(), 202);
+        assert_eq!(r.json::<serde_json::Value>().await.unwrap()["routes"], "all");
+        refresh_settles(port).await;
+        assert_eq!(launched.load(Ordering::SeqCst), 2);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn refresh_runs_one_at_a_time_and_get_holds_the_result() {
+        let Some(python) = py() else { return };
+        let (port, _state, stop, launched) = start_refresh(move || {
+            let mut c = tokio::process::Command::new(python);
+            c.args(["-c", "import sys, json, time\ntime.sleep(0.6)\nprint(json.dumps({'ok': True, 'data': {'routes': {r: {'source': 'detected', 'shown': 1, 'total': 1, 'error': None} for r in sys.argv[2::2]}}}))"]);
+            c
+        })
+        .await;
+        let post = |body: serde_json::Value| async move { page_request(port, Method::POST, "/api/models/refresh").json(&body).send().await.unwrap() };
+        assert_eq!(post(serde_json::json!({"routes": ["openai"]})).await.status(), 202);
+        let busy = post(serde_json::json!({"routes": "all"})).await;
+        assert_eq!(busy.status(), 409);
+        assert_eq!(busy.json::<serde_json::Value>().await.unwrap(), serde_json::json!({"error": "a refresh is running", "routes": ["openai"]}));
+        assert_eq!(launched.load(Ordering::SeqCst), 1);
+        assert_eq!(refresh_settles(port).await, serde_json::json!({"state": "done", "routes": ["openai"], "result": {"ok": true, "data": {"routes": [{"route": "openai", "source": "detected", "shown": 1, "error": null}]}}}));
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn refresh_route_table_private() {
+        assert!(ROUTES.iter().any(|r| r.0 == "/api/models/refresh" && r.1 == "/api/models/refresh" && !r.2));
+        for method in [Method::GET, Method::HEAD, Method::POST, Method::PUT, Method::DELETE] {
+            assert_eq!(access(&method, "/api/models/refresh"), Access::Private, "{method}");
+        }
+        let (port, _state, stop, launched) = start_refresh(|| tokio::process::Command::new("no-such-program-xyz")).await;
+        let url = format!("http://127.0.0.1:{port}/api/models/refresh");
+        let plain = reqwest::Client::new();
+        for method in [Method::GET, Method::POST] {
+            let body = r#"{"routes":"all"}"#;
+            let none = plain.request(method.clone(), &url).header("content-type", "application/json").body(body).send().await.unwrap();
+            assert_eq!(none.status(), 403, "{method}");
+            assert_eq!(none.json::<serde_json::Value>().await.unwrap()["code"], "token", "{method}");
+            let wrong = plain.request(method.clone(), &url).header(TOKEN_HEADER, "f".repeat(64)).body(body).send().await.unwrap();
+            assert_eq!(wrong.status(), 403, "{method}");
+            let foreign = client().request(method.clone(), &url).header("Origin", "http://evil.test").body(body).send().await.unwrap();
+            assert_eq!(foreign.status(), 403, "{method}");
+        }
+        assert_eq!(launched.load(Ordering::SeqCst), 0, "nothing was started");
+        for method in [Method::PUT, Method::DELETE] {
+            assert_eq!(page_request(port, method.clone(), "/api/models/refresh").send().await.unwrap().status(), 405, "{method}");
+        }
+        assert_eq!(refresh_state(port).await["state"], "idle");
         stop.cancel();
     }
 }

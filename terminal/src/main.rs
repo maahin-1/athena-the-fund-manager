@@ -321,6 +321,7 @@ async fn main() {
     let models = models::ModelsAdmin::standard(settings_helper);
     let chat = chat_job::ChatJobs::standard(args.fund_python.as_deref().unwrap_or(&args.python));
     let models_check = models::ModelsCheck::standard(args.fund_python.as_deref().unwrap_or(&args.python));
+    let models_refresh = models::ModelsRefresh::standard(args.fund_python.as_deref().unwrap_or(&args.python));
     let chart_explain = Arc::new(chart_explain::ChartExplain::standard(args.fund_python.as_deref().unwrap_or(&args.python)));
     let ipo = Arc::new(ipo::IpoJobs::standard(args.fund_python.as_deref().unwrap_or(&args.python), bars.warehouse.clone()));
     let forensic = forensic_job::ForensicJobs::standard(args.fund_python.as_deref().unwrap_or(&args.python), bars.warehouse.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from(".athena")));
@@ -339,7 +340,7 @@ async fn main() {
     work.register(flow_board.admission_view());
     work.register(adjusted_admission.view());
     let work_for_shutdown = work.clone();
-    let state = AppState { hub, status, port, web_dir: args.web_dir, bars, layouts, verdicts, analyse, work, fundamentals, flow_board, chart_explain, sentiment, ipo, forensic, indices: index_store, lists, search, fund_fetch, pyind, derivs, deriv_quotes, live_derivs: !args.fake_feed, portfolio, models, chat, models_check, token };
+    let state = AppState { hub, status, port, web_dir: args.web_dir, bars, layouts, verdicts, analyse, work, fundamentals, flow_board, chart_explain, sentiment, ipo, forensic, indices: index_store, lists, search, fund_fetch, pyind, derivs, deriv_quotes, live_derivs: !args.fake_feed, portfolio, models, chat, models_check, models_refresh, token };
     println!("athena-terminal on http://127.0.0.1:{port}{}", if args.fake_feed { " (fake feed)" } else { "" });
     let stop = shutdown.clone();
     let result = axum::serve(listener, router(state))
