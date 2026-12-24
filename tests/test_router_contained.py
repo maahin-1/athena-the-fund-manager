@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import os
 import socket
 import subprocess
 
@@ -276,6 +277,95 @@ def test_a_refused_pick_does_not_make_the_agent_the_only_route(build, ready, pat
 
 def test_the_acks_path_defaults_to_the_stored_acknowledgements():
     assert inspect.signature(build_router).parameters["acks_path"].default == acks.ACKS_PATH
+
+
+# --- the gate again, just before each prompt: the router may have been built long ago ---
+
+
+def _switch_off(paths, name, executables):
+    store.save_settings(ModelSettings({name: False}, (), None, False, picks={"specialist": Pick(name, "default", True)}),
+                        paths["settings_path"])
+
+
+def _settings_gone(paths, name, executables):
+    paths["settings_path"].unlink()
+
+
+def _withdraw(paths, name, executables):
+    acks.forget_ack(name, paths["acks_path"])
+
+
+@pytest.mark.parametrize("name", CONTAINED)
+@pytest.mark.parametrize("spoil,reason", [
+    (_switch_off, OFF_REASON),
+    (_settings_gone, OFF_REASON),
+    (_withdraw, ACK_REASON),
+    (_old_ack, ACK_REASON),
+    (_unreadable_acks, ACK_REASON),
+    (_no_check, CHECK_REASON),
+    (_unreadable_checks, CHECK_REASON),
+    (_other_profile, CHECK_REASON),
+    (_other_program, CHECK_REASON),
+], ids=lambda value: value.__name__.lstrip("_") if callable(value) else "")
+def test_a_change_after_the_router_was_built_stops_the_next_prompt(build, ready, paths, name, spoil, reason):
+    runner = Runner()
+    client = build({"specialist": Pick(name, "default", True)}, agent_runner=runner).client_for("specialist")
+    spoil(paths, name, ready)
+    runner.calls.clear()
+
+    assert client.complete("s", "u") == "from a provider"
+
+    assert runner.calls == []  # the agent is not started at all
+    assert client.last_failures[0][0] == f"{name}:default"
+    assert reason.format(label=LABELS[name]) in client.last_failures[0][1]
+    assert all(not a["model"].startswith(name) for a in client.last_attempts)  # nothing was asked of it
+
+
+def test_a_refusal_at_the_gate_gives_no_reply_without_fallback_and_is_not_remembered(build, ready, paths, tmp_path):
+    runner = Runner()
+    health = tmp_path / "health.json"
+    client = build({"specialist": Pick("codex", "default", False)}, agent_runner=runner, health_path=health).client_for("specialist")
+    acks.forget_ack("codex", paths["acks_path"])
+    runner.calls.clear()
+
+    with pytest.raises(AthenaError, match="warning has not been accepted in Connections, so nothing was sent"):
+        client.complete("s", "u")
+    assert runner.calls == [] and client.last_attempts == []  # not counted against the ceiling
+
+    acks.record_ack("codex", acks.ACK_VERSIONS["codex"], paths["acks_path"])
+    assert client.complete("s", "u") == "from the agent"  # accepted again: it was not marked unusable for hours
+
+
+def test_the_version_is_asked_again_only_when_the_program_has_changed(build, ready):
+    runner = Runner()
+    client = build({"specialist": Pick("codex", "default", False)}, agent_runner=runner).client_for("specialist")
+    runner.calls.clear()
+
+    client.complete("s", "one")
+    client.complete("s", "two")
+    assert len(runner.prompts) == 2 and len(runner.calls) == 3  # one --version for both
+
+    runner.version = "10.0.0 (upgraded)"
+    stat = ready["codex"].stat()
+    os.utime(ready["codex"], ns=(stat.st_atime_ns, stat.st_mtime_ns + 5_000_000_000))
+    with pytest.raises(AthenaError, match="has not passed its check"):
+        client.complete("s", "three")
+    assert len(runner.prompts) == 2
+
+
+def test_the_gate_fails_closed_when_it_cannot_be_judged(build, ready, monkeypatch):
+    runner = Runner()
+    client = build({"specialist": Pick("codex", "default", False)}, agent_runner=runner).client_for("specialist")
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("C:/secret/path")
+
+    monkeypatch.setattr(routing, "check_passed", broken)
+    runner.calls.clear()
+
+    with pytest.raises(AthenaError, match="nothing was sent") as caught:
+        client.complete("s", "u")
+    assert runner.calls == [] and "secret" not in str(caught.value)
 
 
 # --- picks only: never the tiers, the background roles or the chosen agent ---

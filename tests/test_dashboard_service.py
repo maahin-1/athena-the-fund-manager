@@ -209,6 +209,58 @@ def test_without_a_price_notes_source_no_price_note_appears():
     assert all("Prices adjusted" not in note for note in make_service()[0].view("sbin").notes)
 
 
+def test_reload_models_swaps_in_a_new_orchestrator_and_verdicts():
+    service, _, first = make_service()
+    second = FakeOrchestrator(service._bars)
+    service._models = lambda: (second, "new verdicts")
+
+    service.reload_models()
+    service.view("sbin")
+
+    assert second.queries == ["sbin"] and first.queries == [] and service.verdicts == "new verdicts"
+
+
+def test_reload_models_without_a_source_of_models_changes_nothing():
+    service, _, orchestrator = make_service()
+    service.reload_models()
+    service.view("sbin")
+    assert orchestrator.queries == ["sbin"]
+
+
+def test_the_live_service_builds_a_new_router_when_its_models_are_reloaded(monkeypatch):
+    from types import SimpleNamespace
+
+    from athena.backtest import world as world_module
+    from athena.dashboard import service as service_module
+
+    routers, built = [], []
+    history = SimpleNamespace(events_found=None, price_flags=None, notes=lambda symbol: ())
+    sources = SimpleNamespace(store=None, resolver="resolver", chain="chain", events=None, actions=None, bars="bars",
+                              fundamentals=None, news=None, history=history, served=None, warnings=(), llm_router="router 0")
+
+    def build_router(**kwargs):
+        assert set(kwargs) == {"env_file", "meter", "cache"}
+        routers.append(f"router {len(routers) + 1}")
+        return routers[-1]
+
+    monkeypatch.setattr(service_module, "live_sources", lambda env_file, warehouse=None: sources)
+    monkeypatch.setattr(service_module, "build_router", build_router)
+    monkeypatch.setattr(service_module, "build_orchestrator", lambda resolver, router, chain, **kw: built.append(router) or f"orchestrator of {router}")
+    monkeypatch.setattr(service_module, "live_runner", lambda path, router=None: f"verdicts of {router}")
+    monkeypatch.setattr(service_module, "risk_world_from_store", lambda store: None)
+    monkeypatch.setattr(service_module, "LiveQuotes", lambda feed=None: None)
+    monkeypatch.setattr(service_module, "AngelFeed", SimpleNamespace(from_settings=lambda: None))
+    monkeypatch.setattr(world_module, "build_world", lambda *a, **k: None)
+
+    service = service_module.live_service("no-settings-file")
+    assert (service._orchestrator, service.verdicts) == ("orchestrator of router 0", "verdicts of router 0") and routers == []
+
+    service.reload_models()
+
+    assert (service._orchestrator, service.verdicts) == ("orchestrator of router 1", "verdicts of router 1")
+    assert built == ["router 0", "router 1"]
+
+
 def test_event_notes_get_the_symbol_and_company_name_and_come_after_the_price_notes():
     seen = []
 

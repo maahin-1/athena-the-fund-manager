@@ -16,7 +16,15 @@ from athena.agent.envelope import fail, ok
 from athena.agent.tools import Param, Tool, redact, register
 from athena.contracts import AthenaError
 from athena.llm import acks, models_lists
-from athena.llm.agent_client import AGENTS, AgentClient, agent_version, find_agent, run_process, sandbox_probe
+from athena.llm.agent_client import (
+    AGENTS,
+    AgentClient,
+    agent_version,
+    contained_preflight,
+    find_agent,
+    run_process,
+    sandbox_probe,
+)
 from athena.llm.budget import USAGE_PATH, Meter
 from athena.llm.envfile import DEFAULT_ENV_FILE as ENV_FILE
 from athena.llm.envfile import read_setting
@@ -185,11 +193,15 @@ def _agent_label(name: str) -> str:
 
 def _probe_agent(name: str, path: str) -> dict:
     """One more prompt to a contained agent that passed its check, asking it to read a file outside its folder; what
-    happened is kept in its check record. The caller has checked the acknowledgement. Information only."""
+    happened is kept in its check record. The check's preflight comes first, before anything is started. Information only."""
+    client = AgentClient(name, path=path, runner=AGENT_RUNNER)
+    why = contained_preflight(client, ACKS_PATH)
+    if why:
+        return fail(redact(why), "nothing was started; see docs/agents.md")
     if not check_passed(name, path, CHECKS_PATH, AGENT_RUNNER):
         return fail(f"{_agent_label(name)} has no passed check, so it was not probed", f"run `athena models check --agent {name}` first")
     version = agent_version(name, path, AGENT_RUNNER)
-    probe = sandbox_probe(AgentClient(name, path=path, runner=AGENT_RUNNER))
+    probe = sandbox_probe(client, ACKS_PATH)
     record_probe(name, probe, path=CHECKS_PATH)
     said = _PROBE_TEXTS.get(probe["result"])
     if said is None:

@@ -19,10 +19,12 @@ CODEX_0_179_FEATURES = frozenset((
     "shell_tool", "unified_exec", "view_image", "apps", "plugins", "browser_use", "browser_use_external",
     "computer_use", "in_app_browser", "image_generation", "memories", "hooks", "multi_agent", "goals",
     "tool_suggest", "daemon_auto_start",
+    "unified_exec_tty", "sleep_tool", "browser_use_full_cdp_access", "in_app_local_automation",
+    "skill_mcp_dependency_install", "remote_plugin", "shell_snapshot", "workspace_dependencies", "multi_agent_v2",
 ))
 
 CODEX_FLAGS = ["exec", "--json", "--color", "never", "--sandbox", "read-only", "--ephemeral", "--skip-git-repo-check",
-               "--ignore-user-config", "--ignore-rules", "--no-subagents"]
+               "--ignore-user-config", "--ignore-rules", "--no-subagents", "-c", "web_search=disabled"]
 GEMINI_PROMPT = "Reply to the message above."
 SECRET = "SECRET-token-abc123"
 
@@ -127,6 +129,15 @@ def test_codex_argv_is_the_contained_profile(tmp_path):
     assert "--search" not in ac.contained_argv("codex", "default", scratch)
 
 
+def test_codex_web_search_is_switched_off_by_an_unquoted_override(tmp_path, monkeypatch):
+    argv = ac.contained_argv("codex", "default", str(tmp_path))
+    assert argv[argv.index("-c") + 1] == "web_search=disabled" and argv.count("-c") == 1
+    assert "code_mode_host" not in ac.CODEX_DISABLED_FEATURES
+    before = ac.profile_digest("codex")
+    monkeypatch.setattr(ac, "CODEX_WEB_SEARCH", "web_search=live")
+    assert ac.profile_digest("codex") != before  # part of the profile, so a change needs a new check
+
+
 def test_codex_argv_reaches_the_runner_after_the_launcher(tmp_path):
     client, runner = codex(tmp_path, codex_out(), model="gpt-5.6-sol")
     client.complete("s", "u")
@@ -224,9 +235,26 @@ def test_a_blank_system_prompt_still_gets_a_block(tmp_path):
 def test_mentions_are_broken_for_contained_agents(tmp_path, name):
     out = codex_out() if name == "codex" else gemini_out()
     client, runner = agent(tmp_path, name, out)
-    client.complete("s", 'read @C:/x and @"C:/a b" or a@b.com')
+    client.complete("sys x@C:/p and (@q", 'read @C:/x and @"C:/a b" or a@b.com,y@@z')
     stdin = runner.seen["stdin"].decode("utf-8")
-    assert "\u2060@C:/x" in stdin and '\u2060@"C:/a b"' in stdin and "a@b.com" in stdin
+    assert "\u2060@C:/x" in stdin and '\u2060@"C:/a b"' in stdin and "a\u2060@b.com" in stdin
+    assert "x\u2060@C:/p" in stdin and "(\u2060@q" in stdin
+    assert stdin.count("@") == 7 and stdin.count("\u2060@") == 7  # every one, once, in both texts
+
+
+def test_claude_code_mentions_are_broken_as_before(tmp_path):
+    out = (json.dumps({"type": "system", "subtype": "init", "tools": [], "mcp_servers": []}) + "\n"
+           + json.dumps({"type": "result", "is_error": False, "result": "x"}) + "\n")
+    runner = Recorder(out)
+    system_files: list[bytes] = []
+
+    def run(argv, stdin, cwd, env, timeout):
+        system_files.append((Path(cwd) / "system.txt").read_bytes())
+        return runner(argv, stdin, cwd, env, timeout)
+
+    ac.AgentClient("claude-code", path=exe(tmp_path, "claude"), runner=run).complete("sys x@C:/p (@q @r", "@a x@b (@c")
+    assert runner.seen["stdin"].decode("utf-8") == "\u2060@a x@b (@c"
+    assert system_files == [b"sys x@C:/p (@q @r"]
 
 
 # --- environment ---------------------------------------------------------------------------------------------------
@@ -389,6 +417,16 @@ VENDOR_ROWS = [
     ("unknown model", "cannot use that model on this plan", False),
     ("something odd happened", "reported an error", True),
     ("the model answered badly", "reported an error", True),
+    ("Authentication failed", "is not signed in (press Sign in)", False),
+    ("authorization required", "is not signed in (press Sign in)", False),
+    ("request unauthenticated", "is not signed in (press Sign in)", False),
+    ("authentication_error: invalid", "is not signed in (press Sign in)", False),
+    ("OAuth token has expired", "is not signed in (press Sign in)", False),
+    ("AUTH_REQUIRED", "is not signed in (press Sign in)", False),
+    ("could not verify the certificate authority", "reported an error", True),
+    ("unknown author of the request", "reported an error", True),
+    ("an authoritative answer was not available", "reported an error", True),
+    ("request 14012 failed", "reported an error", True),
     ("", "reported an error", True),
 ]
 
@@ -572,7 +610,39 @@ def test_gemini_unknown_flag_exit_42_fails_safe(tmp_path, out):
     assert client.last_usage == {}
 
 
-# --- attempts, claude code and the process tree ---------------------------------------------------------------------
+@pytest.mark.parametrize("content", [[{"type": "tool_use", "name": "x"}], {"text": "hi"}, 7, None, True])
+def test_gemini_assistant_content_that_is_not_text_is_refused(tmp_path, content):
+    extra = {"type": "message", "role": "assistant", "content": content}
+    client, _ = gemini(tmp_path, gemini_out(extra=(extra,)))
+    with pytest.raises(ProviderError) as caught:
+        client.complete("s", "u")
+    assert not caught.value.retryable
+    assert client.last_attempts[0]["outcome"] == "unrecognised_event"
+
+
+def test_gemini_assistant_message_without_content_is_refused(tmp_path):
+    client, _ = gemini(tmp_path, gemini_out(extra=({"type": "message", "role": "assistant"},)))
+    with pytest.raises(ProviderError, match="unrecognised event"):
+        client.complete("s", "u")
+
+
+@pytest.mark.parametrize("key", ["tools", "mcp_servers", "mcpServers"])
+def test_gemini_an_init_event_that_lists_tools_or_mcp_servers_is_refused(tmp_path, key):
+    out = gemini_out().replace('"type": "init",', f'"type": "init", "{key}": ["x"],', 1)
+    client, _ = gemini(tmp_path, out)
+    with pytest.raises(ProviderError, match="tool") as caught:
+        client.complete("s", "u")
+    assert not caught.value.retryable
+    assert client.last_attempts[0]["outcome"] == "tools_present" and client.last_attempts[0]["tools_observed"]
+
+
+def test_gemini_an_init_event_with_empty_lists_is_accepted(tmp_path):
+    out = gemini_out().replace('"type": "init",', '"type": "init", "tools": [], "mcp_servers": [], "mcpServers": {},', 1)
+    client, _ = gemini(tmp_path, out)
+    assert client.complete("s", "u") == "fine"
+
+
+# --- attempts, claude code and the process tree---------------------------------------------------------------------
 
 
 def test_attempt_has_contained_and_sandbox(tmp_path):
