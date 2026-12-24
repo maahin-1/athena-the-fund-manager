@@ -133,8 +133,9 @@ def test_the_assumptions_state_costs_stop_timing_cash_adjustment_index_and_open_
     for expected in ("15 bps per side", "2 x ATR below the entry fill", "decisions at the close", "fills at the next open",
                      "cash earns nothing", "overnight rate", "penalises time in cash", "splits, bonuses and demergers",
                      "no record explains", "never for dividends", "NIFTY 50 comparison is a price index",
-                     "open at the end counts in the total return but not in the trade statistics"):
+                     "a position still open at the end is sold at the last close with the exit cost and counts as a trade"):
         assert expected in text
+    assert "not in the trade statistics" not in text
     assert text.count(". ") <= 1  # one or two sentences
     unstopped = assumptions(Config(stop_atr_multiple=None, cost_bps_per_side=10.0))
     assert "None" not in unstopped and "ATR" not in unstopped and "no protective stop" in unstopped

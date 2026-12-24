@@ -129,8 +129,8 @@ def assumptions(config: Config = Config(), stop: str | None = None) -> str:
         f"Assumed costs {config.cost_bps_per_side:g} bps per side and {stop}; decisions at the close, fills at the next "
         "open; cash earns nothing, while the Sharpe ratio still subtracts the overnight rate, which penalises time in "
         "cash. Prices are adjusted only for corporate actions on record (splits, bonuses and demergers confirmed by the "
-        "price gap), never for dividends, and a large overnight break no record explains is left as it is; the NIFTY 50 comparison is a price index; and a position still open at the end counts in the total "
-        "return but not in the trade statistics."
+        "price gap), never for dividends, and a large overnight break no record explains is left as it is; the NIFTY 50 comparison is a price index; and a position still open at the end is sold at the last close "
+        "with the exit cost and counts as a trade."
     )
 
 
