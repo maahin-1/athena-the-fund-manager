@@ -241,6 +241,50 @@ def test_guarded_post_refuses_ipv4_mapped_private_address():
     assert post.calls == []
 
 
+@pytest.mark.parametrize("answer", ["64:ff9b::a00:5", "64:ff9b::808:808", "64:ff9b:1::a00:5", "64:ff9b:1:ffff::1", "::ffff:10.0.0.5", "::ffff:127.0.0.1"])
+def test_guarded_post_refuses_nat64_and_ipv4_mapped_addresses(answer):
+    """A NAT64 address (64:ff9b::/96, 64:ff9b:1::/48) can reach any IPv4 host, so it is never global enough; nor is a mapped private one."""
+    post = FakePost()
+    guarded = guarded_post("https://api.example.com/v1", resolver=lambda host: [answer], post=post)
+    with pytest.raises(ProviderError) as caught:
+        guarded("https://api.example.com/v1/chat/completions")
+    assert str(caught.value) == PRIVATE_NOW and caught.value.retryable is False
+    assert post.calls == []
+
+
+def test_a_mapped_global_address_still_passes():
+    post = FakePost()
+    guarded_post("https://api.example.com/v1", resolver=lambda host: ["::ffff:93.184.216.34"], post=post)("https://api.example.com/v1/chat/completions")
+    assert len(post.calls) == 1
+
+
+ODD_IPV4 = ["2130706433", "0x7f000001", "0177.0.0.1", "127.1", "0x7f.1", "017700000001"]
+
+
+@pytest.mark.parametrize("host", ODD_IPV4)
+def test_odd_ipv4_spellings_in_a_url_are_refused_at_call_time(host):
+    """A name lookup turns these into loopback; the guard refuses it as it refuses any host that does not resolve to a global address."""
+    post = FakePost()
+    url = f"https://{host}/v1"
+    guarded = guarded_post(url, resolver=lambda name: ["127.0.0.1"], post=post)
+    with pytest.raises(ProviderError) as caught:
+        guarded(f"{url}/chat/completions")
+    assert str(caught.value) == PRIVATE_NOW and post.calls == []
+
+
+@pytest.mark.parametrize("host", ODD_IPV4)
+def test_odd_ipv4_spellings_are_refused_at_save_time_too(host):
+    for scheme in ("https", "http"):
+        with pytest.raises(ValueError) as caught:
+            check_base_url(f"{scheme}://{host}:8080/v1")
+        assert str(caught.value) == PRIVATE
+
+
+def test_an_odd_spelling_of_a_public_address_is_refused_too():
+    with pytest.raises(ValueError):
+        check_base_url("https://134744072/v1")  # 8.8.8.8 as one number: only the dotted form is a base URL
+
+
 @pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
 def test_guarded_post_does_not_follow_redirects(status):
     post = FakePost(status_code=status)

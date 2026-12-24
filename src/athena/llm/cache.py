@@ -17,6 +17,7 @@ from athena.llm.families import UNKNOWN, family_of
 
 CACHE_PATH = Path(".athena") / "llm_cache.sqlite"
 TTL_DAYS = 7
+PICK_MARK = "pick\x02"  # begins the scope of a model the owner picked; a scope made of model names never holds \x02
 
 
 def key(tier: str, system: str, user: str, scope: str = "") -> str:
@@ -105,10 +106,13 @@ class CachedLLM:
         return (getattr(self._inner, "names", None) or [""])[0]  # type: ignore[no-any-return]
 
     def complete(self, system: str, user: str) -> str:
-        k = self._last_key = key(self._key_tier, system, user, self._scope)
+        scope = f"{PICK_MARK}{self._scope}" if self._only_asked else self._scope  # no tier chain can produce a key that begins with the mark
+        k = self._last_key = key(self._key_tier, system, user, scope)
         hit = self._cache.get(k)
         if hit is not None and self._avoid and family_of(hit[1]) in (self._avoid, UNKNOWN):
             hit = None
+        if hit is not None and self._only_asked and hit[1] != self._asked():
+            hit = None  # a pick is served only what the model asked made, whatever key the entry sits under
         if hit is not None:
             self._source, self._usage = f"cache ({hit[1]})", {}
             envelope.note_call(tier=self._tier, role=self._role, asked=self._asked(), origin="cache", cache_key=k[:16], cache_origin_model=hit[1] or envelope.UNKNOWN, responding_model=f"cache ({hit[1] or envelope.UNKNOWN})", attempts=[],
