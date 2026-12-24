@@ -5,14 +5,14 @@
 ![Rust](https://img.shields.io/badge/rust-axum-000000?logo=rust)
 ![TypeScript](https://img.shields.io/badge/typescript-web%20terminal-3178C6?logo=typescript&logoColor=white)
 ![DuckDB](https://img.shields.io/badge/storage-DuckDB-FFF000?logo=duckdb&logoColor=black)
-![Tests](https://img.shields.io/badge/tests-5%2C700%2B%20offline-brightgreen)
+![Tests](https://img.shields.io/badge/tests-7%2C900%2B%20offline-brightgreen)
 ![Data](https://img.shields.io/badge/data-free%20public%20sources%20only-blue)
 
 **Athena is a self-hosted, multi-agent AI research desk for Indian equities and ETFs.** A team of specialist LLM analysts (valuation, moat and quality, earnings, technicals, news, derivatives flow) reads figures that are computed in code from free NSE data. A council debates any disagreement, and a judge writes one dated, auditable verdict. The verdicts show up in a fast, Bloomberg-style trading terminal with live prices, an options chain with Greeks, charts, a fundamentals page and a stock screener.
 
 It is built for one independent investor who wants an institutional-style research process at home. It is **not** investment advice, and it has **not** yet been shown to beat the market. Trading is paper by default; a real order is only ever sent by a person who confirms it at a console. See [Brokers and orders](#brokers-and-orders). See [Honest status](#honest-status).
 
-![Athena trading terminal: live SBIN chart with order-book depth, quote, technicals gauge and seasonality](assets/terminal.png)
+![Athena trading terminal on sample data: chart of an invented company with order-book depth, quote, technicals gauge and seasonality](assets/terminal.png)
 
 ### Why Athena is different
 
@@ -21,13 +21,13 @@ It is built for one independent investor who wants an institutional-style resear
 - **Works with your coding agent or your API key.** The `athena` command and an MCP server give any coding agent the same tools, and the dashboard has a chat column that runs them. Models are reached by an API key (OpenRouter first) or by a coding agent you already use (Claude Code, Codex or Gemini CLI). See [Use Athena from a coding agent](#use-athena-from-a-coding-agent) and [Chat, portfolio and settings in the dashboard](#chat-portfolio-and-settings-in-the-dashboard).
 - **Free data only.** NSE and BSE archives, the exchange's XBRL filings, AMFI, Yahoo Finance and Damodaran's datasets. No paid data vendor. See [Free data only](#free-data-only-no-paid-vendors).
 - **Negative results are published.** The analysts, a time-series forecasting model and 21 valuation rules were tested against plain baselines. None showed reliable skill, so conviction is capped. See [What we tested, and what did not work](#what-we-tested-and-what-did-not-work).
-- **Built like production software.** More than 5,700 offline tests across Python, Rust and TypeScript, point-in-time data so nothing from the future leaks in, and a CI gate that pins the test counts.
+- **Built like production software.** More than 7,900 offline tests across Python, Rust and TypeScript, point-in-time data so nothing from the future leaks in, and a CI gate that pins the test counts.
 
 ## Screenshots
 
-Captured from a running terminal on 26 October 2026 with live Angel One prices. Nothing is mocked.
+The terminal, Research, Fundamentals and chat-column pictures in this file were taken on 25 December 2026 from a running terminal on sample data. The companies are invented, the prices come from the built-in fake feed, and the analyst text was written by hand, so no model was called. The feed badge in them reads "Angel live" all the same; no broker was connected.
 
-**Research.** The stored verdict with one card per analyst, each quoting the figures it used. The top screenshot above is the live terminal: chart with indicators, order-book depth, quote, tape, technicals gauge and ten-year seasonality.
+**Research.** The stored verdict with one card per analyst, each quoting the figures it used. The top screenshot above is the terminal itself: chart with an indicator, order-book depth, quote, tape, technicals gauge and ten-year seasonality.
 
 ![Research page with verdict and analyst cards](assets/research-verdict.png)
 
@@ -35,7 +35,7 @@ Captured from a running terminal on 26 October 2026 with live Angel One prices. 
 
 ![Fundamentals page with price history, peer table and valuation range](assets/fundamentals-valuation.png)
 
-The verdict in the Research screenshot says "conviction 14 (raw 60)" on purpose: the analysts have not yet beaten a plain baseline in tests, so the conviction shown is scaled down by their measured trust. That is the design working, not a bug.
+The verdict in the Research screenshot says "conviction 22 (raw 44)" on purpose: the analysts have not yet beaten a plain baseline in tests, so an uncalibrated install halves the conviction it shows (trust 0.5). That is the design working, not a bug.
 
 ---
 
@@ -215,6 +215,8 @@ The terminal has two columns at its right edge, each of which collapses to a thi
 
 **Quick answers.** A plain question such as "price of TCS" is answered without a model: the name is matched exactly against the stored universe and the answer is the last stored daily close with its day, labelled as not a live price. A name that is not an exact match, or any other question, goes to the model. A turn of this kind takes about a second.
 
+![Chat column after the question "price of DEMOTECH" (an invented company), answered without a model with the last stored daily close](assets/dashboard-chat-conversation.png)
+
 - Reads (status, research, a stored verdict, fundamentals, valuation, screen, search) run at once. A tool runs only when the model's answer names it in one fixed JSON form and the policy allows it. A message gets at most 8 steps.
 - Anything that changes state or spends model calls (a fresh analysis or verdict, a backtest, a paper order) stops at a **confirm card**: Run or Dismiss. A card can be clicked for 15 minutes.
 - The chat cannot place a real order. In live mode there is no token and it tells you to confirm at a console.
@@ -241,7 +243,7 @@ The screenshot above was taken before Codex and Gemini CLI could be picked.
 
 ![Help tab (top of the page)](assets/dashboard-help-page.png)
 
-**Safety of the page.** Each start of the terminal makes a random launch token, kept in memory and put in the page it serves. Every private `/api/` route (chat, keys, settings, portfolio and the rest) needs it, and the Host and Origin headers are checked, so another web page cannot drive the chat or read the portfolio. The token does not stop another program on your computer. Details: [docs/agents.md](docs/agents.md#dashboard-safety).
+**Safety of the page.** The page opens only from the link the launcher opens or prints; the bare address shows a closed page, and an old bookmark stops working after a restart. Each start of the terminal makes a random launch token, kept in memory and put in the page it serves. Every private `/api/` route (chat, keys, settings, portfolio and the rest) needs it, and the Host and Origin headers are checked, so another web page cannot drive the chat or read the portfolio. The token does not stop another program on your computer. Details: [docs/agents.md](docs/agents.md#dashboard-safety).
 
 ---
 
@@ -343,7 +345,7 @@ python -m athena.warehouse.build --since 2024-01-01
 # Analyse one stock from the command line
 python -m athena.cli SBIN
 
-# Start the terminal at http://127.0.0.1:8700
+# Start the terminal on 127.0.0.1:8700. It opens your browser and prints the link to use
 scripts\terminal.ps1          # live prices (needs Angel One settings)
 scripts\terminal.ps1 -Fake    # deterministic fake prices, no broker needed
 ```
@@ -404,12 +406,12 @@ Market data comes from free public sources: NSE and BSE archives, the exchange's
 ## Testing
 
 ```powershell
-python -m pytest -q                      # about 4,000 Python tests
-cd terminal; cargo test                  # about 490 Rust tests
-cd terminal\web; npx vitest run          # about 1,200 web tests
+python -m pytest -q                      # about 6,000 Python tests
+cd terminal; cargo test                  # about 590 Rust tests
+cd terminal\web; npx vitest run          # about 1,450 web tests
 ```
 
-The tests run offline against fixtures, so they need no network access and no keys. A CI gate pins the exact Python and Rust counts (`ci/expected-counts.json`: 4,016 Python and 490 Rust), so a test cannot be dropped without the change being explained. The Damodaran golden tests need his workbooks and are skipped when they are absent.
+The tests run offline against fixtures, so they need no network access and no keys. A CI gate pins the exact Python and Rust counts (`ci/expected-counts.json`: 5,936 Python and 586 Rust), so a test cannot be dropped without the change being explained. The Damodaran golden tests need his workbooks and are skipped when they are absent.
 
 ---
 
