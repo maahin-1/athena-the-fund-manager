@@ -134,7 +134,9 @@ impl Hub {
     }
 
     pub fn update(&self, quote: Quote, now: Instant) {
-        let at = quote.exchange_ms.filter(|ms| *ms > 100_000_000_000).map(|ms| ms / 1000).unwrap_or_else(|| chrono::Utc::now().timestamp());
+        // a stamp well ahead of this computer's clock is not used: the bars would treat every later quote as older than it and stop moving
+        let wall = chrono::Utc::now().timestamp();
+        let at = quote.exchange_ms.filter(|ms| *ms > 100_000_000_000).map(|ms| ms / 1000).filter(|secs| *secs <= wall + 120).unwrap_or(wall);
         let mut g = self.0.lock().unwrap();
         let previous_stream_at = g.quotes.get(&quote.symbol).and_then(|e| e.stream_at);
         let stream_at = match quote.source {
@@ -337,6 +339,19 @@ mod tests {
         hub.update(sample("SBIN", 810.0, Source::Stream), t0);
         hub.update(sample("SBIN", 790.0, Source::Poll), t0 + Duration::from_secs(5));
         assert!(hub.live_bars().bars("SBIN", 60).iter().all(|b| b.l == 810.0 && b.c == 810.0));
+    }
+
+    #[test]
+    fn a_stamp_far_ahead_of_the_clock_does_not_freeze_the_chart_bars() {
+        let hub = Hub::new();
+        let wall = chrono::Utc::now().timestamp();
+        let mut ahead = sample("SBIN", 810.0, Source::Stream);
+        ahead.exchange_ms = Some((wall + 86_400) * 1000);
+        hub.update(ahead, Instant::now());
+        let mut next = sample("SBIN", 811.0, Source::Stream);
+        next.exchange_ms = Some((wall + 1) * 1000);
+        hub.update(next, Instant::now());
+        assert_eq!(hub.live_bars().bars("SBIN", 60).last().unwrap().c, 811.0);
     }
 
     #[test]

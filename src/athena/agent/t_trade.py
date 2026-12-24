@@ -432,7 +432,10 @@ def _cancel(args: dict) -> dict:
     desk, broker = _desk()
     if not _is_paper(desk, broker):  # as in `_confirm`
         return fail(REAL_ORDERS_AT_CONSOLE_CANCEL, CANCEL_AT_CONSOLE_HINT)
-    return ok(desk.cancel(order_id).to_dict())
+    try:
+        return ok(desk.cancel(order_id).to_dict())
+    except LockTimeout:
+        return fail("the order book is busy with another run, so nothing was cancelled", "try again in a moment")
 
 
 def _switch_off_without_a_desk(cause: Exception) -> dict:

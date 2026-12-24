@@ -16,6 +16,7 @@ from athena.agent import cli, schema, t_research, t_status, t_trade, tools
 from athena.brokers import audit, human
 from athena.brokers.desk import BrokerError, KillReport, Refused
 from athena.brokers.live.base import BrokerApiError
+from athena.brokers.lock import LockTimeout
 from athena.brokers.model import Funds, Holding, Order, OrderError, OrderRequest
 from athena.brokers import safety
 from athena.brokers.safety import LimitsError
@@ -667,6 +668,12 @@ def test_cancel_of_an_unknown_order_is_a_failure(world):
     world.cancel_error = Refused("no such order")
     got = tools.call("trade_cancel", {"order_id": "nope"})
     assert got["ok"] is False and "no such order" in got["error"]
+
+
+def test_cancel_on_a_busy_book_says_so_and_not_internal_error(world):
+    world.cancel_error = LockTimeout("paper.json.lock is held by pid 1")
+    got = tools.call("trade_cancel", {"order_id": "paper-1"})
+    assert got["ok"] is False and "nothing was cancelled" in got["error"] and "internal error" not in got["error"]
 
 
 @pytest.mark.parametrize("order_id", [None, "", 7, "x" * 300])
