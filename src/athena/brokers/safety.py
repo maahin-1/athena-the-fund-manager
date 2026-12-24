@@ -119,7 +119,6 @@ def check(
     today = now.astimezone(IST).date()
     placed = [o for o in broker.orders() if o.placed_at and datetime.fromisoformat(o.placed_at).astimezone(IST).date() == today]
     f.add("orders today", len(placed) < limits.max_orders_per_day, f"{len(placed)} placed today against a limit of {limits.max_orders_per_day}")
-    lost = -sum(o.realised for o in placed if o.realised < 0)
     if getattr(broker, "live", False):
         # A real broker reports no realised result per order, so the loss cannot be measured here (and per-order zeros are not a measurement). It is UNAVAILABLE: a breach when the owner requires
         # the limit ("enforced", the default), otherwise listed apart as not enforced. It is never shown as passed.
@@ -128,7 +127,9 @@ def check(
                 + ("; set \"daily_loss_enforcement\": \"advisory\" in the limits file to accept watching your broker's own report instead" if required
                    else " and is NOT enforced: watch your broker's own report; the order, count and deployed limits still apply"))
         f.add_unavailable("daily loss", text, blocking=required)
-    else:
+    else:  # a loss belongs to the day of the fill: an order placed yesterday that filled this morning lost its money today
+        filled = [o for o in broker.orders() if o.status == "filled" and o.filled_at and datetime.fromisoformat(o.filled_at).astimezone(IST).date() == today]
+        lost = -sum(o.realised for o in filled if o.realised < 0)
         f.add("daily loss", lost < limits.max_daily_loss if limits.max_daily_loss > 0 else lost == 0, f"Rs {lost:,.2f} realised loss today against a limit of Rs {limits.max_daily_loss:,.2f}")
     if request.side == "SELL" and getattr(broker, "live", False):  # long only: a real sale needs shares that are held and not already offered
         held = sum(h.quantity for h in broker.holdings() if h.symbol == request.symbol)
