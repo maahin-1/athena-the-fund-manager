@@ -9,13 +9,14 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
-from athena.llm.agent_client import MODEL_ID
+from athena.llm.agent_client import AGENTS, MODEL_ID
 from athena.llm.custom import _MSG_MODEL
 from athena.llm.families import FAMILY_NAMES, UNKNOWN, badge_dict, describe, family_of
 from athena.llm.store import PROVIDER_NAMES, ModelSettings, Pick
 
 ROLES = ("specialist", "judge", "chat")
-ROUTE_LABELS = {"openrouter": "OpenRouter", "nvidia": "NVIDIA", "openai": "OpenAI", "claude-code": "Claude Code"}
+ROUTE_LABELS = {"openrouter": "OpenRouter", "nvidia": "NVIDIA", "openai": "OpenAI", "claude-code": "Claude Code", "codex": "Codex",
+                "gemini-cli": "Gemini CLI"}
 
 _MSG_ROLE = "That role cannot be picked."
 _MSG_ROUTE = "That route is not one this program knows."
@@ -27,13 +28,13 @@ _MSG_NOT_CONNECTED = "{label} is not connected: {reason}. Connect it in the Conn
 
 
 def route_ok(route: str, custom_ids: Collection[str]) -> bool:
-    """A provider, ``claude-code`` or ``custom:<id>`` of an other API that exists."""
+    """A provider, a coding agent or ``custom:<id>`` of an other API that exists."""
     if not isinstance(route, str):
         return False
     if route.startswith("custom:"):
         conn_id = route[len("custom:"):]
         return bool(conn_id) and conn_id in custom_ids
-    return route in PROVIDER_NAMES or route == "claude-code"
+    return route in PROVIDER_NAMES or route in AGENTS
 
 
 def _source(pick: Pick) -> str:
@@ -116,10 +117,17 @@ def _unwrap(source: str) -> str:
     return text
 
 
+def _by_contained_agent(source: str) -> bool:
+    """Whether ``source`` (``route:model``) is a coding agent whose tools cannot be switched off."""
+    spec = AGENTS.get(source.partition(":")[0].strip().lower())
+    return spec is not None and spec.contained
+
+
 def models_used(calls: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """One row per role from the run envelope's calls (design 3.9): the specialist, judge and chat first, then any other
     role in the order first seen. A call with no role is not a row. ``fallback`` is true when an answering source,
-    with ``cache (...)`` unwrapped, differs from the one asked."""
+    with ``cache (...)`` unwrapped, differs from the one asked. A row also holds ``contained: True`` (and otherwise no
+    such key) when a contained agent gave any of its answers."""
     by_role: dict[str, dict[str, Any]] = {}
     for call in calls:
         role = str(call.get("role") or "")
@@ -142,6 +150,9 @@ def models_used(calls: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
         row["badge"] = badge_dict(describe(row["asked"]))
         row["answered_badges"] = [badge_dict(describe(a)) for a in row["answered"]]
     return [
-        {key: row[key] for key in ("role", "asked", "answered", "fallback", "from_cache", "badge", "answered_badges")}
+        {
+            **{key: row[key] for key in ("role", "asked", "answered", "fallback", "from_cache", "badge", "answered_badges")},
+            **({"contained": True} if any(map(_by_contained_agent, row["answered"])) else {}),
+        }
         for row in rows
     ]

@@ -43,6 +43,13 @@ describe('readConnections', () => {
     expect(readConnections({ providers: [], agents: 3 })).toBeNull();
   });
 
+  it('readConnections copies the reason for no chat model only when it is text', () => {
+    const note = 'no model for chat while broker tools are on';
+    expect(readConnections(body({ chat_model: null, chat_note: note }))!.chatNote).toBe(note);
+    expect(readConnections(body())!.chatNote).toBeNull();
+    for (const bad of [null, '', 3, true, { text: note }, [note]]) expect(readConnections(body({ chat_note: bad }))!.chatNote, JSON.stringify(bad)).toBeNull();
+  });
+
   it('readConnections rejects an unknown provider state', () => {
     expect(readConnections(body({ providers: [provider({ state: 'half' })] }))).toBeNull();
     expect(readConnections(body({ providers: [provider({ state: 'ready' })] }))).toBeNull(); // an agent word is not a provider state
@@ -64,6 +71,26 @@ describe('readConnections', () => {
     expect(Object.keys(c.providers[0]!.models[0]!).sort()).toEqual(['family', 'familyName', 'line', 'model']);
     expect(c.providers[0]!.connect).toEqual(['oauth', 'key']);
     expect(readConnections(body({ providers: [provider({ connect: ['oauth', 'password', 3] })] }))!.providers[0]!.connect).toEqual(['oauth']); // only the two ways this page has
+  });
+});
+
+describe('contained agent rows', () => {
+  const row = (over: Record<string, unknown> = {}) => agent({ name: 'codex', label: 'Codex', state: 'needs_ack', contained: true, acknowledged: false, ack_text: 'the warning', ack_version: 'codex-2026-12-24', signed_in: null, sign_in_note: '', probe: null, version: '0.179.0', ...over });
+
+  it('reads the new fields', () => {
+    const one = readConnections(body({ agents: [row({ signed_in: false, probe: { result: 'read', at: '2026-12-24T09:00:00+00:00', extra: 'x' } })] }))!.agents[0]!;
+    expect(one).toMatchObject({ state: 'needs_ack', contained: true, acknowledged: false, ackText: 'the warning', ackVersion: 'codex-2026-12-24', signedIn: false, signInNote: '', version: '0.179.0' });
+    expect(one.probe).toEqual({ result: 'read', at: '2026-12-24T09:00:00+00:00' });
+    expect(readConnections(body({ agents: [agent()] }))!.agents[0]).toMatchObject({ contained: false, acknowledged: false, ackText: '', ackVersion: '', signedIn: null, signInNote: '', probe: null, version: '' });
+    expect(stateLabel('needs_ack')).toBe('read and accept the warning');
+  });
+
+  it('a new field of the wrong type makes the whole answer unreadable', () => {
+    const bad: Record<string, unknown>[] = [
+      { contained: 'yes' }, { acknowledged: 1 }, { ack_text: 5 }, { ack_version: {} }, { signed_in: 'yes' }, { sign_in_note: 3 }, { version: 2 }, { probe: 'blocked' }, { probe: [] },
+      { probe: { result: 'safe', at: 'x' } }, { probe: { result: 'blocked', at: 4 } }, { probe: { at: 'x' } },
+    ];
+    for (const over of bad) expect(readConnections(body({ agents: [row(over)] })), JSON.stringify(over)).toBeNull();
   });
 });
 

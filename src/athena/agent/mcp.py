@@ -53,7 +53,8 @@ DESTRUCTIVE_TOOLS = frozenset({"trade_cancel", "trade_kill", "dashboard_stop"})
 # ``openWorldHint``: the tool reaches a broker, the network or a model. Every ``trade_*`` tool counts, and so
 # does each tool in this set; any other tool counts when the registry says it ``calls_model``.
 # ``brokers_portfolio`` is: it logs in to the configured broker and reads its book. ``brokers_status`` is not in it: it reads the limits file and the list of known brokers, and calls nobody.
-OPEN_WORLD_TOOLS = frozenset({"backtest", "analyse", "verdict", "dashboard_start", "brokers_portfolio"})
+# ``models_refresh`` is: it fetches model lists from the providers and other APIs (and runs ``codex debug models``), though it sends no prompt.
+OPEN_WORLD_TOOLS = frozenset({"backtest", "analyse", "verdict", "dashboard_start", "brokers_portfolio", "models_refresh"})
 OPEN_WORLD_PREFIXES = ("trade_",)
 
 # The stdout switch in ``_run_one`` is process-wide, so one tool runs at a time, across every server in the process.

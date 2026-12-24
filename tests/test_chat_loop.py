@@ -574,7 +574,8 @@ def test_no_model_with_broker_tools_names_what_is_left_out(chat, monkeypatch):
     off = chat.send("go", loop.chat_llm(ChatSettings()), FakeCall())
 
     assert "OpenRouter free models" in on.reply and "NVIDIA's free catalogue" in on.reply and "Settings" in on.reply
-    assert "free" not in off.reply
+    assert "Codex and Gemini CLI are not used" in on.reply  # someone whose only model is one of them is told why
+    assert "free" not in off.reply and "Codex" not in off.reply
 
 
 def test_a_backtest_card_names_the_symbols_and_dates_and_says_it_may_take_minutes(chat):

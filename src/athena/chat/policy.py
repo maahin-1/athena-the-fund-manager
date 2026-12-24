@@ -60,6 +60,7 @@ RULES: dict[str, Rule] = {
     "dashboard_start": _HIDDEN,
     "dashboard_stop": _HIDDEN,
     "models_check": _HIDDEN,  # the settings area has its own button
+    "models_refresh": _HIDDEN,  # the model picker has its own button; it calls provider hosts with the stored keys
     "agents_setup": _HIDDEN,
     "tools": _HIDDEN,
 }

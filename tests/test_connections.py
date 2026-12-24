@@ -7,8 +7,10 @@ import pytest
 from athena import connections
 from athena.agent.envelope import dumps
 from athena.brokers.registry import BROKERS
+from athena.chat.history import ChatSettings, save_chat_settings
+from athena.contracts import AthenaError
 from athena.llm import router, store
-from athena.llm.agent_client import RunResult
+from athena.llm.agent_client import RunResult, profile_digest
 
 SECRET = "sk-or-v1-SECRETSECRETSECRET"
 
@@ -18,6 +20,7 @@ def seams(tmp_path, monkeypatch):
     monkeypatch.setattr(connections, "KEYS_PATH", tmp_path / "keys.json")
     monkeypatch.setattr(connections, "SETTINGS_PATH", tmp_path / "models.json")
     monkeypatch.setattr(connections, "CHECKS_PATH", tmp_path / "checks.json")
+    monkeypatch.setattr(connections, "ACKS_PATH", tmp_path / "agent_acks.json")
     monkeypatch.setattr(connections, "CHAT_SETTINGS_PATH", tmp_path / "chat_settings.json")
     monkeypatch.setattr(connections, "LIMITS_PATH", tmp_path / "limits.json")
     monkeypatch.setattr(connections, "ENV_FILE", tmp_path / "absent.cfg")
@@ -87,7 +90,7 @@ def test_connections_status_has_other_tools_row_without_inputs():
     data = connections.status()
     row = data["other_tools"]
     assert row["name"] == "other-tools" and row["state"] == "not_supported"
-    assert row["label"] == "Other coding tools (Codex, opencode, any command-line tool)"
+    assert row["label"] == "Other coding tools (opencode, any command-line tool)"
     assert row["reason"] == connections.CUSTOM_TOOLS_NOTE
     assert "MCP" in connections.CUSTOM_TOOLS_NOTE and "OpenAI-compatible" in connections.CUSTOM_TOOLS_NOTE
     assert set(row) == {"name", "label", "state", "reason"}, "no field, route or input for a program path or flags"
@@ -110,13 +113,22 @@ def test_an_agent_without_its_cli_is_not_detected_and_says_what_to_install():
     assert row["models"] == []
 
 
-def test_unsupported_agents_carry_their_reason(monkeypatch):
-    monkeypatch.setattr(connections, "find_agent", lambda name, path=None: f"C:/bin/{name}.exe")
+def test_contained_agents_carry_their_reason_and_wait_for_an_acknowledgement(monkeypatch):
+    monkeypatch.setattr(connections, "find_agent", lambda name, path=None: f"C:/bin/{name}.exe" if name != "claude-code" else None)
+    started = []
+
+    def runner(argv, stdin, cwd, env, timeout):  # only --version and `codex login status` may be started
+        started.append(list(argv))
+        return RunResult(1 if argv[-1] == "status" else 0, b"", False)
+
+    monkeypatch.setattr(connections, "AGENT_RUNNER", runner)
     data = connections.status()
     for name in ("codex", "gemini-cli"):
         row = agent(data, name)
-        assert row["state"] == "not_supported" and row["reason"] and row["can_sign_in"] is False
+        assert row["state"] == "needs_ack" and row["reason"] and row["contained"] is True and row["supported"] is True
         assert row["models"] == []
+    assert agent(data, "codex")["can_sign_in"] is True and agent(data, "gemini-cli")["can_sign_in"] is False
+    assert all(argv[-1] == "--version" or argv[-2:] == ["login", "status"] for argv in started)
 
 
 def test_an_installed_unchecked_agent_needs_a_check(monkeypatch):
@@ -140,7 +152,7 @@ def test_one_status_runs_the_agent_version_command_once(monkeypatch, seams):
     monkeypatch.setattr(connections, "find_agent", lambda name, path=None: exe if name == "claude-code" else None)
     monkeypatch.setattr(connections, "check_passed", store.check_passed)
     monkeypatch.setattr(router, "find_agent", lambda name, path=None: exe if name == "claude-code" else None)  # the router finds it too
-    store.record_check("claude-code", exe, "9.9.9", connections.CHECKS_PATH)
+    store.record_check("claude-code", exe, "9.9.9", connections.CHECKS_PATH, profile=profile_digest("claude-code"))
     save({"claude-code": True}, agent="claude-code")
     started = []
 
@@ -149,19 +161,24 @@ def test_one_status_runs_the_agent_version_command_once(monkeypatch, seams):
         return RunResult(0, b"9.9.9\n", False)
 
     monkeypatch.setattr(connections, "AGENT_RUNNER", runner)
+    now = [1000.0]
+    monkeypatch.setattr(connections, "CLOCK", lambda: now[0])
 
     data = connections.status()
 
     assert agent(data, "claude-code")["state"] == "connected" and data["chat_model"] is not None
     assert len([argv for argv in started if argv[-1] == "--version"]) == 1
     connections.status()
-    assert len(started) == 2  # a new call asks again: the memo lives for one status only
+    assert len(started) == 1  # kept across calls for a short while
+    now[0] += connections.CACHE_SECONDS + 1
+    connections.status()
+    assert len(started) == 2
 
 
 def test_can_sign_in_follows_login_args(monkeypatch):
     data = connections.status()
     assert agent(data, "claude-code")["can_sign_in"] is True
-    assert agent(data, "codex")["can_sign_in"] is False and agent(data, "gemini-cli")["can_sign_in"] is False
+    assert agent(data, "codex")["can_sign_in"] is True and agent(data, "gemini-cli")["can_sign_in"] is False
     monkeypatch.setattr(connections, "LOGIN_ARGS", {})
     assert agent(connections.status(), "claude-code")["can_sign_in"] is False
 
@@ -189,7 +206,7 @@ def test_sign_in_starts_the_fixed_argv_in_a_new_console(monkeypatch):
     assert kwargs["env"].get("PATH") == os.environ.get("PATH")
 
 
-@pytest.mark.parametrize("name", ["codex", "gemini-cli", "antigravity", "claude-code;calc", "SECRET-NAME-TEXT", 5, None])
+@pytest.mark.parametrize("name", ["gemini-cli", "antigravity", "claude-code;calc", "SECRET-NAME-TEXT", 5, None])
 def test_sign_in_is_refused_for_agents_it_cannot_use(monkeypatch, name):
     popen = installed(monkeypatch)
     result = connections.agent_login(name, platform="win32")
@@ -342,8 +359,10 @@ def test_antigravity_is_listed_as_not_supported_with_the_mcp_pointer():
 def test_the_notes_say_a_subscription_cannot_be_connected():
     data = connections.status()
     joined = " ".join(data["notes"])
-    assert "ChatGPT" in joined and "cannot" in joined
-    assert any("Codex" in note for note in data["notes"])
+    assert "ChatGPT" in joined and "cannot be connected as a model provider" in joined
+    assert "codex login" in joined and "your own terminal" in joined  # how the two contained agents are signed in
+    assert "offer no sign-in" not in joined  # stale since Codex can use a ChatGPT sign-in
+    assert not any("Codex cannot be used" in note for note in data["notes"])  # Codex can be used now, contained
     assert "terms" in data["warning"]
 
 
@@ -365,6 +384,29 @@ def test_chat_model_is_a_badge_or_none():
     put_key("OPENROUTER_API_KEY")
     badge = connections.status()["chat_model"]
     assert badge["provider"] == "openrouter" and badge["route"] == "api" and badge["family"] == "nvidia"
+
+
+def test_a_free_model_left_out_for_broker_tools_is_said_so():
+    put_key("NVIDIA_API_KEY")  # a free catalogue: a chat that holds broker data does not use it unless the owner allows it
+    save_chat_settings(ChatSettings(broker_tools=True), connections.CHAT_SETTINGS_PATH)
+    data = connections.status()
+    assert data["chat_model"] is None and data["chat_note"] == "no model for chat while broker tools are on"
+    save_chat_settings(ChatSettings(broker_tools=True, allow_free_private=True), connections.CHAT_SETTINGS_PATH)
+    data = connections.status()
+    assert data["chat_model"]["provider"] == "nvidia" and data["chat_note"] is None
+
+
+def test_with_no_model_at_all_broker_tools_are_not_blamed(monkeypatch):
+    save_chat_settings(ChatSettings(broker_tools=True), connections.CHAT_SETTINGS_PATH)
+    data = connections.status()
+    assert data["chat_model"] is None and data["chat_note"] is None
+
+    def build(**kwargs):  # the second, non-private build fails: that is no model set up, not a failed page
+        raise OSError("unreadable") if not kwargs["private"] else AthenaError("none")
+
+    monkeypatch.setattr(connections, "build_router", build)
+    data = connections.status()
+    assert data["chat_model"] is None and data["chat_note"] is None
 
 
 def test_no_key_value_is_in_the_status():

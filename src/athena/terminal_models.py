@@ -8,7 +8,7 @@ import sys
 import tempfile
 from collections.abc import Sequence
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -18,7 +18,7 @@ from athena.agent import tools
 from athena.agent.envelope import dumps, fail, ok
 from athena.contracts import AthenaError
 from athena.fallback import HealthRegistry
-from athena.llm import catalogue, custom, picks, store
+from athena.llm import acks, catalogue, custom, models_lists, picks, store
 from athena.llm.agent_client import AGENTS
 from athena.llm.envfile import DEFAULT_ENV_FILE as ENV_FILE
 from athena.llm.families import badge_dict, describe
@@ -31,6 +31,7 @@ KEYS_PATH = store.KEYS_PATH  # a seam the tests replace
 MODELS_PATH = store.SETTINGS_PATH  # seams for the picker: the settings, the agent checks and the list of models found unusable
 CHECKS_PATH = store.CHECKS_PATH
 HEALTH_PATH = _ROUTER_HEALTH_PATH
+LISTS_PATH = models_lists.LISTS_PATH  # the detected model lists: the view only reads this file
 _EXPECTED = f"one of {', '.join(PROVIDER_KEYS)}"
 
 
@@ -133,11 +134,13 @@ _MSG_NO_CUSTOM = "There is no other API with that name."
 _MSG_FALLBACK_WORD = "fallback is true or false"
 _STATE_REASONS = {
     "needs_key": "no key is set",
+    "needs_ack": "its warning has not been accepted",
     "off": "it is switched off",
     "not_detected": "its command was not found on this computer",
     "needs_check": "it has not passed its check",
     "ready": "it is not chosen and switched on in Settings",
 }
+_CONTAINED_OFF = "it is switched off"  # "ready" for a contained agent: it is never chosen, only switched on
 _ISSUE_REASON_MAX = 160
 
 
@@ -164,7 +167,7 @@ def specialist_first(settings: ModelSettings) -> str | None:
         store.save_settings(replace(settings, picks={}, problem=""), copy)
         try:
             router = build_router(env_file=connections.ENV_FILE, environ=connections.ENVIRON, settings_path=copy, keys_path=KEYS_PATH,
-                                  health_path=None, checks_path=CHECKS_PATH, agent_runner=connections.AGENT_RUNNER)
+                                  health_path=None, checks_path=CHECKS_PATH, agent_runner=connections.display_runner())
             names = router.client_for("specialist").names
         except (AthenaError, ValueError, OSError):
             return None
@@ -175,37 +178,72 @@ def _custom_cost(conn: custom.CustomConnection) -> str:
     return "local" if custom.is_local(conn.base_url) else "unknown"
 
 
-def _model_row(route: str, entry: catalogue.CatalogueEntry) -> dict[str, str]:
-    return catalogue.entry_view(route, entry)
+def _listed(route: str, lists: dict[str, dict[str, Any]], usable: bool) -> tuple[list[dict[str, str]], dict[str, Any]]:
+    """The models of a built-in or agent route and their ``list`` block (more-agents design 9.6). A route that cannot be used
+    shows none and is never stale: there is nothing to refresh for it."""
+    if not usable:
+        return [], {"source": "built-in", "at": None, "stale": False, "error": None, "shown": 0, "total": 0}
+    return catalogue.models_for(route, models_lists.usable(lists, route))
+
+
+def _custom_listed(conn: custom.CustomConnection, lists: dict[str, dict[str, Any]]) -> tuple[list[dict[str, str]], dict[str, Any]]:
+    """The models of an other API: those listed by its present address, else the ids the person typed. Every one costs what
+    this API costs."""
+    route = f"custom:{conn.id}"
+    models, block = catalogue.models_for(route, models_lists.usable(lists, route, models_lists.scope_of(conn.base_url)))
+    cost = _custom_cost(conn)
+    if block["source"] == "built-in":  # nothing listed, and the catalogue has none for an other API
+        models = [{**catalogue.entry_view(route, catalogue.CatalogueEntry(model, model, cost)), "source": "built-in", "group": "chat"}
+                  for model in conn.models]
+        block = {**block, "shown": len(models), "total": len(models)}
+    return [{**model, "cost": cost} for model in models], block
 
 
 def _route_rows(settings: ModelSettings) -> list[dict[str, Any]]:
-    """Every route the picker knows with its state, why it cannot be used, and its models when it can. Starts nothing but the
-    ``--version`` call that ``store.check_passed`` makes for an agent with a passed check."""
+    """Every route the picker knows with its state, why it cannot be used, and its models when it can. The detected lists are
+    read from their cache file, never fetched. No sign-in state is asked (``codex login status`` is never started). The
+    only start is the ``--version`` that ``store.check_passed`` makes for an agent with a passed check on record, through
+    ``connections.display_runner`` (a short time limit, and the answer is kept for a little while)."""
     keys, keys_problem = connections._key_states()
+    lists = models_lists.load_lists(LISTS_PATH)
     rows: list[dict[str, Any]] = []
     for row in connections._providers(settings, {} if keys_problem else keys):
         usable = row["state"] == "connected"
+        models, block = _listed(row["name"], lists, usable)
         rows.append({"route": row["name"], "label": row["label"], "kind": "api", "usable": usable, "state": row["state"],
-                     "reason": "" if usable else _STATE_REASONS.get(row["state"], ""),
-                     "models": [_model_row(row["name"], e) for e in catalogue.entries_for(row["name"])] if usable else []})
-    runner = connections._once_per_call(connections.AGENT_RUNNER)
+                     "reason": "" if usable else _STATE_REASONS.get(row["state"], ""), "models": models, "list": block})
+    runner = connections.display_runner()
     for name in AGENTS:
-        row = connections._agent_row(name, settings, runner)
+        row = connections._agent_row(name, settings, runner, details=False)
         usable = row["state"] == "connected"
         reason = "" if usable else (row["reason"] if row["state"] == "not_supported" else _STATE_REASONS.get(row["state"], ""))
+        if row["contained"] and row["state"] == "ready":
+            reason = _CONTAINED_OFF
+        models, block = _listed(name, lists, usable)
         rows.append({"route": name, "label": row["label"], "kind": "agent", "usable": usable, "state": row["state"], "reason": reason,
-                     "models": [_model_row(name, e) for e in catalogue.entries_for(name)] if usable else []})
+                     "models": models, "list": block})
     for conn in settings.custom:
-        models = []
-        for model in conn.models:
-            badge = describe(f"custom:{conn.id}:{model}")
-            models.append({"model": model, "label": model, "cost": _custom_cost(conn), "family": badge.family,
-                           "family_name": badge.family_name, "line": badge.line})
+        models, block = _custom_listed(conn, lists)
         rows.append({"route": f"custom:{conn.id}", "label": conn.label, "kind": "custom", "usable": True, "state": "connected", "reason": "",
                      "base_url": conn.base_url, "key": "set" if store.custom_key_set(conn.id, KEYS_PATH) else "not set",
-                     "private_ok": custom.is_local(conn.base_url), "models": models})
+                     "private_ok": custom.is_local(conn.base_url), "models": models, "list": block,
+                     "typed_ids": list(conn.models)})  # the ids as typed: `models` holds the detected list once there is one
     return rows
+
+
+def _not_listed(pick: Pick, row: dict[str, Any], label: str) -> str | None:
+    """What to say when a fresh, whole, detected list does not hold the picked model. A list that is bundled, old, kept
+    after a failed refresh or capped says nothing about that, so it gives None."""
+    block = row["list"]
+    if block["source"] != "detected" or block["stale"] or block["error"] is not None or block["total"] > block["shown"]:
+        return None
+    if any(model["model"] == pick.model for model in row["models"]):
+        return None
+    checked = datetime.fromisoformat(block["at"])
+    if checked.tzinfo is None:  # the cache writes UTC; `models_lists.stale` reads a bare time the same way
+        checked = checked.replace(tzinfo=timezone.utc)
+    return (f"{label} no longer lists {pick.model} (checked {checked.astimezone():%H:%M}). "
+            "Pick another model, or keep it if you know it still works.")
 
 
 def _issue(pick: Pick, rows: dict[str, dict[str, Any]], degraded: dict[str, str], until: dict[str, float], ttl: float | None) -> str | None:
@@ -214,8 +252,8 @@ def _issue(pick: Pick, rows: dict[str, dict[str, Any]], degraded: dict[str, str]
     if row is None or not row["usable"]:
         return picks._MSG_NOT_CONNECTED.format(label=label, reason=(row or {}).get("reason") or "it is not available")
     name = f"{pick.route}:{pick.model}"
-    if name not in degraded:
-        return None
+    if name not in degraded:  # what a provider refused says more than what it lists, so that comes first
+        return _not_listed(pick, row, label)
     reason = tools.redact(degraded[name]).replace("\n", " ")[:_ISSUE_REASON_MAX]
     at = ""
     if name in until and ttl is not None:
@@ -427,3 +465,53 @@ def custom_key_delete(argv: Sequence[str]) -> int:
         return _store_fault(f"the key store could not be written: {type(error).__name__}", "check that .athena can be written")
     tools.reset_secret_cache()
     return _print(ok({"id": conn_id, "key": "not set"}))
+
+
+# ---- the acknowledgement of a contained coding agent (more-agents design 3.4) ------------------------------------------------------------
+
+
+def _contained(name: str) -> bool:
+    spec = AGENTS.get(name)
+    return spec is not None and spec.contained
+
+
+def agent_ack_set(argv: Sequence[str]) -> int:
+    """``[name, version]``: store that the person accepted this version of a contained agent's warning. No answer repeats a refused word."""
+    if len(argv) != 2 or not _contained(argv[0]) or acks.ACK_VERSIONS.get(argv[0]) != argv[1]:
+        return _print(fail(acks.MSG_UNKNOWN, "reload the page and read the warning again"))
+    name, version = argv
+    try:
+        acks.record_ack(name, version, connections.ACKS_PATH)
+    except OSError as error:
+        return _store_fault(f"the acknowledgement could not be written: {type(error).__name__}", "check that .athena can be written")
+    return _print(ok({"agent": name, "acknowledged": True, "version": version}))
+
+
+def agent_ack_delete(argv: Sequence[str]) -> int:
+    """``[name]``: withdraw the acknowledgement, then switch the agent off, forget its check and clear the picks naming it. The
+    acknowledgement goes first, so a later failure leaves the agent unusable; every step is tried and any failure is reported."""
+    if len(argv) != 1 or not _contained(argv[0]):
+        return _print(fail("expected a coding agent that has a warning to withdraw", "codex or gemini-cli"))
+    name = argv[0]
+    failed: list[str] = []
+    try:
+        acks.forget_ack(name, connections.ACKS_PATH)
+    except (ValueError, OSError):
+        failed.append("the acknowledgement")
+    settings = _settings()
+    cleared = [role for role in picks.ROLES if role in settings.picks and settings.picks[role].route == name]
+    if settings.enabled.get(name) is True or settings.agent == name or cleared:  # otherwise there is nothing to write
+        off = replace(settings, enabled={**settings.enabled, name: False}, agent=None if settings.agent == name else settings.agent,
+                      picks={role: pick for role, pick in settings.picks.items() if pick.route != name}, problem="")
+        try:
+            store.save_settings(off, MODELS_PATH)
+        except OSError:
+            failed.append("the model settings")
+            cleared = []
+    try:
+        store.forget_check(name, CHECKS_PATH)
+    except OSError:
+        failed.append("the check record")
+    if failed:
+        return _store_fault(f"the agent was not fully withdrawn; could not change: {', '.join(failed)}", "check .athena and withdraw again")
+    return _print(ok({"agent": name, "acknowledged": False, "picks_cleared": cleared}))

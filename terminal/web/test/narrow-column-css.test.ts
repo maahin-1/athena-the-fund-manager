@@ -18,6 +18,16 @@ function declarations(selector: string): string {
   return out.join(';');
 }
 
+describe('buttons', () => {
+  it('a disabled button looks disabled: dimmer text and border, and no pointer', () => {
+    const d = declarations('.btn:disabled');
+    expect(d).toMatch(/color:\s*var\(--fg-dim\)/);
+    expect(d).toMatch(/border-color:\s*var\(--grid\)/);
+    expect(d).toMatch(/cursor:\s*default/);
+    expect(css.indexOf('.btn:disabled')).toBeGreaterThan(css.indexOf('.btn:hover')); // the same weight: the later rule wins, so a hover does not light a disabled button
+  });
+});
+
 describe('narrow chat column', () => {
   it('the picker\'s selects cut a long selected text with an ellipsis and never grow past the column', () => {
     const d = declarations('.picker-select');

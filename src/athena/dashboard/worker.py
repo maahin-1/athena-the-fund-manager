@@ -12,20 +12,53 @@ one JSON request per line on stdin with one JSON line on stdout.
           {"id": 1, "ok": false, "error": "..."}   (only the project's own messages; any other failure says "the analysis failed (ClassName)")
 
 `relatives` lists related instruments for a typed ticker (the dashboard does this for a typed box and not for a chosen row). Anything the
-libraries print goes to stderr, so stdout carries only protocol lines. The terminal starts this on the first analysis or backtest and keeps it."""
+libraries print goes to stderr, so stdout carries only protocol lines. The terminal starts this on the first analysis or backtest and keeps it.
+Because it is kept, a `view` first looks at the files that say which models may be asked, and builds the models again when one has changed."""
 from __future__ import annotations
 
 import dataclasses
 import json
 import sys
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Sequence
+from pathlib import Path
 from typing import Any, TextIO
 
 from athena.contracts import AthenaError
+from athena.llm.acks import ACKS_PATH
+from athena.llm.store import CHECKS_PATH, KEYS_PATH, SETTINGS_PATH
 
 MAX_QUERY = 60
 MAX_DEADLINE_SECONDS = 3600
+MODEL_FILES: tuple[Path, ...] = (SETTINGS_PATH, KEYS_PATH, CHECKS_PATH, ACKS_PATH)  # settings and picks, keys, agent checks, acknowledgements
+
+
+class ModelWatch:
+    """Notices that a model file was written, made or removed since the models were last built. Only the file's times and size are
+    looked at, never its content."""
+
+    def __init__(self, paths: Sequence[Path]):
+        """Take note of the files as they are now; call this before the models are built."""
+        self._paths = tuple(paths)
+        self._seen = self._now()
+
+    def _now(self) -> tuple[tuple[int, int, int] | None, ...]:
+        seen: list[tuple[int, int, int] | None] = []
+        for path in self._paths:
+            try:
+                found = path.stat()
+            except OSError:
+                seen.append(None)
+            else:
+                seen.append((found.st_mtime_ns, found.st_size, found.st_ino))
+        return tuple(seen)
+
+    def refresh(self, reload: Callable[[], None]) -> None:
+        """Call `reload` when a file has changed. When it raises, the change is still pending and the next call tries again."""
+        now = self._now()
+        if now != self._seen:
+            reload()
+            self._seen = now
 
 
 def _saved_lookup() -> Any:
@@ -61,7 +94,7 @@ def _failures(report: Any) -> list[dict[str, str]]:
     return rows + [{"symbol": name, "error": "not run, the time limit came first"} for name in report.not_run]
 
 
-def handle(service: Any, request: dict[str, Any]) -> dict[str, Any]:
+def handle(service: Any, request: dict[str, Any], watch: ModelWatch | None = None) -> dict[str, Any]:
     """The reply to one request. Never raises: a failure is a reply with `ok` false and the exception's class and message."""
     reply: dict[str, Any] = {"id": request.get("id")}
     try:
@@ -70,6 +103,8 @@ def handle(service: Any, request: dict[str, Any]) -> dict[str, Any]:
             query = str(request.get("query", "")).strip()
             if not query or len(query) > MAX_QUERY:
                 raise ValueError(f"the query must be 1 to {MAX_QUERY} characters")
+            if watch is not None:  # a view asks models; a backtest does not, and is not held up by them
+                watch.refresh(service.reload_models)
             view = service.view(query, None, bool(request.get("relatives")))
             reply.update(ok=True, result=dataclasses.asdict(view))
         elif op == "backtest":
@@ -92,7 +127,7 @@ def handle(service: Any, request: dict[str, Any]) -> dict[str, Any]:
     return reply
 
 
-def serve(service: Any, lines: Iterable[str], out: TextIO) -> None:
+def serve(service: Any, lines: Iterable[str], out: TextIO, watch: ModelWatch | None = None) -> None:
     """Answer each line of `lines` in order, writing replies to `out`. A line that is not a JSON object is answered with an error."""
     for line in lines:
         text = line.strip()
@@ -102,7 +137,7 @@ def serve(service: Any, lines: Iterable[str], out: TextIO) -> None:
             request = json.loads(text)
             if not isinstance(request, dict):
                 raise ValueError("a request is a JSON object")
-            reply = handle(service, request)
+            reply = handle(service, request, watch)
         except ValueError as exc:
             reply = {"id": None, "ok": False, "error": f"ValueError: {exc}"}
         out.write(json.dumps(reply, default=str) + "\n")
@@ -114,10 +149,11 @@ def main() -> int:
     sys.stdout = sys.stderr  # nothing a library prints may reach the protocol
     from athena.dashboard.service import live_service
 
+    watch = ModelWatch(MODEL_FILES)  # before the service is built, so that a change made meanwhile is seen
     service = live_service()
     protocol.write(json.dumps({"ready": True}) + "\n")
     protocol.flush()
-    serve(service, sys.stdin, protocol)
+    serve(service, sys.stdin, protocol, watch)
     return 0
 
 

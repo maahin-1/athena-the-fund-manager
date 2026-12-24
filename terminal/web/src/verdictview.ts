@@ -1,4 +1,4 @@
-import { modelsUsedText, type ModelUsed } from './modelsused';
+import { containedNotes, modelsUsedText, type ModelUsed } from './modelsused';
 import { el } from './panels/base';
 import type { Council, DebateSide, VerdictFacts } from './verdictdata';
 
@@ -31,6 +31,7 @@ export function modelsUsedLine(rows: ModelUsed[]): HTMLElement | null {
     if (n > 0) line.append(' · ');
     line.append(el('span', p.warn ? 'models-warn' : 'models-ok', p.text));
   });
+  for (const note of containedNotes(rows)) line.append(' ', el('span', 'models-contained', note));
   return line;
 }
 

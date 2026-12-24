@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readPicker } from '../src/modelpicker';
 import { SettingsView } from '../src/panels/settingsview';
-import { brokerDataRecipients, BROKER_TOOLS_NOTICE, canEnableAgent, FREE_MODELS_NOTICE, NO_PRIVATE_ROUTE, readCheck, readStatus, SUBSCRIPTION_WARNING, settingsBody } from '../src/settings';
+import { brokerDataRecipients, BROKER_TOOLS_NOTICE, canEnableAgent, formOf, FREE_MODELS_NOTICE, NO_PRIVATE_ROUTE, readCheck,readStatus, SUBSCRIPTION_WARNING, settingsBody } from '../src/settings';
 
 const respond = (status: number, body: unknown): Response => new Response(status === 204 ? null : JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 const agent = (over: Record<string, unknown> = {}) => ({ name: 'claude-code', found: true, supported: true, reason: '', enabled: false, chosen: false, check: 'not checked', ...over });
@@ -86,6 +86,14 @@ describe('the settings data', () => {
     expect('acknowledged' in settingsBody({ ...form, enabled: { 'claude-code': true }, acknowledged: false }, names)).toBe(false);
   });
 
+  it('a form holds no contained switch until one is changed, and never a contained agent as the chosen one', () => {
+    const s = readStatus(status({ agents: [agent({ enabled: true }), agent({ name: 'codex', enabled: true, chosen: true }), agent({ name: 'gemini-cli', enabled: true })] }))!;
+    const form = formOf(s, false);
+    expect(form.enabled).toEqual({ openrouter: true, nvidia: true, openai: false, 'claude-code': true }); // the server reads `enable=codex` as a new switch-on
+    expect(form.agent).toBeNull();
+    expect(formOf(readStatus(status({ agents: [agent({ enabled: true, chosen: true })] }))!, false).agent).toBe('claude-code');
+  });
+
   it('readCheck reads a passed and a failed check', () => {
     expect(readCheck({ state: 'done', agent: 'claude-code', result: { ok: true, data: { agent: 'claude-code', version: '2.1', reason: 'passed' } } })).toMatchObject({ passed: true, line: 'passed (2.1): passed' });
     expect(readCheck({ state: 'failed', agent: 'codex', result: { ok: false, error: 'took too long' } })?.line).toBe('failed: took too long');
@@ -100,6 +108,11 @@ describe('the settings data', () => {
     expect(brokerDataRecipients(keyed)).toEqual(['openai']);
     expect(brokerDataRecipients(keyed, true)).toEqual(['nvidia', 'openai']);
     expect(brokerDataRecipients(readStatus(status())!)).toEqual([]);
+  });
+
+  it('never lists a contained coding agent among the recipients, even one a hand edit switched on and chose', () => {
+    const s = readStatus(status({ providers: [{ name: 'openai', key: 'set', enabled: true }], agents: [agent({ name: 'codex', enabled: true, chosen: true }), agent({ name: 'gemini-cli', enabled: true, chosen: true })] }))!;
+    expect(brokerDataRecipients(s, true)).toEqual(['openai']);
   });
 
   describe('custom routes among the broker data recipients (spec 3.6)', () => {
@@ -246,6 +259,16 @@ describe('the settings area', () => {
     const bare = status();
     delete (bare as Record<string, unknown>).order_saved;
     expect(readStatus(bare)!.orderSaved).toBe(false);
+  });
+
+  it('an unrelated save resends no contained switch, so it is not refused after a lost or outdated acknowledgement', async () => {
+    model = status({ agents: [agent(), agent({ name: 'codex', enabled: true, chosen: true }), agent({ name: 'gemini-cli', enabled: true })] });
+    await open();
+    q<HTMLInputElement>('.set-judge-on input').click();
+    await settle();
+    const body = saves()[0]!.body!;
+    expect(Object.keys(body.enabled as object).sort()).toEqual(['claude-code', 'nvidia', 'openai', 'openrouter']);
+    expect(body.agent).toBeNull();
   });
 
   it('the judge box and its note, and server text is drawn as text', async () => {

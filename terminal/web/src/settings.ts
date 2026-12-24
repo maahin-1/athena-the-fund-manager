@@ -12,6 +12,9 @@ export const NO_PRIVATE_ROUTE = 'With free models left out, no model is set up t
 export const CHECK_NOTICE = "Check sends one prompt to this coding agent, on your own subscription or account, and uses some of its allowance.";
 export const JUDGE_LABEL = 'Ask a judge from another model family than the analysts, when one is set up';
 
+/** The coding agents whose own tools cannot be switched off (`models::CONTAINED_AGENTS` in Rust). Broker data is never sent to one. */
+export const CONTAINED_AGENTS: readonly string[] = ['codex', 'gemini-cli'];
+
 export interface ProviderRow {
   name: string;
   key: 'set' | 'not set';
@@ -83,12 +86,12 @@ export function canEnableAgent(a: AgentRow): { ok: boolean; why: string } {
   return { ok: true, why: '' };
 }
 
-/** The model providers that would receive broker data if broker tools were on: each provider with a key that is switched on, and the coding agent that is switched on and chosen. Unless free models are allowed, OpenRouter
+/** The model providers that would receive broker data if broker tools were on: each provider with a key that is switched on, and the coding agent that is switched on and chosen (never a contained one). Unless free models are allowed, OpenRouter
  * (its models for the chat are the free ones) and NVIDIA (its catalogue is a free tier) are left out. A custom connection is named by its label when it is the chat pick and
  * the server marks it as on this computer (`privateOk`); a remote one is left out of broker data chat by the server, so it is not named (spec 3.6). */
 export function brokerDataRecipients(s: ModelsStatus, allowFree = false, picker: PickerView | null = null): string[] {
   const keyed = s.providers.filter((p) => p.key === 'set' && p.enabled && (allowFree || !FREE_TIER_PROVIDERS.includes(p.name))).map((p) => p.name);
-  const agents = s.agents.filter((a) => a.enabled && a.chosen).map((a) => a.name);
+  const agents = s.agents.filter((a) => a.enabled && a.chosen && !CONTAINED_AGENTS.includes(a.name)).map((a) => a.name);
   const pick = picker?.picks.chat ?? null;
   const route = pick && pick.route.startsWith('custom:') ? picker?.routes.find((r) => r.route === pick.route) : undefined;
   const custom = route && route.kind === 'custom' && route.usable && route.privateOk ? [route.label] : [];
@@ -103,12 +106,14 @@ export interface SettingsForm {
   acknowledged: boolean; // the warning's box
 }
 
-/** The form the status describes, to change one thing in and save. With no saved order it holds none (an empty list), so the router's built-in order stays in force until a person moves a provider. */
+/** The form the status describes, to change one thing in and save. With no saved order it holds none (an empty list), so the router's built-in order stays in force until a person moves a provider.
+ * It holds no contained agent's switch: the server reads `enable=codex` as a new switch-on and refuses it without a current acknowledgement, so only a switch the person changes is added. A contained agent is never `agent`. */
 export function formOf(s: ModelsStatus, acknowledged: boolean): SettingsForm {
   const enabled: Record<string, boolean> = {};
+  const agents = s.agents.filter((a) => !CONTAINED_AGENTS.includes(a.name));
   for (const p of s.providers) enabled[p.name] = p.enabled;
-  for (const a of s.agents) enabled[a.name] = a.enabled;
-  return { enabled, order: s.orderSaved ? [...s.order] : [], agent: s.agents.find((a) => a.chosen)?.name ?? null, judgeOtherFamily: s.judgeOtherFamily, acknowledged };
+  for (const a of agents) enabled[a.name] = a.enabled;
+  return { enabled, order: s.orderSaved ? [...s.order] : [], agent: agents.find((a) => a.chosen)?.name ?? null, judgeOtherFamily: s.judgeOtherFamily, acknowledged };
 }
 
 /** The body of `PUT /api/models/settings`. `acknowledged` is in it only when a coding agent is switched on and the box is ticked. */

@@ -5,6 +5,9 @@ from __future__ import annotations
 import json
 import logging
 import socket
+import time
+from dataclasses import replace
+from datetime import datetime
 
 import pytest
 import requests
@@ -12,7 +15,8 @@ import requests
 from athena import connections, terminal_models
 from athena.agent import tools
 from athena.fallback import HealthRegistry
-from athena.llm import custom, store
+from athena.llm import acks, catalogue, custom, models_lists, router, store
+from athena.llm.agent_client import RunResult, profile_digest
 from athena.llm.store import ModelSettings, Pick
 
 KEY = "sk-custom-1234567890abcdef"
@@ -36,9 +40,10 @@ def world(tmp_path, monkeypatch):
     """Every path in a temporary folder; no provider key and no coding agent. Returns the paths."""
     paths = {
         "models": tmp_path / "models.json", "keys": tmp_path / "keys.json", "checks": tmp_path / "checks.json",
-        "health": tmp_path / "llm_health.json",
+        "health": tmp_path / "llm_health.json", "acks": tmp_path / "agent_acks.json", "lists": tmp_path / "model_lists.json",
     }
-    for name, attribute in (("models", "MODELS_PATH"), ("keys", "KEYS_PATH"), ("checks", "CHECKS_PATH"), ("health", "HEALTH_PATH")):
+    for name, attribute in (("models", "MODELS_PATH"), ("keys", "KEYS_PATH"), ("checks", "CHECKS_PATH"), ("health", "HEALTH_PATH"),
+                            ("lists", "LISTS_PATH")):
         monkeypatch.setattr(terminal_models, attribute, paths[name])
     monkeypatch.setattr(tools, "KEYS_PATH", paths["keys"])
     monkeypatch.setattr(connections, "KEYS_PATH", paths["keys"])
@@ -47,6 +52,7 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setattr(connections, "CHAT_SETTINGS_PATH", tmp_path / "chat_settings.json")
     monkeypatch.setattr(connections, "ENV_FILE", tmp_path / "absent.cfg")
     monkeypatch.setattr(connections, "ENVIRON", {})
+    monkeypatch.setattr(connections, "ACKS_PATH", tmp_path / "agent_acks.json")
     monkeypatch.setattr(connections, "find_agent", lambda name, path=None: None)
     monkeypatch.setattr(connections, "check_passed", lambda name, exe, path=None, runner=None: False)
     monkeypatch.setattr(terminal_models, "ENV_FILE", tmp_path / "absent.cfg")
@@ -114,7 +120,7 @@ def test_picker_disabled_when_nothing_connected(world, capsys):
     assert all(row["usable"] is False and row["models"] == [] for row in data["routes"])
     assert data["picks"] == {"specialist": None, "judge": None, "chat": None}
     unusable = {row["route"]: row for row in data["routes"]}
-    assert unusable["codex"]["state"] == "not_supported" and unusable["codex"]["reason"]
+    assert unusable["codex"]["state"] == "not_detected" and unusable["codex"]["reason"] == "its command was not found on this computer"
     assert unusable["openai"]["state"] == "needs_key" and unusable["openai"]["reason"]
 
 
@@ -185,6 +191,210 @@ def test_picker_makes_no_network_call(world, capsys):
     assert run(capsys, terminal_models.models_picker)[0]["ok"] is True  # the autouse guard fails the test on any call
 
 
+# ---- detected model lists (more-agents design 9.6) ------------------------------------------------------------------------------------
+
+HOUR = 3600.0
+LIST_KEYS = {"source", "at", "stale", "error", "shown", "total"}
+NOTHING_LISTED = {"source": "built-in", "at": None, "stale": False, "error": None, "shown": 0, "total": 0}
+
+
+def cache(world, route, ids, *, age=0.0, source="detected", error=None, scope="", total=None):
+    """Write the cached list of ``route``, ``age`` seconds old. An id written ``(id, "other")`` is in the other group."""
+    models = [{"id": i[0], "group": i[1]} if isinstance(i, tuple) else {"id": i, "group": "chat"} for i in ids]
+    record = {"at": models_lists.now_iso(time.time() - age), "source": source, "scope": scope, "error": error, "models": models}
+    if total is not None:
+        record["total"] = total
+    models_lists.save_list(route, record, world["lists"])
+    return record
+
+
+def routes(capsys):
+    return {row["route"]: row for row in run(capsys, terminal_models.models_picker)[0]["data"]["routes"]}
+
+
+def connected_agent(world, monkeypatch, name):
+    install(monkeypatch, name, True)
+    if name in acks.ACK_VERSIONS:
+        acks.record_ack(name, acks.ACK_VERSIONS[name], world["acks"])
+    store.save_settings(ModelSettings({name: True}, (), name if name == "claude-code" else None, False), world["models"])
+
+
+def test_picker_uses_detected_list_and_marks_source(world, capsys):
+    connect(world, openai=OPENAI_KEY, openrouter=OPENROUTER_KEY)
+    record = cache(world, "openai", ["gpt-5.4", "gpt-9-new", ("text-embedding-3-small", "other")])
+    cache(world, "nvidia", ["openai/gpt-oss-20b"])  # no key: nothing of this list is shown
+    rows = routes(capsys)
+    openai = rows["openai"]
+    assert [m["model"] for m in openai["models"]] == ["gpt-5.4", "gpt-9-new", "text-embedding-3-small"]
+    assert [m["label"] for m in openai["models"]] == ["GPT-5.4", "gpt-9-new", "text-embedding-3-small"]
+    assert [m["group"] for m in openai["models"]] == ["chat", "chat", "other"]
+    assert {m["source"] for m in openai["models"]} == {"detected"}
+    assert openai["models"][1]["family"] == "openai" and openai["models"][1]["cost"] == "unknown"
+    assert openai["list"] == {"source": "detected", "at": record["at"], "stale": False, "error": None, "shown": 3, "total": 3}
+    openrouter = rows["openrouter"]  # nothing cached yet: the built-in list, and stale so a refresh is asked for
+    assert [m["model"] for m in openrouter["models"]] == [e.model for e in catalogue.entries_for("openrouter")]
+    assert {(m["source"], m["group"]) for m in openrouter["models"]} == {("built-in", "chat")}
+    assert openrouter["list"]["source"] == "built-in" and openrouter["list"]["stale"] is True and openrouter["list"]["at"] is None
+    assert rows["nvidia"]["models"] == [] and rows["nvidia"]["list"] == NOTHING_LISTED
+    assert all(set(row["list"]) == LIST_KEYS for row in rows.values())
+
+
+def test_picker_stale_flag_after_24h(world, capsys):
+    connect(world, openai=OPENAI_KEY, nvidia="nvapi-1234567890abcdef")
+    cache(world, "openai", ["gpt-5.4"], age=25 * HOUR)
+    cache(world, "nvidia", ["openai/gpt-oss-20b"], age=23 * HOUR)
+    rows = routes(capsys)
+    assert rows["openai"]["list"]["stale"] is True and rows["openai"]["list"]["source"] == "detected"
+    assert rows["nvidia"]["list"]["stale"] is False
+
+
+def test_a_failed_refresh_keeps_the_old_models_and_says_so(world, capsys):
+    connect(world, openai=OPENAI_KEY)
+    cache(world, "openai", ["gpt-9-new"], age=48 * HOUR)
+    failed = cache(world, "openai", [], source="failed", error="timed out")
+    row = routes(capsys)["openai"]
+    assert [m["model"] for m in row["models"]] == ["gpt-9-new"]
+    assert row["list"] == {"source": "detected", "at": failed["at"], "stale": False, "error": "timed out", "shown": 1, "total": 1}
+
+
+def test_a_capped_list_carries_its_total(world, capsys):
+    connect(world, openrouter=OPENROUTER_KEY)
+    cache(world, "openrouter", [f"vendor/m{n}" for n in range(models_lists.LIST_IDS_MAX)], total=612)
+    block = routes(capsys)["openrouter"]["list"]
+    assert (block["shown"], block["total"]) == (500, 612)
+
+
+def test_an_other_api_with_no_list_shows_the_typed_ids(world, capsys):
+    save_custom(capsys, models=("llama3.1:8b", "qwen2.5:14b"))
+    save_custom(capsys, "remote", "https://api.example.com/v1", ("some-model",), "Remote")
+    failed = cache(world, "custom:remote", [], source="failed", error="could not be reached",
+                   scope=models_lists.scope_of("https://api.example.com/v1"))
+    rows = routes(capsys)
+    local, remote = rows["custom:ollama"], rows["custom:remote"]
+    assert [(m["model"], m["label"], m["cost"], m["source"], m["group"]) for m in local["models"]] == [
+        ("llama3.1:8b", "llama3.1:8b", "local", "built-in", "chat"), ("qwen2.5:14b", "qwen2.5:14b", "local", "built-in", "chat")]
+    assert local["list"] == {"source": "built-in", "at": None, "stale": True, "error": None, "shown": 2, "total": 2}
+    assert [(m["model"], m["cost"], m["source"]) for m in remote["models"]] == [("some-model", "unknown", "built-in")]
+    assert remote["list"] == {"source": "built-in", "at": failed["at"], "stale": False, "error": "could not be reached",
+                              "shown": 1, "total": 1}
+
+
+def test_an_other_api_with_a_list_shows_it_at_that_apis_cost(world, capsys):
+    save_custom(capsys)
+    cache(world, "custom:ollama", ["llama3.1:8b", "mistral:7b", "vendor/model:free"],
+          scope=models_lists.scope_of("http://127.0.0.1:11434/v1"))
+    row = routes(capsys)["custom:ollama"]
+    assert [m["model"] for m in row["models"]] == ["llama3.1:8b", "mistral:7b", "vendor/model:free"]
+    assert {(m["cost"], m["source"]) for m in row["models"]} == {("local", "detected")}
+    assert (row["list"]["source"], row["list"]["shown"], row["list"]["total"]) == ("detected", 3, 3)
+
+
+def test_a_list_from_an_other_apis_old_address_is_ignored(world, capsys):
+    save_custom(capsys)
+    cache(world, "custom:ollama", ["old-model"], scope=models_lists.scope_of("http://127.0.0.1:9999/v1"))
+    row = routes(capsys)["custom:ollama"]
+    assert [m["model"] for m in row["models"]] == ["llama3.1:8b"]
+    assert row["list"]["source"] == "built-in" and row["list"]["stale"] is True
+
+
+@pytest.mark.parametrize("source", ["detected", "bundled"])
+def test_a_codex_list_keeps_the_default_entry_uncounted(world, capsys, monkeypatch, source):
+    connected_agent(world, monkeypatch, "codex")
+    record = cache(world, "codex", ["gpt-6.2-sol", "gpt-9-codex"], source=source)
+    row = routes(capsys)["codex"]
+    assert [(m["model"], m["source"]) for m in row["models"]] == [("default", "built-in"), ("gpt-6.2-sol", source), ("gpt-9-codex", source)]
+    assert {m["cost"] for m in row["models"]} == {"subscription"}
+    assert row["list"] == {"source": source, "at": record["at"], "stale": False, "error": None, "shown": 2, "total": 2}
+
+
+def test_an_agent_that_cannot_list_its_models_is_never_stale(world, capsys, monkeypatch):
+    connected_agent(world, monkeypatch, "claude-code")
+    row = routes(capsys)["claude-code"]
+    count = len(catalogue.entries_for("claude-code"))
+    assert row["list"] == {"source": "built-in", "at": None, "stale": False, "error": None, "shown": count, "total": count}
+
+
+def pick_issue(capsys, role="chat"):
+    return run(capsys, terminal_models.models_picker)[0]["data"]["picks"][role]["issue"]
+
+
+def test_picker_flags_pick_missing_from_fresh_list(world, capsys):
+    connect(world, openai=OPENAI_KEY)
+    store.save_settings(ModelSettings({}, (), None, False, picks={"chat": Pick("openai", "gpt-5.4-mini", True)}), world["models"])
+    record = cache(world, "openai", ["gpt-5.4"], age=HOUR)
+    checked = datetime.fromisoformat(record["at"]).astimezone().strftime("%H:%M")
+    wanted = f"OpenAI no longer lists gpt-5.4-mini (checked {checked}). Pick another model, or keep it if you know it still works."
+    data = run(capsys, terminal_models.models_picker)[0]["data"]
+    assert data["picks"]["chat"]["issue"] == wanted and data["picks"]["chat"]["model"] == "gpt-5.4-mini"  # never dropped
+    saved = run(capsys, terminal_models.picks_save, *words(chat=("openai", "gpt-5.4-mini")))[0]
+    assert saved["ok"] is True and saved["data"]["picks"]["chat"]["issue"] == wanted
+    cache(world, "openai", ["gpt-5.4", "gpt-5.4-mini"])
+    assert pick_issue(capsys) is None
+
+
+@pytest.mark.parametrize("case", ["stale", "failed", "capped", "none"])
+def test_a_pick_is_not_flagged_without_a_fresh_whole_list(world, capsys, case):
+    connect(world, openai=OPENAI_KEY)
+    store.save_settings(ModelSettings({}, (), None, False, picks={"chat": Pick("openai", "gpt-5.4-mini", True)}), world["models"])
+    if case == "stale":
+        cache(world, "openai", ["gpt-5.4"], age=25 * HOUR)
+    elif case == "failed":
+        cache(world, "openai", ["gpt-5.4"])
+        cache(world, "openai", [], source="failed", error="timed out")
+    elif case == "capped":
+        cache(world, "openai", [f"gpt-{n}" for n in range(models_lists.LIST_IDS_MAX)], total=612)
+    assert pick_issue(capsys) is None
+
+
+def test_a_codex_default_pick_and_a_bundled_list_are_not_flagged(world, capsys, monkeypatch):
+    connected_agent(world, monkeypatch, "codex")
+    settings = store.load_settings(world["models"])
+    store.save_settings(replace(settings, picks={"chat": Pick("codex", "default", True), "judge": Pick("codex", "gpt-5.5", True)}),
+                        world["models"])
+    cache(world, "codex", ["gpt-6.2-sol"])
+    data = run(capsys, terminal_models.models_picker)[0]["data"]
+    assert data["picks"]["chat"]["issue"] is None
+    assert data["picks"]["judge"]["issue"].startswith("Codex no longer lists gpt-5.5 (checked ")
+    cache(world, "codex", ["gpt-6.2-sol"], source="bundled")  # the offline list says nothing about what is offered now
+    assert pick_issue(capsys, "judge") is None
+
+
+def test_a_refused_model_is_reported_before_a_missing_one(world, capsys):
+    connect(world, openai=OPENAI_KEY)
+    store.save_settings(ModelSettings({}, (), None, False, picks={"chat": Pick("openai", "gpt-5.4-mini", True)}), world["models"])
+    cache(world, "openai", ["gpt-5.4"])
+    HealthRegistry(world["health"]).mark_degraded("openai:gpt-5.4-mini", "HTTP 404")
+    assert pick_issue(capsys).startswith("OpenAI refused gpt-5.4-mini")
+
+
+def test_picker_view_never_fetches(world, capsys, monkeypatch):
+    def unfaked(*args, **kwargs):
+        pytest.fail("the view reached for a list")
+
+    for seam in ("GET", "RUNNER", "RESOLVER", "find_agent", "refresh"):
+        monkeypatch.setattr(models_lists, seam, unfaked)
+    connect(world, openai=OPENAI_KEY, openrouter=OPENROUTER_KEY)
+    save_custom(capsys)
+    connected_agent_settings = store.load_settings(world["models"])
+    store.save_settings(replace(connected_agent_settings, enabled={"codex": True}), world["models"])
+    install(monkeypatch, "codex", True)
+    acks.record_ack("codex", acks.ACK_VERSIONS["codex"], world["acks"])
+    cache(world, "openai", ["gpt-5.4"], age=48 * HOUR)  # stale: still only read
+    before = world["lists"].read_bytes()
+    assert run(capsys, terminal_models.models_picker)[0]["ok"] is True
+    assert world["lists"].read_bytes() == before
+
+
+def test_the_view_reads_the_cache_once(world, capsys, monkeypatch):
+    connect(world, openai=OPENAI_KEY)
+    save_custom(capsys)
+    read = []
+    real = models_lists.load_lists
+    monkeypatch.setattr(models_lists, "load_lists", lambda path: read.append(path) or real(path))
+    assert run(capsys, terminal_models.models_picker)[0]["ok"] is True
+    assert read == [world["lists"]]
+
+
 # ---- picks -----------------------------------------------------------------------------------------------------------------------------
 
 def test_picks_save_round_trip(world, capsys):
@@ -245,10 +455,41 @@ def test_picks_save_refuses_unknown_role_route_and_bad_id(world, capsys, case):
     assert not world["models"].exists()
 
 
+def install(monkeypatch, name, checked):
+    """The contained agent ``name`` is found (at a fake path) and, when ``checked``, has passed its check. Nothing is started."""
+    path = f"C:/bin/{name}.exe"
+    for module in (connections, router):
+        monkeypatch.setattr(module, "find_agent", lambda wanted, path_=None, _path=path: _path if wanted == name else None)
+    monkeypatch.setattr(connections, "check_passed", lambda wanted, exe, p=None, runner=None: checked and wanted == name)
+    monkeypatch.setattr(connections, "AGENT_RUNNER", lambda argv, stdin, cwd, env, timeout: RunResult(0, b"1.0.0\n", False))
+
+
 @pytest.mark.parametrize("route", ["codex", "gemini-cli"])
-def test_picks_save_refuses_agents_that_are_not_supported(world, capsys, route):
+@pytest.mark.parametrize("acked,checked,enabled,state", [
+    (False, True, True, "needs_ack"), (True, False, True, "needs_check"), (True, True, False, "ready"), (True, True, True, "connected"),
+])
+def test_contained_route_usable_only_when_connected(world, capsys, monkeypatch, route, acked, checked, enabled, state):
+    install(monkeypatch, route, checked)
+    if acked:
+        acks.record_ack(route, acks.ACK_VERSIONS[route], world["acks"])
+    store.save_settings(ModelSettings({route: enabled}, (), None, False), world["models"])
+    before = world["models"].read_bytes()
+    row = next(r for r in run(capsys, terminal_models.models_picker)[0]["data"]["routes"] if r["route"] == route)
+    assert row["state"] == state and row["usable"] is (state == "connected") and bool(row["models"]) is (state == "connected")
     reply, _ = run(capsys, terminal_models.picks_save, *words(specialist=(route, "default")))
-    assert reply["ok"] is False and "not supported" in reply["error"] and "default" not in reply["error"]
+    if state == "connected":
+        assert reply["ok"] is True and row["reason"] == ""
+        assert store.load_settings(world["models"]).picks == {"specialist": Pick(route, "default", True)}
+    else:
+        assert reply["ok"] is False and f"{connections.AGENT_LABELS[route]} is not connected: {row['reason']}." in reply["error"]
+        assert row["reason"] and "chosen" not in row["reason"] and "default" not in reply["error"]
+        assert world["models"].read_bytes() == before
+
+
+@pytest.mark.parametrize("route", ["codex", "gemini-cli"])
+def test_picks_save_refuses_a_contained_agent_that_is_not_installed(world, capsys, route):
+    reply, _ = run(capsys, terminal_models.picks_save, *words(specialist=(route, "default")))
+    assert reply["ok"] is False and "is not connected: its command was not found" in reply["error"]
     assert not world["models"].exists()
 
 
@@ -593,3 +834,54 @@ def test_delete_with_an_unreadable_key_store_changes_nothing(world, capsys, monk
     reply, written = run(capsys, terminal_models.custom_delete, "id=ollama")
     assert reply["ok"] is False and reply.get("fault") == "store" and KEY not in written
     assert world["models"].read_bytes() == before
+
+
+# ---- what the view and a save start: no sign-in question, a short --version for a checked agent only ------------------------------------
+
+
+def recording(monkeypatch):
+    """Every coding agent is found; each start is recorded and answers 1.0.0."""
+    for module in (connections, router):
+        monkeypatch.setattr(module, "find_agent", lambda name, path=None: f"C:/bin/{name}.exe")
+    started = []
+
+    def runner(argv, stdin, cwd, env, timeout):
+        started.append((list(argv), timeout))
+        return RunResult(0, b"1.0.0\n", False)
+
+    monkeypatch.setattr(connections, "AGENT_RUNNER", runner)
+    return started
+
+
+def test_the_view_and_a_save_start_nothing_for_an_unchecked_agent(world, capsys, monkeypatch):
+    connect(world, openai=OPENAI_KEY)
+    started = recording(monkeypatch)
+    for name in acks.ACK_VERSIONS:
+        acks.record_ack(name, acks.ACK_VERSIONS[name], world["acks"])
+    assert run(capsys, terminal_models.models_picker)[0]["ok"] is True
+    assert run(capsys, terminal_models.picks_save, *words(chat=("openai", "gpt-5.4")))[0]["ok"] is True
+    assert started == []  # no login status, and no --version without a check on record
+
+
+def test_the_view_and_a_save_ask_a_checked_agent_its_version_once(world, capsys, monkeypatch):
+    started = recording(monkeypatch)
+    monkeypatch.setattr(connections, "check_passed", store.check_passed)
+    store.record_check("codex", "C:/bin/codex.exe", "1.0.0", world["checks"], profile=profile_digest("codex"))
+    acks.record_ack("codex", acks.ACK_VERSIONS["codex"], world["acks"])
+    store.save_settings(ModelSettings({"codex": True}, (), None, False), world["models"])
+    rows = routes(capsys)
+    assert rows["codex"]["state"] == "connected"
+    assert run(capsys, terminal_models.picks_save, *words(specialist=("codex", "default")))[0]["ok"] is True
+    assert [argv[-1] for argv, _ in started] == ["--version"]
+    assert started[0][1] <= 4.0
+
+
+def test_an_other_api_keeps_the_typed_ids_beside_its_detected_list(world, capsys):
+    save_custom(capsys, models=("llama3.1:8b", "qwen2.5:14b"))
+    assert routes(capsys)["custom:ollama"]["typed_ids"] == ["llama3.1:8b", "qwen2.5:14b"]
+    cache(world, "custom:ollama", ["mistral:7b"], scope=models_lists.scope_of("http://127.0.0.1:11434/v1"))
+    rows = routes(capsys)
+    row = rows["custom:ollama"]
+    assert [m["model"] for m in row["models"]] == ["mistral:7b"]
+    assert row["typed_ids"] == ["llama3.1:8b", "qwen2.5:14b"]  # what the person typed, for the Edit form
+    assert all("typed_ids" not in other for other in rows.values() if other["kind"] != "custom")

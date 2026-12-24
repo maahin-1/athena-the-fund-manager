@@ -45,6 +45,7 @@ export class ChatPanel extends Panel {
   private mounted: View | null = null; // which of the side views is built
   private next: ModelBadge | null = null; // the model the next turn would ask, from /api/connections
   private nextRead: NextRead = 'pending';
+  private nextNote: string | null = null; // why the next turn has no model although one is set up
   private answered: { route: 'model' | 'fast'; model: ModelBadge | null } | null = null; // how the last answer was made
   private timer: ReturnType<typeof setTimeout> | null = null;
   private pollFailures = 0; // polls of the running turn that failed or could not be read, in a row
@@ -195,13 +196,14 @@ export class ChatPanel extends Panel {
     }
     if (this.disposed) return;
     if (data) read = 'ok';
-    this.takeNext(data?.chatModel ?? null, read);
+    this.takeNext(data?.chatModel ?? null, data?.chatNote ?? null, read);
   }
 
   /** A newer word on the next model. When it is another model than the one read before, the last answer's badge gives way to it. */
-  private takeNext(model: ModelBadge | null, read: NextRead): void {
+  private takeNext(model: ModelBadge | null, note: string | null, read: NextRead): void {
     if (read === 'ok' && this.nextRead === 'ok' && this.next?.source !== model?.source) this.answered = null;
     this.next = read === 'ok' ? model : this.next;
+    this.nextNote = read === 'ok' ? note : this.nextNote;
     this.nextRead = read === 'ok' || this.nextRead === 'pending' ? read : this.nextRead;
     this.paint();
   }
@@ -334,15 +336,16 @@ export class ChatPanel extends Panel {
   /** What the badge says: the model that answered, else the model the next turn would ask. */
   private badgeLabel(): string {
     if (this.answered) return badgeText(this.answered.model, { route: this.answered.route });
-    if (this.nextRead === 'ok') return badgeText(this.next, { next: true });
+    if (this.nextRead === 'ok') return badgeText(this.next, { next: true, note: this.nextNote });
     return this.nextRead === 'failed' ? 'the model could not be read' : 'reading the model…';
   }
 
   /** The short name in the strip: the model line, or what stands in for one. */
   private lineLabel(): string {
-    if (this.running) return this.nextRead === 'ok' ? this.next?.line ?? 'no model' : ''; // the model that will answer, never how the last answer was made; unknown, the strip says just "working"
+    const none = this.nextNote ?? 'no model';
+    if (this.running) return this.nextRead === 'ok' ? this.next?.line ?? none : ''; // the model that will answer, never how the last answer was made; unknown, the strip says just "working"
     if (this.answered) return this.answered.route === 'fast' ? 'answered directly' : this.answered.model?.line ?? 'no model';
-    if (this.nextRead === 'ok') return this.next?.line ?? 'no model';
+    if (this.nextRead === 'ok') return this.next?.line ?? none;
     return 'model unknown';
   }
 
@@ -409,7 +412,7 @@ export class ChatPanel extends Panel {
       this.settings = new SettingsView({ openConnections: () => this.showView('connections') });
       this.side.append(this.settings.element);
     } else if (want === 'connections') {
-      this.connections = new ConnectionsView({ onData: (data) => this.takeNext(data.chatModel, 'ok') });
+      this.connections = new ConnectionsView({ onData: (data) => this.takeNext(data.chatModel, data.chatNote, 'ok') });
       this.side.append(this.connections.element);
     }
   }

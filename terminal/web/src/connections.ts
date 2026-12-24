@@ -1,14 +1,17 @@
 import { readBadge, type ModelBadge } from './chat';
+import { readTypedIds } from './modelpicker';
 
 /** The Connections view's data and wording, with no DOM. Nothing here holds a key, a token or a broker value: the server says "connected", "set" or "not set", and every reader copies only the fields named
  * here, so a field the server should not have sent (a planted `key` or `token`) goes no further. Everything the server says is untrusted text: the views draw it with `textContent` only. */
 
 export type ProviderState = 'connected' | 'off' | 'needs_key';
-export type AgentState = 'connected' | 'ready' | 'needs_check' | 'not_detected' | 'not_supported';
+export type AgentState = 'connected' | 'ready' | 'needs_check' | 'needs_ack' | 'not_detected' | 'not_supported';
+export type ProbeResult = 'read' | 'blocked' | 'did_not_try' | 'failed';
 export type ConnectWay = 'oauth' | 'key';
 
 const PROVIDER_STATES: readonly string[] = ['connected', 'off', 'needs_key'];
-const AGENT_STATES: readonly string[] = ['connected', 'ready', 'needs_check', 'not_detected', 'not_supported'];
+const AGENT_STATES: readonly string[] = ['connected', 'ready', 'needs_check', 'needs_ack', 'not_detected', 'not_supported'];
+const PROBE_RESULTS: readonly string[] = ['read', 'blocked', 'did_not_try', 'failed'];
 const WAYS: readonly string[] = ['oauth', 'key'];
 
 /** A model the person can use now. */
@@ -43,6 +46,18 @@ export interface AgentConn {
   /** Whether the server can open this agent's own sign-in. The Sign in button is shown only when it says so. */
   canSignIn: boolean;
   models: UsableModel[];
+  /** An agent whose own tools cannot be switched off (Codex, Gemini CLI): it has a warning to accept and is used only where it is picked. */
+  contained: boolean;
+  /** Whether the server holds an acceptance of the warning's present version. */
+  acknowledged: boolean;
+  ackText: string;
+  ackVersion: string;
+  /** Null when the agent cannot say. */
+  signedIn: boolean | null;
+  signInNote: string;
+  /** The last sandbox probe of a checked agent: information only. */
+  probe: { result: ProbeResult; at: string } | null;
+  version: string;
 }
 
 export interface OtherConn {
@@ -54,6 +69,8 @@ export interface OtherConn {
 
 export interface ConnectionsData {
   chatModel: ModelBadge | null;
+  /** Why the chat has no model when one is set up (a fixed line from the server), or null. */
+  chatNote: string | null;
   providers: ProviderConn[];
   agents: AgentConn[];
   others: OtherConn[];
@@ -83,9 +100,25 @@ function readProvider(v: unknown): ProviderConn | null {
   return { name: v.name, label: str(v.label, v.name), state: v.state as ProviderState, connect, keyHint: str(v.key_hint), models: readModels(v.models) };
 }
 
+/** The fields of a contained agent. A row without them reads as none; one with a field of another type is not a row this page knows. */
+function readContained(v: Record<string, unknown>): Pick<AgentConn, 'contained' | 'acknowledged' | 'ackText' | 'ackVersion' | 'signedIn' | 'signInNote' | 'probe' | 'version'> | null {
+  const { contained = false, acknowledged = false, ack_text: ackText = '', ack_version: ackVersion = '', signed_in: signedIn = null, sign_in_note: signInNote = '', probe = null, version = '' } = v;
+  if (typeof contained !== 'boolean' || typeof acknowledged !== 'boolean' || (signedIn !== null && typeof signedIn !== 'boolean')) return null;
+  if (typeof ackText !== 'string' || typeof ackVersion !== 'string' || typeof signInNote !== 'string' || typeof version !== 'string') return null;
+  let seen: AgentConn['probe'] = null;
+  if (probe !== null) {
+    if (!isObject(probe) || typeof probe.result !== 'string' || !PROBE_RESULTS.includes(probe.result) || typeof probe.at !== 'string') return null;
+    seen = { result: probe.result as ProbeResult, at: probe.at };
+  }
+  return { contained, acknowledged, ackText, ackVersion, signedIn, signInNote, probe: seen, version };
+}
+
 function readAgent(v: unknown): AgentConn | null {
   if (!isObject(v) || typeof v.name !== 'string' || !v.name || typeof v.state !== 'string' || !AGENT_STATES.includes(v.state)) return null;
+  const own = readContained(v);
+  if (!own) return null;
   return {
+    ...own,
     name: v.name,
     label: str(v.label, v.name),
     state: v.state as AgentState,
@@ -128,6 +161,7 @@ export function readConnections(body: unknown): ConnectionsData | null {
   }
   return {
     chatModel: readBadge(body.chat_model),
+    chatNote: textOrNull(body.chat_note),
     providers,
     agents,
     others,
@@ -143,6 +177,7 @@ const LABELS: Record<ProviderState | AgentState, string> = {
   needs_key: 'needs a key',
   ready: 'ready to switch on',
   needs_check: 'installed: sign in, then Check',
+  needs_ack: 'read and accept the warning',
   not_detected: 'not detected',
   not_supported: 'not supported',
 };
@@ -218,10 +253,14 @@ export interface CustomConn {
   baseUrl: string;
   models: string[];
   key: 'set' | 'not set';
+  /** How many models the server listed itself, when it did: `models` then does not hold the typed ids. */
+  listed?: number;
+  /** The ids as the person typed them, when the server sent any. */
+  typedIds?: string[];
 }
 
 /** What the Connections view says about other coding tools when the server sent no note of its own. Design section 3.7. */
-export const OTHER_TOOLS_TITLE = 'Other coding tools (Codex, opencode, any command-line tool)';
+export const OTHER_TOOLS_TITLE = 'Other coding tools (opencode, any command-line tool)';
 export const OTHER_TOOLS_NOTE =
   'Not supported: Athena cannot check that such a tool’s own tools (files, shell, network) are switched off. Use that vendor’s API above instead, or use Athena from that tool through MCP (docs/agents.md).';
 
@@ -259,13 +298,26 @@ function readCustomConn(v: unknown): CustomConn | null {
   if (!isObject(v) || v.kind !== 'custom' || typeof v.route !== 'string' || !v.route.startsWith('custom:')) return null;
   const id = v.route.slice('custom:'.length);
   if (!CUSTOM_ID.test(id) || typeof v.base_url !== 'string' || !v.base_url) return null;
+  const typed = readTypedIds(v);
+  if (typed === null) return null;
   const models: string[] = [];
-  for (const m of Array.isArray(v.models) ? v.models : []) if (isObject(m) && typeof m.model === 'string' && m.model) models.push(m.model);
+  let listed = 0;
+  for (const m of Array.isArray(v.models) ? v.models : []) {
+    if (!isObject(m) || typeof m.model !== 'string' || !m.model) continue;
+    if (m.source === 'detected' || m.source === 'bundled') listed++; // the server's own list, which the typed ids are not part of
+    else models.push(m.model);
+  }
   // Only the exact word "set" reads as set; anything else, a key value included, is dropped and reads as "not set".
-  return { id, label: str(v.label, id), baseUrl: v.base_url, models, key: v.key === 'set' ? 'set' : 'not set' };
+  return { id, label: str(v.label, id), baseUrl: v.base_url, models, key: v.key === 'set' ? 'set' : 'not set', ...(listed ? { listed } : {}), ...(typed?.length ? { typedIds: [...typed] } : {}) };
 }
 
-/** The other APIs in what `GET /api/models/picker` answers. Malformed rows are skipped, and no field but the five above is copied. */
+/** Whether an other API in the view carries `typed_ids` of another type: the page then says it cannot read the view, rather than drop the row unsaid. */
+export function typedIdsUnreadable(view: unknown): boolean {
+  if (!isObject(view) || !Array.isArray(view.routes)) return false;
+  return view.routes.some((r) => isObject(r) && r.kind === 'custom' && readTypedIds(r) === null);
+}
+
+/** The other APIs in what `GET /api/models/picker` answers. Malformed rows are skipped, and no field but those of `CustomConn` is copied. */
 export function readCustomConns(view: unknown): CustomConn[] {
   if (!isObject(view) || !Array.isArray(view.routes)) return [];
   const out: CustomConn[] = [];

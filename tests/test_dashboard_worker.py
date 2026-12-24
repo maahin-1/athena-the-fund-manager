@@ -1,13 +1,16 @@
 import io
 import json
+import os
 import time
 from dataclasses import dataclass
 from datetime import date
 
+import pytest
 from dash_fakes import trend_runs
 
 from athena.backtest.request import BacktestReport, SymbolReport, report_json
-from athena.dashboard.worker import MAX_QUERY, handle, serve
+from athena.contracts import AthenaError
+from athena.dashboard.worker import MAX_QUERY, MODEL_FILES, ModelWatch, handle, serve
 
 
 @dataclass(frozen=True)
@@ -44,6 +47,115 @@ def test_a_failure_is_a_reply_and_the_worker_goes_on():
     assert not replies[1]["ok"] and not replies[2]["ok"]
     assert replies[3]["ok"] and replies[3]["result"]["query"] == "INFY"
     assert "unknown operation" in replies[4]["error"]
+
+
+class Reloadable(FakeService):
+    def __init__(self):
+        super().__init__()
+        self.reloads, self.refusal = 0, None
+
+    def reload_models(self):
+        if self.refusal is not None:
+            raise self.refusal
+        self.reloads += 1
+
+
+def watched(tmp_path):
+    files = tuple(tmp_path / name for name in ("models.json", "keys.json", "agent_checks.json", "agent_acks.json"))
+    files[0].write_text("{}", encoding="utf-8")
+    return files, ModelWatch(files)
+
+
+def view(service, watch, request_id=1):
+    return handle(service, {"id": request_id, "op": "view", "query": "TCS"}, watch)
+
+
+def test_the_models_are_not_reloaded_while_no_model_file_changes(tmp_path):
+    service, (_, watch) = Reloadable(), watched(tmp_path)
+    assert view(service, watch)["ok"] and view(service, watch)["ok"]
+    assert service.reloads == 0
+
+
+@pytest.mark.parametrize("which", [0, 1, 2, 3])
+def test_a_change_of_a_model_file_reloads_the_models_once_before_the_next_view(tmp_path, which):
+    service, (files, watch) = Reloadable(), watched(tmp_path)
+    files[which].write_text('{"changed": true}', encoding="utf-8")  # written, or made, after the service was built
+
+    assert view(service, watch)["ok"]
+    assert service.reloads == 1 and len(service.calls) == 1
+    assert view(service, watch)["ok"] and service.reloads == 1
+
+
+def test_a_model_file_that_is_removed_or_only_touched_counts_as_a_change(tmp_path):
+    service, (files, watch) = Reloadable(), watched(tmp_path)
+    stat = files[0].stat()
+    os.utime(files[0], ns=(stat.st_atime_ns, stat.st_mtime_ns + 5_000_000_000))
+    view(service, watch)
+    assert service.reloads == 1
+    files[0].unlink()
+    view(service, watch)
+    assert service.reloads == 2
+
+
+def test_a_reload_that_fails_answers_with_the_reason_and_the_old_models_are_not_used(tmp_path):
+    service, (files, watch) = Reloadable(), watched(tmp_path)
+    service.refusal = AthenaError("Your specialist pick is not usable: Codex is switched off.")
+    files[0].write_text('{"changed": true}', encoding="utf-8")
+
+    first, second = view(service, watch), view(service, watch, 2)
+
+    assert not first["ok"] and "not usable" in first["error"] and not second["ok"]
+    assert service.calls == []
+    service.refusal = None
+    assert view(service, watch, 3)["ok"] and service.reloads == 1
+
+
+def test_a_backtest_asks_no_model_so_it_reloads_none(tmp_path):
+    service, (files, watch) = Reloadable(), watched(tmp_path)
+    service.backtest = lambda request, deadline=None: a_report(request)
+    files[0].write_text('{"changed": true}', encoding="utf-8")
+
+    assert handle(service, {"id": 1, "op": "backtest", "symbol": "SBIN"}, watch)["ok"]
+    assert service.reloads == 0
+
+
+def test_serve_hands_the_watch_to_each_request(tmp_path):
+    service, (files, watch) = Reloadable(), watched(tmp_path)
+    files[1].write_text("{}", encoding="utf-8")
+    out = io.StringIO()
+
+    serve(service, ['{"id": 1, "op": "view", "query": "TCS"}'], out, watch)
+
+    assert service.reloads == 1 and json.loads(out.getvalue())["ok"]
+
+
+def test_the_watched_files_are_the_model_settings_keys_checks_and_acks():
+    from athena.llm import acks, store
+
+    assert set(MODEL_FILES) == {store.SETTINGS_PATH, store.KEYS_PATH, store.CHECKS_PATH, acks.ACKS_PATH}
+
+
+def test_main_takes_the_file_times_before_it_builds_the_service(monkeypatch, tmp_path):
+    from athena.dashboard import service as service_module
+    from athena.dashboard import worker
+
+    settings = tmp_path / "models.json"
+    built = Reloadable()
+
+    def build():
+        settings.write_text("{}", encoding="utf-8")  # saved while the service was being built
+        return built
+
+    monkeypatch.setattr(service_module, "live_service", build)
+    monkeypatch.setattr(worker, "MODEL_FILES", (settings,))
+    monkeypatch.setattr(worker.sys, "stdin", io.StringIO('{"id": 1, "op": "view", "query": "TCS"}\n'))
+    out = io.StringIO()
+    monkeypatch.setattr(worker.sys, "stdout", out)
+
+    assert worker.main() == 0
+
+    assert built.reloads == 1
+    assert [json.loads(line).get("ok") for line in out.getvalue().splitlines()] == [None, True]
 
 
 def test_an_empty_or_long_query_is_refused_before_the_service_is_asked():

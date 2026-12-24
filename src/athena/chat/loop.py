@@ -60,7 +60,8 @@ def __getattr__(name: str) -> Any:
 
 CEILING = "The monthly model ceiling is reached; see athena models status."
 NO_MODEL = "No model is set up for the chat. Add a provider key or a coding agent in Settings."
-NO_FREE_MODELS = " With broker tools on, OpenRouter free models and NVIDIA's free catalogue are left out unless you allow free models in Settings."
+NO_FREE_MODELS = (" With broker tools on, Codex and Gemini CLI are not used, and OpenRouter free models and NVIDIA's free catalogue are left out "
+                  "unless you allow free models in Settings.")
 CANCEL_AT_CONSOLE = "cancelling a real order is done at a console: the chat only works on the paper desk (live preview only)"
 NO_ANSWER = "No model answered. Check the models in Settings, or run athena models status."
 STEP_LIMIT = f"I stopped at the step limit ({protocol.MAX_STEPS} steps) before finishing. Send a message to carry on."

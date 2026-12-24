@@ -113,6 +113,22 @@ def _picker(name: str) -> Callable[[Sequence[str]], int]:
 
 # --- end Model picker ---
 
+# --- The acknowledgement of a contained coding agent: set and withdraw (imported on first use) ---
+ACK_OPERATIONS = ("agent_ack_set", "agent_ack_delete")
+
+
+def _ack(name: str) -> Callable[[Sequence[str]], int]:
+    def run(argv: Sequence[str]) -> int:
+        from athena import terminal_models
+
+        return getattr(terminal_models, name)(argv)
+
+    run.__name__ = name
+    return run
+
+
+# --- end acknowledgement ---
+
 JOBS_OPERATIONS = ("jobs_view", "jobs_set", "jobs_run")
 CHAT_OPERATIONS = ("chat_history", "chat_clear", "chat_settings_get", "chat_settings_set", "models_settings_save", "setup_status")
 
@@ -144,7 +160,8 @@ def operations() -> dict[str, Callable[[Sequence[str]], int]]:
             "models_status": models_status, "models_key_set": models_key_set, "models_key_delete": models_key_delete,
             **{name: globals()[name] for name in OAUTH_OPERATIONS},
             **{name: _chat(name) for name in CHAT_OPERATIONS}, **{name: _jobs(name) for name in JOBS_OPERATIONS},
-            **{name: _connections(name) for name in CONNECTIONS_OPERATIONS}, **{name: _picker(name) for name in PICKER_OPERATIONS}}
+            **{name: _connections(name) for name in CONNECTIONS_OPERATIONS}, **{name: _picker(name) for name in PICKER_OPERATIONS},
+            **{name: _ack(name) for name in ACK_OPERATIONS}}
 
 
 def handle(ops: dict[str, Callable[[Sequence[str]], int]], request: dict[str, Any]) -> dict[str, Any]:

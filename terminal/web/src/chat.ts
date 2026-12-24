@@ -131,10 +131,10 @@ export function readBadge(v: unknown): ModelBadge | null {
 }
 
 /** The badge's wording: "Nemotron · NVIDIA · API key (openrouter)", "Claude · Anthropic · coding agent (claude-code)", "answered directly · no model" or "no model set up".
- * `next` is the model the next turn would ask, so it is prefixed "next: "; with no model there is nothing next, and the line is the plain "no model set up". */
-export function badgeText(b: ModelBadge | null, opts: { route?: 'model' | 'fast'; next?: boolean }): string {
+ * `next` is the model the next turn would ask, so it is prefixed "next: "; with no model there is nothing next, and the line is `note` (the server's reason, when a model is set up but not used) or the plain "no model set up". */
+export function badgeText(b: ModelBadge | null, opts: { route?: 'model' | 'fast'; next?: boolean; note?: string | null }): string {
   if (opts.route === 'fast') return 'answered directly · no model';
-  if (!b) return 'no model set up';
+  if (!b) return opts.note || 'no model set up';
   const how = b.route === 'api' ? ' · API key' : b.route === 'agent' ? ' · coding agent' : '';
   return `${opts.next ? 'next: ' : ''}${b.line} · ${b.familyName}${how} (${b.provider})`;
 }

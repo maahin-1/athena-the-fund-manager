@@ -11,7 +11,7 @@ import pytest
 from athena.contracts import AthenaError
 from athena.llm import router as routing
 from athena.llm import store
-from athena.llm.agent_client import AGENTS, AgentClient, RunResult
+from athena.llm.agent_client import AGENTS, AgentClient, RunResult, profile_digest
 from athena.llm.cache import CachedLLM, ReplyCache
 from athena.llm.cache import key as cache_key
 from athena.llm.probe import probe_models
@@ -63,7 +63,7 @@ def unchecked(monkeypatch, tmp_path):
 @pytest.fixture
 def installed(unchecked, checks_path):
     """As ``unchecked``, with a passed check on record."""
-    store.record_check("claude-code", str(unchecked), VERSION, checks_path)
+    store.record_check("claude-code", str(unchecked), VERSION, checks_path, profile=profile_digest("claude-code"))
     return unchecked
 
 
@@ -205,7 +205,7 @@ def test_the_agent_answers_through_the_given_runner(build, settings_path, instal
     ids=["not-switched-on", "switched-off", "not-chosen", "unsupported"],
 )
 def test_an_agent_that_may_not_be_used_is_left_out(build, settings_path, installed, enabled, agent):
-    assert not AGENTS["codex"].supported
+    assert AGENTS["codex"].contained  # a contained agent never leads the chains (spec 4.1)
     choose(settings_path, enabled=enabled, agent=agent)
 
     assert names(build()) == configured()
@@ -377,14 +377,16 @@ def test_an_undecodable_settings_file_of_the_environment_is_warned_about_once_by
     assert str(tmp_path) not in warnings[0] and SECRET not in caplog.text and "codec" not in caplog.text
 
 
-@pytest.mark.parametrize("record", ["none", "another-path", "another-version", "no-version-now"])
+@pytest.mark.parametrize("record", ["none", "another-path", "another-version", "no-version-now", "another-profile"])
 def test_an_agent_without_a_matching_passed_check_is_left_out_with_one_warning(
     build, settings_path, checks_path, unchecked, monkeypatch, caplog, tmp_path, record
 ):
     choose(settings_path, enabled={"claude-code": True}, agent="claude-code")
     if record != "none":
         where = tmp_path / "elsewhere.py" if record == "another-path" else unchecked
-        store.record_check("claude-code", str(where), "0.1" if record == "another-version" else VERSION, checks_path)
+        profile = "0" * 16 if record == "another-profile" else profile_digest("claude-code")
+        store.record_check("claude-code", str(where), "0.1" if record == "another-version" else VERSION, checks_path,
+                           profile=profile)
     if record == "no-version-now":
         monkeypatch.setattr(store, "agent_version", lambda name, path, runner=None: "")
 
@@ -441,6 +443,7 @@ def test_a_passed_check_is_recorded_and_lets_the_agent_in(build, settings_path, 
     assert runner.sent[0] == "--version" and len(runner.sent) == 2
     saved = json.loads(checks_path.read_text(encoding="utf-8"))
     assert saved["claude-code"]["path"] == os.path.realpath(executable) and saved["claude-code"]["version"] == VERSION
+    assert saved["claude-code"]["profile"] == profile_digest("claude-code")
     assert list(checks_path.parent.glob("*.tmp")) == []
     router = build(agent_runner=runner)
     assert router.client_for("specialist").names[0] == "claude-code:default"
@@ -449,7 +452,7 @@ def test_a_passed_check_is_recorded_and_lets_the_agent_in(build, settings_path, 
 def test_a_failed_check_removes_the_earlier_pass(checks_path, tmp_path):
     executable = tmp_path / "agent.py"
     executable.write_text("", encoding="utf-8")
-    store.record_check("claude-code", str(executable), VERSION, checks_path)
+    store.record_check("claude-code", str(executable), VERSION, checks_path, profile=profile_digest("claude-code"))
 
     passed, reason, _ = store.run_check("claude-code", str(executable), checks_path, checking_runner(tools=("Bash",)))
 
@@ -470,7 +473,7 @@ def test_an_agent_that_gives_no_version_is_not_asked_anything_else(checks_path, 
 def test_the_guard_covers_the_record_of_checks():
     assert store.CHECKS_PATH.parent == store.SETTINGS_PATH.parent
     with pytest.raises(AssertionError, match="owner's"):
-        store.record_check("claude-code", "agent", VERSION)
+        store.record_check("claude-code", "agent", VERSION, profile=profile_digest("claude-code"))
 
 
 def test_chat_role_uses_the_mid_tier_and_a_chosen_agent_leads_it(build, settings_path, installed):

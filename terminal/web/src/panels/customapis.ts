@@ -1,4 +1,4 @@
-import { customBody, customIdProblem, CUSTOM_LIMITS, OTHER_TOOLS_TITLE, readCustomConns, readOtherToolsNote, REFUSE, type CustomConn } from '../connections';
+import { customBody, customIdProblem, CUSTOM_LIMITS, OTHER_TOOLS_TITLE, readCustomConns, readOtherToolsNote, REFUSE, typedIdsUnreadable, type CustomConn } from '../connections';
 import { el } from './base';
 import { json, row, section, why } from './viewkit';
 
@@ -15,6 +15,7 @@ export class CustomApis {
   private loadProblem = '';
   private actionProblem = '';
   private editing = '';
+  private retype = false; // the connection being edited lists its own models, so the typed ids are not known to the page
   private disposed = false;
   private readonly rowKeys = new Map<string, HTMLInputElement>();
   private readonly idInput = field('conn-custom-id', 'Name', 'text');
@@ -23,7 +24,8 @@ export class CustomApis {
   private readonly modelsInput = field('conn-custom-models', 'Model ids', 'text');
   private readonly keyInput = field('conn-custom-key', 'Key (optional)', 'password');
 
-  constructor(private readonly onChanged: () => void = () => undefined) {
+  /** `onChanged` gets the route whose models may now differ, or null. `onRead` gets each picker view that was read. */
+  constructor(private readonly onChanged: (route: string | null) => void = () => undefined, private readonly onRead: (view: unknown) => void = () => undefined) {
     this.paint();
   }
 
@@ -33,10 +35,12 @@ export class CustomApis {
       const r = await fetch('/api/models/picker');
       const body = await json(r);
       if (this.disposed) return;
-      if (r.ok) {
+      if (r.ok && typedIdsUnreadable(body)) this.loadProblem = 'the server sent a model picker this page cannot read';
+      else if (r.ok) {
         this.conns = readCustomConns(body);
         this.note = readOtherToolsNote(body);
         this.loadProblem = '';
+        this.onRead(body);
       } else this.loadProblem = why(r.status, body);
     } catch {
       if (this.disposed) return;
@@ -92,7 +96,7 @@ export class CustomApis {
     if (this.disposed) return;
     if (ok) this.resetForm();
     await this.load();
-    this.onChanged();
+    this.onChanged(ok ? `custom:${id}` : null);
   }
 
   private refusal(id: string): string | null {
@@ -108,20 +112,20 @@ export class CustomApis {
     if (input) input.value = '';
     if (!value) return;
     this.actionProblem = '';
-    await this.send(`/api/models/custom/${encodeURIComponent(id)}/key`, 'PUT', { value });
+    const ok = await this.send(`/api/models/custom/${encodeURIComponent(id)}/key`, 'PUT', { value });
     if (this.disposed) return;
     await this.load();
-    this.onChanged();
+    this.onChanged(ok ? `custom:${id}` : null);
   }
 
   private async deleteKey(id: string): Promise<void> {
     const input = this.rowKeys.get(id);
     if (input) input.value = '';
     this.actionProblem = '';
-    await this.send(`/api/models/custom/${encodeURIComponent(id)}/key`, 'DELETE');
+    const ok = await this.send(`/api/models/custom/${encodeURIComponent(id)}/key`, 'DELETE');
     if (this.disposed) return;
     await this.load();
-    this.onChanged();
+    this.onChanged(ok ? `custom:${id}` : null);
   }
 
   private async remove(id: string): Promise<void> {
@@ -133,7 +137,7 @@ export class CustomApis {
     this.rowKeys.delete(id);
     if (this.editing === id) this.resetForm();
     await this.load();
-    this.onChanged();
+    this.onChanged(null);
   }
 
   private edit(c: CustomConn): void {
@@ -141,7 +145,8 @@ export class CustomApis {
     this.idInput.value = c.id;
     this.labelInput.value = c.label;
     this.urlInput.value = c.baseUrl;
-    this.modelsInput.value = c.models.join(', ');
+    this.retype = c.listed !== undefined && !c.typedIds; // a listed connection shows the server's ids: without the typed ones they must be typed again
+    this.modelsInput.value = (c.typedIds ?? c.models).join(', ');
     this.keyInput.value = ''; // a key is never shown, so there is nothing to edit
     this.actionProblem = '';
     this.paint();
@@ -149,6 +154,7 @@ export class CustomApis {
 
   private resetForm(): void {
     this.editing = '';
+    this.retype = false;
     for (const input of [this.idInput, this.labelInput, this.urlInput, this.modelsInput, this.keyInput]) input.value = '';
   }
 
@@ -176,7 +182,7 @@ export class CustomApis {
     line.dataset.custom = c.id;
     const head = row('conn-head');
     head.append(el('span', 'set-name', c.label), el('span', 'conn-custom-url-text note', c.baseUrl), el('span', `conn-state ${c.key === 'set' ? 'up' : 'flat'}`, `key ${c.key}`));
-    line.append(head, el('div', 'note conn-custom-models-text', c.models.join(', ')));
+    line.append(head, el('div', 'note conn-custom-models-text', c.listed === undefined ? c.models.join(', ') : `${c.listed} models listed by the server`));
     const actions = row('conn-actions');
     actions.append(this.button('Edit', 'conn-custom-edit', () => this.edit(c)));
     let input = this.rowKeys.get(c.id);
@@ -208,6 +214,7 @@ export class CustomApis {
       if (hint) line.append(el('span', 'note', hint));
       box.append(line);
     }
+    if (this.retype) box.append(el('div', 'note conn-custom-retype', 'This server lists its own models, so the ids typed before are not shown: type the model ids again to save a change.'));
     const actions = row('conn-actions');
     actions.append(this.button('Save', 'conn-custom-save', () => void this.save()));
     if (this.editing) actions.append(this.button('Cancel', 'conn-custom-cancel', () => { this.resetForm(); this.actionProblem = ''; this.paint(); }));
