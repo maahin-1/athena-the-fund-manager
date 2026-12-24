@@ -10,7 +10,7 @@ from athena import terminal_chat, terminal_helper
 from athena.agent.t_status import SUBSCRIPTION_WARNING
 from athena.chat import history
 from athena.chat.history import Entry
-from athena.llm import store
+from athena.llm import acks, store
 
 TOKEN = "PAPERTOKEN-7f3a9c1d5b2e8a40"
 
@@ -25,6 +25,7 @@ def folders(tmp_path, monkeypatch):
     monkeypatch.setattr(terminal_chat, "CHAT_DIR", tmp_path / "chat")
     monkeypatch.setattr(terminal_chat, "SETTINGS_PATH", tmp_path / "chat" / "settings.json")
     monkeypatch.setattr(terminal_chat, "MODELS_PATH", tmp_path / "models.json")
+    monkeypatch.setattr(terminal_chat, "ACKS_PATH", tmp_path / "agent_acks.json")
 
 
 def now():
@@ -129,6 +130,30 @@ def test_settings_save_refuses_an_agent_without_the_acknowledgement(capsys, tmp_
     # already on: saving again needs no new acknowledgement; switching off never does
     assert run(terminal_chat.models_settings_save, "enable=claude-code", "judge_other_family=true", capsys=capsys)["ok"]
     assert run(terminal_chat.models_settings_save, "disable=claude-code", capsys=capsys)["ok"]
+
+
+@pytest.mark.parametrize("name", ["codex", "gemini-cli"])
+def test_enable_contained_needs_stored_ack(capsys, tmp_path, name):
+    for words in ([f"enable={name}"], [f"enable={name}", "acknowledged=true"], ["enable=claude-code", f"enable={name}", "acknowledged=true"]):
+        out = run(terminal_chat.models_settings_save, *words, capsys=capsys)
+        assert out["ok"] is False and out["error"] == terminal_chat.CONTAINED_NEEDS_ACK, words
+        assert saved(tmp_path) is None, "nothing was written"
+    acks.record_ack(name, acks.ACK_VERSIONS[name], tmp_path / "agent_acks.json")
+    assert run(terminal_chat.models_settings_save, f"enable={name}", capsys=capsys)["ok"]  # the stored acknowledgement is enough
+    assert saved(tmp_path).enabled == {name: True}
+    acks.forget_ack(name, tmp_path / "agent_acks.json")
+    assert run(terminal_chat.models_settings_save, f"enable={name}", capsys=capsys)["ok"] is False  # already on: still refused without it
+    assert run(terminal_chat.models_settings_save, f"disable={name}", capsys=capsys)["ok"]  # switching off never needs it
+    assert saved(tmp_path).enabled == {name: False}
+
+
+@pytest.mark.parametrize("name", ["codex", "gemini-cli"])
+def test_agent_cannot_be_contained(capsys, tmp_path, name):
+    acks.record_ack(name, acks.ACK_VERSIONS[name], tmp_path / "agent_acks.json")
+    out = run(terminal_chat.models_settings_save, f"agent={name}", "acknowledged=true", capsys=capsys)
+    assert out["ok"] is False
+    assert out["error"] == "Codex and Gemini CLI can be picked for a role in Models for the analysis; they do not lead every role."
+    assert saved(tmp_path) is None
 
 
 def test_settings_save_writes_enabled_order_agent_and_judge(capsys, tmp_path):

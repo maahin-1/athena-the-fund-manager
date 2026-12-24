@@ -55,11 +55,12 @@ def test_the_real_operations_are_the_commands_the_server_ran():
     jobs_ops = {name: ops[name] for name in terminal_helper.JOBS_OPERATIONS}
     connection_ops = {name: ops[name] for name in terminal_helper.CONNECTIONS_OPERATIONS}
     picker_ops = {name: ops[name] for name in terminal_helper.PICKER_OPERATIONS}
+    ack_ops = {name: ops[name] for name in terminal_helper.ACK_OPERATIONS}
     assert {name: ops[name].__name__ for name in terminal_helper.OAUTH_OPERATIONS} == {"oauth_openrouter_start": "oauth_openrouter_start", "oauth_openrouter_finish": "oauth_openrouter_finish"}
     ops = {name: op for name, op in ops.items() if name not in terminal_helper.OAUTH_OPERATIONS}
     assert ops == {"page": page.main, "valuation": valuation.main, "chart_bars": chart_bars.main, "flow_board": board.main, "portfolio": terminal_helper.portfolio,
                    "models_status": terminal_helper.models_status, "models_key_set": terminal_helper.models_key_set, "models_key_delete": terminal_helper.models_key_delete, **chat, **jobs_ops,
-                   **connection_ops, **picker_ops}
+                   **connection_ops, **picker_ops, **ack_ops}
     assert set(connection_ops) == {"connections_status", "broker_guide", "agent_login"} and all(op.__name__ == name for name, op in connection_ops.items())
     assert set(jobs_ops) == {"jobs_view", "jobs_set", "jobs_run"} and all(op.__name__ == name for name, op in jobs_ops.items())
     assert set(chat) == {"chat_history", "chat_clear", "chat_settings_get", "chat_settings_set", "models_settings_save", "setup_status"}
@@ -70,6 +71,20 @@ def test_picker_operations_registered():
     assert terminal_helper.PICKER_OPERATIONS == names
     ops = terminal_helper.operations()
     assert all(name in ops and ops[name].__name__ == name for name in names)
+
+
+def test_ack_operations_registered(tmp_path, monkeypatch):
+    from athena import connections, terminal_models
+
+    assert terminal_helper.ACK_OPERATIONS == ("agent_ack_set", "agent_ack_delete")
+    ops = terminal_helper.operations()
+    assert all(name in ops and ops[name].__name__ == name for name in terminal_helper.ACK_OPERATIONS)
+    monkeypatch.setattr(connections, "ACKS_PATH", tmp_path / "agent_acks.json")
+    monkeypatch.setattr(terminal_models, "MODELS_PATH", tmp_path / "models.json")
+    monkeypatch.setattr(terminal_models, "CHECKS_PATH", tmp_path / "checks.json")
+    for op, args in (("agent_ack_set", ["codex", "codex-2026-12-24"]), ("agent_ack_delete", ["codex"])):
+        reply = terminal_helper.handle(ops, {"id": 9, "op": op, "args": args})
+        assert reply["ok"] is True and json.loads(reply["out"])["ok"] is True, op
 
 
 def test_picker_operations_answer_through_the_helper(tmp_path, monkeypatch):

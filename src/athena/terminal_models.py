@@ -18,7 +18,7 @@ from athena.agent import tools
 from athena.agent.envelope import dumps, fail, ok
 from athena.contracts import AthenaError
 from athena.fallback import HealthRegistry
-from athena.llm import catalogue, custom, picks, store
+from athena.llm import acks, catalogue, custom, picks, store
 from athena.llm.agent_client import AGENTS
 from athena.llm.envfile import DEFAULT_ENV_FILE as ENV_FILE
 from athena.llm.families import badge_dict, describe
@@ -133,11 +133,13 @@ _MSG_NO_CUSTOM = "There is no other API with that name."
 _MSG_FALLBACK_WORD = "fallback is true or false"
 _STATE_REASONS = {
     "needs_key": "no key is set",
+    "needs_ack": "its warning has not been accepted",
     "off": "it is switched off",
     "not_detected": "its command was not found on this computer",
     "needs_check": "it has not passed its check",
     "ready": "it is not chosen and switched on in Settings",
 }
+_CONTAINED_OFF = "it is switched off"  # "ready" for a contained agent: it is never chosen, only switched on
 _ISSUE_REASON_MAX = 160
 
 
@@ -194,6 +196,8 @@ def _route_rows(settings: ModelSettings) -> list[dict[str, Any]]:
         row = connections._agent_row(name, settings, runner)
         usable = row["state"] == "connected"
         reason = "" if usable else (row["reason"] if row["state"] == "not_supported" else _STATE_REASONS.get(row["state"], ""))
+        if row["contained"] and row["state"] == "ready":
+            reason = _CONTAINED_OFF
         rows.append({"route": name, "label": row["label"], "kind": "agent", "usable": usable, "state": row["state"], "reason": reason,
                      "models": [_model_row(name, e) for e in catalogue.entries_for(name)] if usable else []})
     for conn in settings.custom:
@@ -427,3 +431,53 @@ def custom_key_delete(argv: Sequence[str]) -> int:
         return _store_fault(f"the key store could not be written: {type(error).__name__}", "check that .athena can be written")
     tools.reset_secret_cache()
     return _print(ok({"id": conn_id, "key": "not set"}))
+
+
+# ---- the acknowledgement of a contained coding agent (more-agents design 3.4) ------------------------------------------------------------
+
+
+def _contained(name: str) -> bool:
+    spec = AGENTS.get(name)
+    return spec is not None and spec.contained
+
+
+def agent_ack_set(argv: Sequence[str]) -> int:
+    """``[name, version]``: store that the person accepted this version of a contained agent's warning. No answer repeats a refused word."""
+    if len(argv) != 2 or not _contained(argv[0]) or acks.ACK_VERSIONS.get(argv[0]) != argv[1]:
+        return _print(fail(acks.MSG_UNKNOWN, "reload the page and read the warning again"))
+    name, version = argv
+    try:
+        acks.record_ack(name, version, connections.ACKS_PATH)
+    except OSError as error:
+        return _store_fault(f"the acknowledgement could not be written: {type(error).__name__}", "check that .athena can be written")
+    return _print(ok({"agent": name, "acknowledged": True, "version": version}))
+
+
+def agent_ack_delete(argv: Sequence[str]) -> int:
+    """``[name]``: withdraw the acknowledgement, then switch the agent off, forget its check and clear the picks naming it. The
+    acknowledgement goes first, so a later failure leaves the agent unusable; every step is tried and any failure is reported."""
+    if len(argv) != 1 or not _contained(argv[0]):
+        return _print(fail("expected a coding agent that has a warning to withdraw", "codex or gemini-cli"))
+    name = argv[0]
+    failed: list[str] = []
+    try:
+        acks.forget_ack(name, connections.ACKS_PATH)
+    except (ValueError, OSError):
+        failed.append("the acknowledgement")
+    settings = _settings()
+    cleared = [role for role in picks.ROLES if role in settings.picks and settings.picks[role].route == name]
+    if settings.enabled.get(name) is True or settings.agent == name or cleared:  # otherwise there is nothing to write
+        off = replace(settings, enabled={**settings.enabled, name: False}, agent=None if settings.agent == name else settings.agent,
+                      picks={role: pick for role, pick in settings.picks.items() if pick.route != name}, problem="")
+        try:
+            store.save_settings(off, MODELS_PATH)
+        except OSError:
+            failed.append("the model settings")
+            cleared = []
+    try:
+        store.forget_check(name, CHECKS_PATH)
+    except OSError:
+        failed.append("the check record")
+    if failed:
+        return _store_fault(f"the agent was not fully withdrawn; could not change: {', '.join(failed)}", "check .athena and withdraw again")
+    return _print(ok({"agent": name, "acknowledged": False, "picks_cleared": cleared}))

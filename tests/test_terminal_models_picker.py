@@ -12,7 +12,8 @@ import requests
 from athena import connections, terminal_models
 from athena.agent import tools
 from athena.fallback import HealthRegistry
-from athena.llm import custom, store
+from athena.llm import acks, custom, router, store
+from athena.llm.agent_client import RunResult
 from athena.llm.store import ModelSettings, Pick
 
 KEY = "sk-custom-1234567890abcdef"
@@ -36,7 +37,7 @@ def world(tmp_path, monkeypatch):
     """Every path in a temporary folder; no provider key and no coding agent. Returns the paths."""
     paths = {
         "models": tmp_path / "models.json", "keys": tmp_path / "keys.json", "checks": tmp_path / "checks.json",
-        "health": tmp_path / "llm_health.json",
+        "health": tmp_path / "llm_health.json", "acks": tmp_path / "agent_acks.json",
     }
     for name, attribute in (("models", "MODELS_PATH"), ("keys", "KEYS_PATH"), ("checks", "CHECKS_PATH"), ("health", "HEALTH_PATH")):
         monkeypatch.setattr(terminal_models, attribute, paths[name])
@@ -47,6 +48,7 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setattr(connections, "CHAT_SETTINGS_PATH", tmp_path / "chat_settings.json")
     monkeypatch.setattr(connections, "ENV_FILE", tmp_path / "absent.cfg")
     monkeypatch.setattr(connections, "ENVIRON", {})
+    monkeypatch.setattr(connections, "ACKS_PATH", tmp_path / "agent_acks.json")
     monkeypatch.setattr(connections, "find_agent", lambda name, path=None: None)
     monkeypatch.setattr(connections, "check_passed", lambda name, exe, path=None, runner=None: False)
     monkeypatch.setattr(terminal_models, "ENV_FILE", tmp_path / "absent.cfg")
@@ -114,7 +116,7 @@ def test_picker_disabled_when_nothing_connected(world, capsys):
     assert all(row["usable"] is False and row["models"] == [] for row in data["routes"])
     assert data["picks"] == {"specialist": None, "judge": None, "chat": None}
     unusable = {row["route"]: row for row in data["routes"]}
-    assert unusable["codex"]["state"] == "not_supported" and unusable["codex"]["reason"]
+    assert unusable["codex"]["state"] == "not_detected" and unusable["codex"]["reason"] == "its command was not found on this computer"
     assert unusable["openai"]["state"] == "needs_key" and unusable["openai"]["reason"]
 
 
@@ -245,10 +247,41 @@ def test_picks_save_refuses_unknown_role_route_and_bad_id(world, capsys, case):
     assert not world["models"].exists()
 
 
+def install(monkeypatch, name, checked):
+    """The contained agent ``name`` is found (at a fake path) and, when ``checked``, has passed its check. Nothing is started."""
+    path = f"C:/bin/{name}.exe"
+    for module in (connections, router):
+        monkeypatch.setattr(module, "find_agent", lambda wanted, path_=None, _path=path: _path if wanted == name else None)
+    monkeypatch.setattr(connections, "check_passed", lambda wanted, exe, p=None, runner=None: checked and wanted == name)
+    monkeypatch.setattr(connections, "AGENT_RUNNER", lambda argv, stdin, cwd, env, timeout: RunResult(0, b"1.0.0\n", False))
+
+
 @pytest.mark.parametrize("route", ["codex", "gemini-cli"])
-def test_picks_save_refuses_agents_that_are_not_supported(world, capsys, route):
+@pytest.mark.parametrize("acked,checked,enabled,state", [
+    (False, True, True, "needs_ack"), (True, False, True, "needs_check"), (True, True, False, "ready"), (True, True, True, "connected"),
+])
+def test_contained_route_usable_only_when_connected(world, capsys, monkeypatch, route, acked, checked, enabled, state):
+    install(monkeypatch, route, checked)
+    if acked:
+        acks.record_ack(route, acks.ACK_VERSIONS[route], world["acks"])
+    store.save_settings(ModelSettings({route: enabled}, (), None, False), world["models"])
+    before = world["models"].read_bytes()
+    row = next(r for r in run(capsys, terminal_models.models_picker)[0]["data"]["routes"] if r["route"] == route)
+    assert row["state"] == state and row["usable"] is (state == "connected") and bool(row["models"]) is (state == "connected")
     reply, _ = run(capsys, terminal_models.picks_save, *words(specialist=(route, "default")))
-    assert reply["ok"] is False and "not supported" in reply["error"] and "default" not in reply["error"]
+    if state == "connected":
+        assert reply["ok"] is True and row["reason"] == ""
+        assert store.load_settings(world["models"]).picks == {"specialist": Pick(route, "default", True)}
+    else:
+        assert reply["ok"] is False and f"{connections.AGENT_LABELS[route]} is not connected: {row['reason']}." in reply["error"]
+        assert row["reason"] and "chosen" not in row["reason"] and "default" not in reply["error"]
+        assert world["models"].read_bytes() == before
+
+
+@pytest.mark.parametrize("route", ["codex", "gemini-cli"])
+def test_picks_save_refuses_a_contained_agent_that_is_not_installed(world, capsys, route):
+    reply, _ = run(capsys, terminal_models.picks_save, *words(specialist=(route, "default")))
+    assert reply["ok"] is False and "is not connected: its command was not found" in reply["error"]
     assert not world["models"].exists()
 
 

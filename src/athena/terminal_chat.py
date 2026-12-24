@@ -14,13 +14,16 @@ from athena.agent import tools
 from athena.agent.envelope import dumps, fail, ok
 from athena.agent.t_status import SUBSCRIPTION_WARNING
 from athena.chat import history
-from athena.llm import picks, store
+from athena.llm import acks, picks, store
 from athena.llm.agent_client import AGENTS
 from athena.llm.store import PROVIDER_NAMES, ModelSettings
 
 CHAT_DIR = history.CHAT_DIR  # seams the tests replace
 SETTINGS_PATH = history.SETTINGS_PATH
 MODELS_PATH = store.SETTINGS_PATH
+ACKS_PATH = acks.ACKS_PATH
+CONTAINED_NEEDS_ACK = "Accept this coding agent's warning in Connections before switching it on."
+CONTAINED_NOT_LEADING = "Codex and Gemini CLI can be picked for a role in Models for the analysis; they do not lead every role."
 _BOOLS = {"true": True, "false": False}
 _STORE = "the chat's files could not be read or written; check that .athena can be written"
 
@@ -118,8 +121,9 @@ def _family_conflict(settings: ModelSettings) -> str | None:
 
 def models_settings_save(argv: Sequence[str]) -> int:
     """``enable=<name>`` and ``disable=<name>`` (any number), ``order=<a,b,c>``, ``agent=<name|none>``,
-    ``judge_other_family=true|false``, ``acknowledged=true``. What is not named stays as it was. Switching a coding agent
-    on that was off needs ``acknowledged=true``: checked here, not only by the page."""
+    ``judge_other_family=true|false``, ``acknowledged=true``. What is not named stays as it was. Switching Claude Code
+    on when it was off needs ``acknowledged=true``; switching a contained agent on needs its stored acknowledgement, and
+    ``acknowledged`` does not count for it. A contained agent is never ``agent``. All checked here, not only by the page."""
     found = _pairs(argv, ("enable", "disable", "order", "agent", "judge_other_family", "acknowledged"), ("enable", "disable"))
     names = {*PROVIDER_NAMES, *AGENTS}
     expected = "enable=<name>, disable=<name>, order=<a,b,c>, agent=<name or none>, judge_other_family=<true or false>, acknowledged=true"
@@ -133,9 +137,13 @@ def models_settings_save(argv: Sequence[str]) -> int:
             or (agent is not None and agent != "none" and agent not in AGENTS)
             or ("judge_other_family" in found and judge is None) or ("acknowledged" in found and acknowledged is not True)):
         return _print(fail("a name or value is not one this program knows", expected))
+    if agent in AGENTS and AGENTS[agent].contained:
+        return _print(fail(CONTAINED_NOT_LEADING, "pick it for a role in Models for the analysis"))
+    if any(name in AGENTS and AGENTS[name].contained and not acks.ack_ok(name, ACKS_PATH) for name in on):
+        return _print(fail(CONTAINED_NEEDS_ACK, "read the warning in Connections and tick the box"))
     current = store.load_settings(MODELS_PATH) or ModelSettings({}, (), None, False)
     enabled = {**current.enabled, **dict.fromkeys(on, True), **dict.fromkeys(off, False)}
-    if any(name in AGENTS and enabled.get(name) is True and current.enabled.get(name) is not True for name in on) and acknowledged is not True:
+    if any(name in AGENTS and not AGENTS[name].contained and enabled.get(name) is True and current.enabled.get(name) is not True for name in on) and acknowledged is not True:
         return _print(fail(SUBSCRIPTION_WARNING, "show this warning, and send acknowledged=true once it is accepted"))
     saved = replace(current, enabled=enabled, order=tuple(order) if order is not None else current.order,
                     agent=current.agent if agent is None else (None if agent == "none" else agent),
