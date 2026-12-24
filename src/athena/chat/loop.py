@@ -67,13 +67,15 @@ NO_ANSWER = "No model answered. Check the models in Settings, or run athena mode
 STEP_LIMIT = f"I stopped at the step limit ({protocol.MAX_STEPS} steps) before finishing. Send a message to carry on."
 NO_CARD = "That card is no longer waiting: it has run, was dismissed or has expired. Ask again."
 EMPTY = "The model gave an empty answer."
+CARD_TOO_LONG = "That is too long to show in full on a confirm card, so I will not ask you to approve it. Save it from the Strategy panel instead."
 TOKEN_KEPT = "token kept for the confirm card"
 FAST_SAY = "looked up directly"
 SCREEN_TOO_LONG = "the whole market is too long to show; call screen with symbols, or with sort and limit, or call quote"
 SCREEN_SORT_ROWS = 25  # a sorted screen with no limit shows the model at most this many top rows
-_LINE_CHARS = 500
+_LINE_CHARS = 500  # this and the next two are the page's bounds (``chat.job``): a card the page would cut is never made
+_LINE_ESCAPED = 2000
+_CARD_LINES = 20
 _NAME_CHARS = 60
-_SAVE_LINE_CHARS = 30_000  # a card that saves a strategy shows it whole (a tree is at most 20,000 bytes), not cut at a line's usual length
 _REPLACE_TITLE = "Replace the saved strategy?"
 _TITLES = {
     "analyse": "Run a fresh analysis?",
@@ -183,9 +185,12 @@ class _Turn:
         return str(getattr(self.llm, "last_source", "")) if self.steps > 0 and self.route == "model" else ""
 
     def ask(self, kind: Literal["tool", "paper_order"], tool: str, args: dict, title: str, lines: list[str], steps_left: int,
-            secret: str | None = None, limit: int = _LINE_CHARS) -> TurnResult:
-        """End the turn with a card."""
-        card = Card(secrets.token_hex(8), kind, tool, title, [tools.redact(line)[:limit] for line in lines])
+            secret: str | None = None) -> TurnResult:
+        """End the turn with a card; when it cannot be shown in full, with ``CARD_TOO_LONG`` and nothing waiting."""
+        shown = card_lines(lines)
+        if shown is None:  # a person approves what they can read, so there is no partial card
+            return self.done(CARD_TOO_LONG, "error")
+        card = Card(secrets.token_hex(8), kind, tool, title, shown)
         history.save_pending(Pending(card.id, kind, tool, args, steps_left, self.now().isoformat(), secret), self.root)
         self.add("card", card.title, tool=tool, args=args, card=asdict(card), disclaimer=self.disclaimer)
         return TurnResult(None, card, self.disclaimer, self.steps, None, self.route, self.source())
@@ -273,15 +278,14 @@ class _Turn:
                 self.record(name, args, refused, refused=True)
             elif policy.needs_confirm(name, args):
                 described = [schema.describe(tools.REGISTRY[name])]
-                title, limit = _TITLES.get(name, f"Run {name}?"), _LINE_CHARS
+                title = _TITLES.get(name, f"Run {name}?")
                 if name == "backtest":  # the symbols, the dates and the time it may take, in words, before the raw arguments
                     described.append(_lazy("t_backtest").backtest_card_line(args))
                 elif name == "strategies_save":  # what is saved and what it overwrites, and the strategy itself in full: the person approves what they can read
                     described += _lazy("t_backtest").strategies_save_card_line(args)
-                    limit = _SAVE_LINE_CHARS
                     title = _REPLACE_TITLE if args.get("replace") is True else title
                 lines = [*described, *_argument_lines(args)]
-                return self.ask("tool", name, args, title, lines, budget - self.steps, limit=limit)
+                return self.ask("tool", name, args, title, lines, budget - self.steps)
             elif name == "trade_preview":
                 card = self.preview(args, self.call(name, args), budget - self.steps)
                 if card is not None:
@@ -442,6 +446,26 @@ def _backtest_for_the_model(result: dict) -> dict:
         "left_out": "the per-rule tables and trades: run it again in the dashboard's backtest panel to see them",
     }
     return {**result, "data": kept}
+
+
+def card_lines(lines: list[str]) -> list[str] | None:
+    """``lines`` as a card shows them: split, never cut, into pieces the page keeps whole; None when a card cannot hold them all.
+
+    Each line is redacted before it is split, key shapes too, so that no secret is left in two halves that a later cleaning
+    would not know. A piece is measured as ``history.cut`` measures it.
+    """
+    pieces: list[str] = []
+    for line in lines:
+        text = history.cleaned_value(line)
+        start, used = 0, 0
+        for end, char in enumerate(text):
+            size = len(json.dumps(char)) - 2
+            if end - start == _LINE_CHARS or used + size > _LINE_ESCAPED:
+                pieces.append(text[start:end])
+                start, used = end, 0
+            used += size
+        pieces.append(text[start:])
+    return pieces if len(pieces) <= _CARD_LINES else None
 
 
 def _argument_lines(args: dict) -> list[str]:
