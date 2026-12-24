@@ -10,8 +10,9 @@ is `athena.backtest.cli.run_rules` with the two built-in rules and the golden-cr
 curve points of each run and the report text.
 
 The pin is written once, on the commit before the dated-window work, and is never edited afterwards: if `--check` fails, the
-change is wrong, not the pin. Numbers are kept to 12 significant digits, so that a last-bit difference between two math
-libraries cannot fail it while any change of logic still does."""
+change is wrong, not the pin. One deliberate exception: it was written again when a position still open at the end became a listed
+trade ("end_of_window"), which added that trade and moved the trade statistics but no equity point. Numbers are kept to 12
+significant digits, so that a last-bit difference between two math libraries cannot fail it while any change of logic still does."""
 from __future__ import annotations
 
 import argparse

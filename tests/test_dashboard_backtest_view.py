@@ -35,7 +35,7 @@ def test_the_facts_give_the_window_the_market_and_the_trade_statistics():
     assert f"{summary.start} to {summary.end} ({summary.bars} trading days)" in window
     assert f"excess over buy and hold {pct(summary.excess_return)}" in window
     assert f"the market (NIFTY 50) returned {pct(summary.index_total_return)}" in window
-    assert "1 trades (0 stopped out)" in trades and f"in the market {pct(summary.time_in_market)} of days" in trades
+    assert "2 trades (0 stopped out)" in trades and f"in the market {pct(summary.time_in_market)} of days" in trades
 
 
 def test_a_rule_that_never_trades_shows_not_available_instead_of_failing():
