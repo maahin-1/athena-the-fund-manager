@@ -23,6 +23,7 @@ using System;
 using System.IO;
 public static class Stub { public static int Main(string[] args) {
     File.AppendAllText(Environment.GetEnvironmentVariable("STUB_LOG"), "launch " + string.Join(" ", args) + "\n");
+    File.AppendAllText(Environment.GetEnvironmentVariable("STUB_LOG"), "server-key " + Environment.GetEnvironmentVariable("ATHENA_OPEN_KEY") + "\n");
     return 0; } }
 """
 
@@ -30,7 +31,7 @@ HARNESS = r"""
 param([string]$Script, [string]$Log)
 # The browser: shadow Start-Process so no window opens (a function in the calling scope wins over the cmdlet).
 function Start-Process { param([string]$FilePath) Add-Content -Path $Log -Value "browser $FilePath" }
-& $Script -Fake -Port 8799
+try { & $Script -Fake -Port 8799 } finally { Add-Content -Path $Log -Value "after $env:ATHENA_OPEN_KEY" }  # what the shell holds once the script has ended
 """
 
 
@@ -75,17 +76,18 @@ def stubs(tmp_path: Path, *, npm_exit: int = 0, cargo_exit: int = 0, makes_dist:
     folder = tmp_path / name
     folder.mkdir()
     build_dist = r'if "%1 %2"=="run build" (if not exist dist mkdir dist & echo new build> dist\index.html)' if makes_dist else "rem"
-    (folder / "npm.cmd").write_text(f'@echo off\r\necho npm %* >> "%STUB_LOG%"\r\n{build_dist}\r\nexit /b {npm_exit}\r\n', encoding="ascii")
-    (folder / "cargo.cmd").write_text(f'@echo off\r\necho cargo %* >> "%STUB_LOG%"\r\nexit /b {cargo_exit}\r\n', encoding="ascii")
+    seen = 'echo seen-by-{0} [%ATHENA_OPEN_KEY%] >> "%STUB_LOG%"'
+    (folder / "npm.cmd").write_text(f'@echo off\r\necho npm %* >> "%STUB_LOG%"\r\n{seen.format("npm")}\r\n{build_dist}\r\nexit /b {npm_exit}\r\n', encoding="ascii")
+    (folder / "cargo.cmd").write_text(f'@echo off\r\necho cargo %* >> "%STUB_LOG%"\r\n{seen.format("cargo")}\r\nexit /b {cargo_exit}\r\n', encoding="ascii")
     return folder
 
 
-def run(tmp_path: Path, root: Path, bin_dir: Path) -> tuple[int, list[str], str]:
+def run(tmp_path: Path, root: Path, bin_dir: Path, *, session_key: str = "") -> tuple[int, list[str], str]:
     log = tmp_path / "log.txt"
     log.write_text("", encoding="utf-8")
     harness = tmp_path / "harness.ps1"
     harness.write_text(HARNESS, encoding="utf-8")
-    env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "STUB_LOG": str(log)}
+    env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "STUB_LOG": str(log), "ATHENA_OPEN_KEY": session_key}  # never the one of the shell running the tests; empty is the same as not set
     done = subprocess.run(
         [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(harness), "-Script", str(root / "scripts" / "terminal.ps1"), "-Log", str(log)],
         capture_output=True, text=True, timeout=120, env=env, cwd=tmp_path,
@@ -95,7 +97,13 @@ def run(tmp_path: Path, root: Path, bin_dir: Path) -> tuple[int, list[str], str]
 
 
 def launches(lines: list[str]) -> list[str]:
-    return [line for line in lines if line.startswith(("launch", "browser"))]
+    return [line for line in lines if line.startswith(("launch ", "browser "))]
+
+
+def said(lines: list[str], word: str) -> str:
+    """The rest of the one log line that starts with ``word``."""
+    (line,) = [line for line in lines if line == word or line.startswith(word + " ")]
+    return line[len(word):].strip()
 
 
 def test_a_failed_web_build_stops_the_script_before_cargo_the_browser_or_the_old_terminal(tmp_path, stub_exe):
@@ -126,11 +134,10 @@ def test_successful_builds_reach_the_launch_exactly_once(tmp_path, stub_exe):
     root = project(tmp_path, stub_exe, dist=False)
     code, lines, text = run(tmp_path, root, stubs(tmp_path))
     assert code == 0, text
-    started = launches(lines)
-    assert [s.split()[0] for s in started] == ["browser", "launch"]  # one browser open, one terminal start, in that order
-    assert started[0] == "browser http://127.0.0.1:8799" and "--port 8799" in started[1] and "--fake-feed" in started[1] and "--web-dir" in started[1]
+    (started,) = launches(lines)  # one terminal start, and the script opens nothing itself
+    assert "--port 8799" in started and "--fake-feed" in started and "--web-dir" in started
     order = [line.split()[0] for line in lines]
-    assert order.index("npm") < order.index("cargo") < order.index("browser") < order.index("launch")
+    assert order.index("npm") < order.index("cargo") < order.index("launch")
 
 
 def test_an_up_to_date_build_is_not_repeated_but_the_native_build_still_runs_and_is_checked(tmp_path, stub_exe):
@@ -158,3 +165,35 @@ def test_a_changed_package_or_config_file_makes_the_web_build_stale(tmp_path, st
     code, lines, text = run(tmp_path, root, stubs(tmp_path, name="bin2"))
     assert code == 0, text
     assert any(line.startswith("npm run build") for line in lines), f"{touched} changed but the web build was not redone"
+
+
+def test_the_link_is_left_to_the_terminal_which_opens_it_only_once_it_has_the_port(tmp_path, stub_exe):
+    """A link opened by the script, before the server holds the port, would hand the key to whatever already held it."""
+    root = project(tmp_path, stub_exe, dist=False)
+    code, lines, text = run(tmp_path, root, stubs(tmp_path))
+    assert code == 0, text
+    assert "--open" in said(lines, "launch").split()
+    assert not any(line.startswith("browser") for line in lines)  # the script opens no link
+    assert said(lines, "server-key") == ""  # nor does it make a key: the terminal makes its own and prints the link
+    assert "?k=" not in "\n".join(lines) + text
+
+
+PRESET_KEY = "b" * 64  # what a shell may already hold, from a run of the terminal by hand
+
+
+@pytest.mark.parametrize("failing", [{}, {"npm_exit": 1}, {"cargo_exit": 101}], ids=["started", "web-build-fails", "cargo-fails"])
+def test_a_key_already_in_the_shell_reaches_nothing_the_script_starts_and_is_put_back(tmp_path, stub_exe, failing):
+    root = project(tmp_path, stub_exe, dist=False)
+    code, lines, text = run(tmp_path, root, stubs(tmp_path, **failing), session_key=PRESET_KEY)
+    assert (code != 0) == bool(failing), text
+    builds = [line for line in lines if line.startswith("seen-by-")]
+    assert builds and all(line.endswith("[]") for line in builds), builds  # neither npm nor cargo had it
+    if not failing:
+        assert len(builds) == 2 and said(lines, "server-key") == ""  # nor did the terminal, which makes its own
+    assert said(lines, "after") == PRESET_KEY  # the shell has it again, also after a failed build
+
+
+def test_the_script_parses_in_windows_powershell():
+    check = f"$errors = $null; [System.Management.Automation.Language.Parser]::ParseFile('{SCRIPT}', [ref]$null, [ref]$errors) | Out-Null; $errors | ForEach-Object {{ $_.Message }}; exit $errors.Count"
+    done = subprocess.run([POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", check], capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stdout + done.stderr

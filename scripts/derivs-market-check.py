@@ -1,6 +1,6 @@
 """Measure the derivative stream while the market is open (09:15 to 15:30 IST, weekdays; MCX trades until late evening).
 
-    python scripts/derivs-market-check.py [--port 8700] [--seconds 120] [--poll 0.25] [--underlying NIFTY ...]
+    python scripts/derivs-market-check.py --link "http://127.0.0.1:8700/?k=..." [--port 8700] [--seconds 120] [--poll 0.25] [NIFTY ...]
 
 Asks the running terminal server (scripts/terminal.ps1, real feed, not -Fake) for the at-the-money strikes and the future of each underlying's nearest expiry
 that has both, through the same /api/derivs routes the Options page uses, and for a few minutes polls the quotes route. It prints, per underlying:
@@ -12,22 +12,37 @@ that has both, through the same /api/derivs routes the Options page uses, and fo
     and the stream's change in percent, with last price, bid and ask.
 
 It reads no setting and prints no secret. It only reads; the server must already be running. The quotes route marks contracts wanted only for a caller with
-the server's launch token, so the script takes it from the page the server serves and sends it with the quote requests."""
+the server's launch token, so the script takes it from the page the server serves and sends it with the quote requests. The server gives that page only to
+whoever holds the launcher's link: pass the link scripts/terminal.ps1's window shows as --link (or set ATHENA_OPEN_KEY to the key in it). A terminal started
+by the agent's dashboard start shows no link, so start it with the script for this check."""
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import statistics
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
 
-def launch_token(port: int) -> str:
-    """The token in the served page; it changes each time the server starts."""
-    with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=30) as r:
-        found = re.search(r'<meta name="athena-token" content="([0-9a-f]+)">', r.read().decode("utf-8", "replace"))
+def open_key(link: str) -> str:
+    """The key in the launcher's link, or else ``ATHENA_OPEN_KEY``; empty when there is neither."""
+    return urllib.parse.parse_qs(urllib.parse.urlsplit(link).query).get("k", [""])[0] or os.environ.get("ATHENA_OPEN_KEY", "")
+
+
+def launch_token(port: int, key: str) -> str:
+    """The token in the served page; it changes each time the server starts. The page is asked for with the cookie the launcher's link would have set."""
+    request = urllib.request.Request(f"http://127.0.0.1:{port}/", headers={"Cookie": f"athena_open_{port}={key}"})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as r:
+            found = re.search(r'<meta name="athena-token" content="([0-9a-f]+)">', r.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as exc:
+        if exc.code != 403:
+            raise
+        raise SystemExit("the server did not give this script its page: start it with scripts/terminal.ps1 and pass the link its window shows as --link (an old link stops working after a restart)") from None
     if not found:
         raise SystemExit("the page the server serves carries no launch token: rebuild it and restart the terminal")
     return found.group(1)
@@ -67,10 +82,11 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=8700)
     parser.add_argument("--seconds", type=int, default=120)
     parser.add_argument("--poll", type=float, default=0.25)
+    parser.add_argument("--link", default="", help="the link the terminal was started with (http://127.0.0.1:8700/?k=...)")
     parser.add_argument("underlying", nargs="*")
     args = parser.parse_args()
     names = [n.upper() for n in args.underlying] or ["NIFTY", "BANKNIFTY", "GOLD"]
-    token = launch_token(args.port)
+    token = launch_token(args.port, open_key(args.link))
     first = ask(args.port, [], token)
     if not first.get("live"):
         print("The server has no broker stream (fake feed, or the broker is not connected): nothing to measure.")
