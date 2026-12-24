@@ -8,6 +8,7 @@ import { checkbox, json, section, why } from './viewkit';
 const ROLE_LABEL: Record<string, string> = { specialist: 'Analysts', judge: 'Judge', chat: 'Chat' };
 export const PICKER_INTRO = 'Pick a model for each role, or leave Automatic (the provider order above).';
 export const NOTHING_CONNECTED = 'Connect a provider or coding agent first';
+const CONNECT_HINT = 'Connect it in the Connections tab.';
 const UNREADABLE = 'the server sent a model picker this page cannot read';
 const UNREACHABLE = 'the server could not be reached';
 export const FAMILY_UNKNOWN = 'Family not known for this id: the "Judge from another family" rule cannot check it.';
@@ -188,6 +189,12 @@ export class PickerPanel {
     save.addEventListener('click', () => void this.save());
     this.saveBtn = save;
     this.body.append(this.conflictEl, save);
+    for (const r of v.routes.filter((x) => !x.usable && x.state !== 'not_supported')) {
+      // a route that offers no group: say why, with the reason the server's view carries for it
+      const off = el('div', 'note picker-route-off', r.reason ? `${r.label} is not connected: ${r.reason}. ${CONNECT_HINT}` : `${r.label} is not connected. ${CONNECT_HINT}`);
+      off.dataset.route = r.route;
+      this.body.append(off);
+    }
     const missing = v.routes.filter((r) => !r.usable && r.state === 'not_supported');
     if (missing.length) this.body.append(el('div', 'note picker-unsupported', `Not available here: ${missing.map((r) => (r.reason ? `${r.label} (${r.reason})` : r.label)).join(' · ')}`));
     if (v.customToolsNote) this.body.append(el('div', 'note picker-tools-note', v.customToolsNote));

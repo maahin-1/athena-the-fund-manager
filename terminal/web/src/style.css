@@ -828,7 +828,8 @@ abbr.fact { text-decoration: underline dotted; cursor: help; }
 .picker-select, .picker-other-route, .picker-other-id { flex: 1; min-width: 100px; max-width: 100%; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 3px; padding: 2px 4px; font: inherit; }
 .picker-badge { display: flex; flex-wrap: wrap; gap: 0 10px; }
 .picker-badge-id { font-family: Consolas, monospace; overflow-wrap: anywhere; }
-.picker-problem, .picker-view-problem, .picker-issue, .picker-conflict, .picker-id-note, .picker-unsupported, .picker-tools-note, .picker-empty-text { overflow-wrap: anywhere; }
+.picker-problem, .picker-view-problem, .picker-issue, .picker-conflict, .picker-id-note, .picker-unsupported, .picker-tools-note, .picker-empty-text, .picker-route-off, .picker-same-family { overflow-wrap: anywhere; }
+.picker-same-family:empty { display: none; }
 .picker-conflict:empty, .picker-id-note:empty { display: none; }
 .picker-save { align-self: flex-start; }
 /* connections area of the chat column */

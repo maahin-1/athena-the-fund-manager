@@ -304,6 +304,44 @@ describe('PickerPanel', () => {
     expect(p.element.querySelector('.picker-tools-note')!.textContent).toBe('Other coding tools are not supported.');
   });
 
+  describe('routes that are not connected', () => {
+    const off = (p: PickerPanel): HTMLElement[] => [...p.element.querySelectorAll<HTMLElement>('.picker-route-off')];
+
+    it('says why each one offers nothing, with the reason the view carries', async () => {
+      current = view({
+        routes: [
+          route('claude-code', 'Claude Code', [m('opus', 'anthropic', 'Anthropic', 'Claude', 'subscription')], { kind: 'agent' }),
+          route('openrouter', 'OpenRouter', [], { usable: false, state: 'needs_key', reason: 'no key is set' }),
+          route('nvidia', 'NVIDIA', [], { usable: false, state: 'needs_key', reason: 'no key is set' }),
+          route('gemini-cli', 'Gemini CLI', [], { kind: 'agent', usable: false, state: 'not_supported', reason: 'not checked' }),
+        ],
+      });
+      const p = await make();
+      expect(off(p).map((n) => n.dataset.route)).toEqual(['openrouter', 'nvidia']); // not Claude Code (usable) and not Gemini CLI (it is under "Not available here")
+      expect(off(p)[0]!.textContent).toBe('OpenRouter is not connected: no key is set. Connect it in the Connections tab.');
+      expect(p.element.querySelector('.picker-unsupported')!.textContent).toContain('Gemini CLI');
+    });
+
+    it('uses a fixed text when the view gives no reason, and is drawn as text', async () => {
+      current = view({
+        routes: [
+          route('claude-code', 'Claude Code', [m('opus', 'anthropic', 'Anthropic', 'Claude', 'subscription')], { kind: 'agent' }),
+          route('openai', 'OpenAI <img src=x>', [], { usable: false, state: 'needs_key', reason: '' }),
+        ],
+      });
+      const p = await make();
+      expect(off(p)[0]!.textContent).toBe('OpenAI <img src=x> is not connected. Connect it in the Connections tab.');
+      expect(p.element.querySelector('img')).toBeNull();
+    });
+
+    it('is shown when nothing is connected, too, and not at all when every route is usable', async () => {
+      current = view({ routes: [route('openai', 'OpenAI key', [], { usable: false, state: 'needs_key', reason: 'no key is set' })] });
+      expect(off(await make()).length).toBe(1);
+      current = view();
+      expect(off(await make()).length).toBe(0);
+    });
+  });
+
   it('a view the page cannot read is reported and nothing is drawn from it', async () => {
     current = { routes: 'nope' };
     const p = await make();
