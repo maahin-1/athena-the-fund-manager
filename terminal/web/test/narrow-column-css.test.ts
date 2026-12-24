@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import styleSheet from '../src/style.css?raw';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 /** The chat column can be squeezed to about 180 px (a live window resized down to 800 px). jsdom has no layout, so these tests check that the stylesheet carries the rules that keep
  * the model picker and the Connections "Other APIs" form inside the column. What the browser really does is checked by hand (see the QA report). */
+// read from disk (not through the bundler): the CI web gate writes its own Vitest configuration, which does not process CSS imports
+const styleSheet = readFileSync(fileURLToPath(new URL('../src/style.css', import.meta.url)), 'utf-8');
 const css = styleSheet.replace(/\/\*[\s\S]*?\*\//g, '');
 
 /** The declarations of every block whose selector list names `selector` exactly. */
