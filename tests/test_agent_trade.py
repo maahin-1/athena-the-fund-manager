@@ -25,7 +25,7 @@ tools.load_all()
 TOKEN = "tok-AbCd1234EfGh"
 LIVE = "live_delivery"
 CONFIRM_AT_CONSOLE = "a person runs python -m athena.brokers preview SYMBOL SIDE QTY PRICE --reason ... at a console and confirms there"
-CANCEL_AT_CONSOLE = "a person runs python -m athena.brokers cancel ORDER_ID at a console, or trade_kill switches trading off and cancels every open order"
+CANCEL_AT_CONSOLE = "a person runs python -m athena.brokers cancel ORDER_ID at a console, or python -m athena.brokers kill there switches trading off and cancels every open order"
 REAL_CANCEL_AT_CONSOLE = "real orders are cancelled by a person at a console"
 
 
@@ -188,7 +188,7 @@ def test_no_tool_for_resume_pin_or_resolve():
 def test_kill_is_registered_and_not_read_only():
     kill = tools.REGISTRY["trade_kill"]
     assert kill.read_only is False
-    assert "switch trading off and cancel open orders; always safe" in kill.summary
+    assert kill.summary.startswith("Kill switch: switch trading off")
 
 
 # ---- brokers status ----------------------------------------------------------------------------
@@ -500,32 +500,113 @@ def test_cancel_with_unreadable_limits_fails_without_touching_the_desk(world):
     assert world.desk_calls == 0 and world.cancels == []
 
 
-def test_kill_still_cancels_in_live_mode(world):
-    """A live desk: the kill switch is the one agent tool that reaches real orders, and it still works."""
+def _left_to_a_person(got: dict) -> None:
+    """The answer of a kill that wrote the switch and touched no order: it says so, and who cancels."""
+    assert got["ok"] is True
+    data = got["data"]
+    assert set(data) == {"switched_off", "open_orders_cancelled", "reason"}
+    assert data["switched_off"] is True and data["open_orders_cancelled"] is False
+    assert "python -m athena.brokers kill" in data["reason"] and "console" in data["reason"]
+
+
+def test_kill_in_live_mode_switches_off_and_asks_for_no_desk(world, kill_path, monkeypatch):
+    """A desk that raises proves nothing here, because ``_kill`` catches any failure to build one: the asking is recorded too."""
     world.limits = FakeLimits(LIVE, "zerodha")
-    world.desk_mode = LIVE
-    world.broker_live = True
+    asked: list[str] = []
+
+    def _never():
+        asked.append("desk")
+        raise AssertionError("a desk was built for a live kill")
+
+    monkeypatch.setattr(t_trade, "_desk", _never)
+    _left_to_a_person(tools.call("trade_kill", {}))
+    assert asked == []
+    assert kill_path.is_file()
+    datetime.fromisoformat(kill_path.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("error", [LimitsError("the limits file is not valid JSON, token=abc12345"), OSError("disk error"), RuntimeError("boom")])
+def test_kill_with_unreadable_limits_switches_off_and_cancels_nothing(world, kill_path, error):
+    world.limits_error = error
+    got = tools.call("trade_kill", {})
+    _left_to_a_person(got)
+    assert "abc12345" not in json.dumps(got)
+    assert world.desk_calls == 0 and world.kills == 0
+    assert kill_path.is_file()
+
+
+@pytest.mark.parametrize(
+    ("desk_limits", "broker"),
+    [
+        (_NO_LIMITS, FakeBroker(False)),
+        (None, FakeBroker(False)),
+        (FakeLimits(LIVE), FakeBroker(False)),  # the limits file switched to live between the two reads
+        (FakeLimits("paper"), FakeBroker(True)),  # a live broker
+        (FakeLimits("paper"), object()),
+        (FakeLimits("paper"), types.SimpleNamespace(live=None)),
+        (FakeLimits("paper"), types.SimpleNamespace(live=0)),
+    ],
+)
+def test_kill_cancels_nothing_unless_the_desk_and_the_broker_both_say_paper(world, monkeypatch, kill_path, desk_limits, broker):
+    """The first read said paper; the desk that was then built does not."""
+    desk = FakeDesk(world)
+    if desk_limits is _NO_LIMITS:
+        del desk.limits
+    else:
+        desk.limits = desk_limits
+    monkeypatch.setattr(t_trade, "_desk", lambda: (desk, broker))
+    _left_to_a_person(tools.call("trade_kill", {}))
+    assert world.kills == 0
+    assert kill_path.is_file()
+
+
+def test_kill_with_the_real_paper_desk_still_cancels(monkeypatch, tmp_path):
+    """The console's own desk and paper book pass the paper check, which the fakes above cannot show."""
+    monkeypatch.chdir(tmp_path)  # every store the desk touches is a path relative to here
+    monkeypatch.setenv("ATHENA_USER_DIR", str(tmp_path / "user"))  # not the person's audit key
+    limits = safety.Limits(mode="paper")
+    monkeypatch.setattr(safety, "load_limits", lambda *args, **kwargs: limits)
+    monkeypatch.setattr(t_trade, "_limits", lambda: limits)
     got = tools.call("trade_kill", {})
     assert got["ok"] is True
-    assert world.kills == 1
-    assert got["data"]["cancelled"] == ["ath-1", "ath-2"]
+    assert got["data"]["cancelled"] == [] and got["data"]["message"].startswith("trading is off")  # `desk.kill` ran
+    assert (tmp_path / ".athena" / "broker" / "KILL").is_file()
 
 
-def test_the_agents_guide_does_not_say_trade_cancel_acts_on_real_orders():
+def test_a_live_kill_that_cannot_write_the_switch_says_it_was_not_set(world, monkeypatch, tmp_path):
+    blocker = tmp_path / "a-file-not-a-folder"
+    blocker.write_text("x", encoding="utf-8")
+    monkeypatch.setattr(safety, "KILL_PATH", blocker / "broker" / "KILL")
+    world.limits = FakeLimits(LIVE, "zerodha")
+    got = tools.call("trade_kill", {})
+    assert got["ok"] is False
+    assert got["error"].startswith("the kill switch was NOT set: ")
+    assert got["hint"] == "run python -m athena.brokers kill at a console"
+    assert world.desk_calls == 0
+
+
+def test_the_agents_guide_says_no_tool_cancels_a_real_order():
     from pathlib import Path
 
-    text = (Path(__file__).resolve().parents[1] / "docs" / "agents.md").read_text(encoding="utf-8")
-    assert "`trade_cancel` and `trade_kill` act on real orders" not in text
-    assert "only `trade_kill` acts on real orders" in text
+    text = " ".join((Path(__file__).resolve().parents[1] / "docs" / "agents.md").read_text(encoding="utf-8").split())
+    assert "only `trade_kill` acts on real orders" not in text
+    assert "the cancels reach real orders" not in text
+    assert "No tool cancels a real order" in text
 
 
-def test_trade_cancel_summary_says_paper_only_and_names_the_kill_switch():
+def test_trade_cancel_summary_says_paper_only_and_promises_no_other_way():
     summary = tools.REGISTRY["trade_cancel"].summary
-    assert summary == "Cancel one open paper order (in live mode a person cancels at a console; trade_kill is always available)"
-    assert "trade_cancel" not in schema.ACTS_ON_BROKER_TOOLS and "trade_kill" in schema.ACTS_ON_BROKER_TOOLS
+    assert summary == "Cancel one open paper order (in live mode a person cancels at a console)"
     text = schema.describe(tools.REGISTRY["trade_cancel"])
-    assert text.startswith(summary) and "paper" in text and "trade_kill" in text
+    assert text.startswith(summary) and "paper" in text and "trade_kill" not in text
     assert "acts on real orders" not in text
+
+
+def test_trade_kill_summary_says_live_orders_are_not_cancelled():
+    text = schema.describe(tools.REGISTRY["trade_kill"])
+    assert "in live mode it cancels no order" in text
+    assert "python -m athena.brokers kill" in text
+    assert "acts on real orders" not in text and "always safe" not in text
 
 
 def test_cancel_of_an_unknown_order_is_a_failure(world):

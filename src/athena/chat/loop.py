@@ -85,7 +85,7 @@ _TITLES = {
     "jobs_run": "Run a data job now?",
     "strategies_save": "Save this strategy?",
     "trade_cancel": "Cancel this order?",
-    "trade_kill": "Switch trading off and cancel open orders?",
+    "trade_kill": "Switch trading off? Open paper orders are cancelled; live orders are not.",
 }
 _PAPER_TITLE = "Place this paper order?"
 
@@ -194,7 +194,7 @@ class _Turn:
         """Why the chat will not run this call; None when it may."""
         if not policy.is_offered(name, self.settings.broker_tools):
             return fail(f"{name[:_NAME_CHARS]} is not available in the chat", "use one of the listed tools")
-        if name == "trade_cancel" and not self.paper_mode():  # live is preview only; an unreadable mode is not taken for paper. trade_kill stays: it only makes things safer
+        if name == "trade_cancel" and not self.paper_mode():  # live is preview only; an unreadable mode is not taken for paper. trade_kill stays: in live mode it only switches trading off
             return fail(CANCEL_AT_CONSOLE, _lazy("t_trade").CONFIRM_AT_CONSOLE)
         return schema.unknown_arguments(name, args)
 

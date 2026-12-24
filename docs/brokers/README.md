@@ -54,6 +54,8 @@ you what happened to it: cancelled, **filled** (a file cannot undo a fill: sell 
 is reported as cancelled only when the broker's own order book says so: a cancel the broker merely accepted is looked for in the book for up to 10 seconds, and what is still open after that is reported as
 **failed**, what cannot be found or read as **unresolved**, an order that filled while its cancel was in flight as **filled**, and a part-fill as **part-filled** (the filled part stays).
 
+An agent's `trade_kill` tool does less. In live mode it writes the same switch and cancels nothing, so run the command above yourself to cancel what is open.
+
 A send whose outcome is not known (a timeout or lost answer, a failure after the order may have been accepted, the program stopped mid-send, or an order placed whose audit line could not be written) is
 kept on record, and so is anything in the broker adapter's own lost-answer ledger (`python -m athena.brokers unresolved`). While either exists, `resume` and every new order, whatever it is, are refused, and
 a ledger that cannot be read counts as unknown. A person looks at the broker's order list and runs `python -m athena.brokers resolve-send --note "what you checked"`, at a console: it clears both together

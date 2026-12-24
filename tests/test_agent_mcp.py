@@ -101,23 +101,23 @@ def test_descriptions_say_when_a_tool_changes_state_or_spends_model_calls():
     for name, source in tools.REGISTRY.items():
         text = by_name[name].description
         assert text.startswith(source.summary), name
-        changes = " Changes local state; in live mode acts on real orders at the broker." if name == "trade_kill" else " Changes local state."
-        assert (changes in text) is (not source.read_only), name
-        assert (" Changes local state." in text) is (not source.read_only and name != "trade_kill"), name
+        assert (" Changes local state." in text) is (not source.read_only), name
+        assert "acts on real orders" not in text, name  # no tool does
         assert ("model call" in text.lower()) is source.calls_model, name
         assert text.lower().count("model call") <= 1, name  # said once, not twice
     assert by_name["status"].description == tools.REGISTRY["status"].summary  # nothing to add to a read-only tool
     kill = tools.REGISTRY["trade_kill"].summary
     assert not kill.endswith(".")  # a full stop first
-    assert by_name["trade_kill"].description == kill + ". Changes local state; in live mode acts on real orders at the broker."
+    assert by_name["trade_kill"].description == kill + ". Changes local state."
+    assert "in live mode it cancels no order" in by_name["trade_kill"].description
     assert by_name["trade_cancel"].description == tools.REGISTRY["trade_cancel"].summary + ". Changes local state."
 
 
-def test_trade_cancel_description_says_paper_only_and_names_the_kill_switch():
+def test_trade_cancel_description_says_paper_only_and_promises_no_other_way():
     by_name = {tool.name: tool for tool in _session(lambda client: client.list_tools()).tools}
     text = by_name["trade_cancel"].description
     assert text.startswith("Cancel one open paper order")
-    assert "trade_kill is always available" in text and "a person cancels at a console" in text
+    assert "a person cancels at a console" in text and "trade_kill" not in text
     assert "acts on real orders" not in text
     assert text == schema.describe(tools.REGISTRY["trade_cancel"])
     verdict = tools.REGISTRY["verdict"].summary

@@ -8,8 +8,9 @@ narrower than the console:
   dashboard on port 8700, the only source of a live price, and says so, with the command that starts it,
   when the dashboard is not running.
 - In live mode the token is never returned and ``trade_confirm`` and ``trade_cancel`` refuse without building a
-  desk or logging in to a broker: a real order is typed back at a console by a person, and a person cancels it there
-  (``trade_kill`` alone still reaches real orders).
+  desk or logging in to a broker: a real order is typed back at a console by a person, and a person cancels it there.
+  ``trade_kill`` only writes the kill switch then, or when the limits cannot be read, and cancels no order: no tool
+  reaches a real one.
 - ``brokers_portfolio`` reads the configured broker with ``funds()`` and ``holdings()`` only, builds no desk and can place nothing.
 - Nothing here resumes trading, pins the limits file, resolves an unknown send or settles.
   Those stay at the console.
@@ -39,8 +40,10 @@ PAPER_MODE = "paper"
 # What a person really does: the desk shows the token only to the person who ran the preview, so the preview is run again at the console.
 CONFIRM_AT_CONSOLE = "a person runs python -m athena.brokers preview SYMBOL SIDE QTY PRICE --reason ... at a console and confirms there"
 REAL_ORDERS_AT_CONSOLE = "real orders are confirmed by a person at a console"
-CANCEL_AT_CONSOLE_HINT = "a person runs python -m athena.brokers cancel ORDER_ID at a console, or trade_kill switches trading off and cancels every open order"
+CANCEL_AT_CONSOLE_HINT = "a person runs python -m athena.brokers cancel ORDER_ID at a console, or python -m athena.brokers kill there switches trading off and cancels every open order"
 REAL_ORDERS_AT_CONSOLE_CANCEL = "real orders are cancelled by a person at a console"
+# What `trade_kill` says when it has written the switch and left the orders alone
+ORDERS_LEFT_OPEN = "no open order was cancelled, and an order already being sent may still go through; a person runs python -m athena.brokers kill at a console to cancel them"
 TOKEN_MAX = 200
 ORDER_ID_MAX = 100
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -284,12 +287,15 @@ def _confirm(args: dict) -> dict:
         return fail(REAL_ORDERS_AT_CONSOLE, CONFIRM_AT_CONSOLE)
     desk, broker = _desk()
     # `_desk` reads the limits again: a switch to live between the two reads must not reach `confirm`.
-    # Closed unless both say paper outright: a desk with no limits, or a broker that does not say `live` is False, is refused too.
-    paper_desk = getattr(getattr(desk, "limits", None), "mode", None) == PAPER_MODE
-    paper_broker = getattr(broker, "live", None) is False
-    if not (paper_desk and paper_broker):
+    if not _is_paper(desk, broker):
         return fail(REAL_ORDERS_AT_CONSOLE, CONFIRM_AT_CONSOLE)
     return ok(desk.confirm(token).to_dict())
+
+
+def _is_paper(desk: Any, broker: Any) -> bool:
+    """Closed unless both say paper outright: a desk with no limits, or a broker that does not say ``live`` is False, is not paper."""
+    paper_desk = getattr(getattr(desk, "limits", None), "mode", None) == PAPER_MODE
+    return paper_desk and getattr(broker, "live", None) is False
 
 
 def _book(args: dict) -> dict:
@@ -424,19 +430,16 @@ def _cancel(args: dict) -> dict:
     if _limits().mode == LIVE_MODE:  # decided before a desk exists, so no broker is built or logged in to
         return fail(REAL_ORDERS_AT_CONSOLE_CANCEL, CANCEL_AT_CONSOLE_HINT)
     desk, broker = _desk()
-    # as in `_confirm`: closed unless both the desk and the broker say paper outright
-    paper_desk = getattr(getattr(desk, "limits", None), "mode", None) == PAPER_MODE
-    paper_broker = getattr(broker, "live", None) is False
-    if not (paper_desk and paper_broker):
+    if not _is_paper(desk, broker):  # as in `_confirm`
         return fail(REAL_ORDERS_AT_CONSOLE_CANCEL, CANCEL_AT_CONSOLE_HINT)
     return ok(desk.cancel(order_id).to_dict())
 
 
 def _switch_off_without_a_desk(cause: Exception) -> dict:
-    """Write the kill file by hand when the desk could not be built (a broken limits file, a broker that will not log in).
+    """Write the kill file by hand: in live mode, when the limits cannot be read, or when the desk could not be built.
 
     The kill switch is only a file, and every order the desk would place is refused while it exists, so the switch can be
-    set without a desk. What cannot be done without one is cancelling the open orders, and the answer says so.
+    set without a desk. No open order is cancelled this way, and the answer says so.
     """
     reason = redact(str(cause) or type(cause).__name__)
     try:
@@ -448,10 +451,21 @@ def _switch_off_without_a_desk(cause: Exception) -> dict:
 
 
 def _kill(args: dict) -> dict:
+    """Switch trading off. Only the paper desk also cancels: a real order is cancelled by a person at a console."""
+    left_live = AthenaError(f"{REAL_ORDERS_AT_CONSOLE_CANCEL}: {ORDERS_LEFT_OPEN}")
     try:
-        desk, _broker = _desk()
+        mode = _limits().mode
+    except Exception as exc:  # noqa: BLE001 - a mode that cannot be read is not taken for paper
+        unread = redact(str(exc) or type(exc).__name__)
+        return _switch_off_without_a_desk(AthenaError(f"the limits cannot be read, so {ORDERS_LEFT_OPEN}, or in the broker's own app if that command refuses too ({unread})"))
+    if mode != PAPER_MODE:  # decided before a desk exists, so no broker is built or logged in to
+        return _switch_off_without_a_desk(left_live)
+    try:
+        desk, broker = _desk()
     except Exception as exc:  # noqa: BLE001 - whatever the reason, the switch is set by hand; if that fails too it is said not to be set
         return _switch_off_without_a_desk(exc)
+    if not _is_paper(desk, broker):  # `_desk` reads the limits again: a switch to live between the two reads must not reach `kill`
+        return _switch_off_without_a_desk(left_live)
     try:
         report = desk.kill()  # the same call as `python -m athena.brokers kill`
     except BrokerError as exc:  # the switch is written first, so trading is off even when the sweep could not finish
@@ -537,7 +551,7 @@ register(
 register(
     Tool(
         name="trade_cancel",
-        summary="Cancel one open paper order (in live mode a person cancels at a console; trade_kill is always available)",
+        summary="Cancel one open paper order (in live mode a person cancels at a console)",
         params=(Param("order_id", str, "the order id, from `athena trade orders`"),),
         run=_guarded(_cancel),
         read_only=False,
@@ -546,7 +560,7 @@ register(
 register(
     Tool(
         name="trade_kill",
-        summary="Kill switch: switch trading off and cancel open orders; always safe",
+        summary="Kill switch: switch trading off. Paper mode also cancels open paper orders; in live mode it cancels no order at the broker (a person runs python -m athena.brokers kill at a console)",
         params=(),
         run=_guarded(_kill),
         read_only=False,

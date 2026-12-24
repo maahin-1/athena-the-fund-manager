@@ -7,6 +7,7 @@ import os
 import socket
 import sys
 import threading
+import types
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -151,11 +152,13 @@ def test_the_command_runs_from_the_repository_root(monkeypatch, tmp_path):
     seen: list[Path] = []
 
     class Desk:
+        limits = types.SimpleNamespace(mode="paper")  # `trade_kill` cancels only with a desk and a broker that say paper
+
         def kill(self):
             seen.append(Path.cwd())
             return KillReport(["ath-1"])
 
-    monkeypatch.setattr(t_trade, "_desk", lambda: (Desk(), object()))
+    monkeypatch.setattr(t_trade, "_desk", lambda: (Desk(), types.SimpleNamespace(live=False)))
     assert cli.main(["trade", "kill"]) == 0
     assert seen == [root.resolve()]
     assert Path.cwd() == root.resolve()
