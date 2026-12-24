@@ -46,6 +46,8 @@ def _ts_string(path: Path, name: str) -> str:
 # Added by the owner's decision (21 December 2026), not part of the review: one sentence at the end of the coding agents paragraph, and a section on keys and settings.
 ADDED_SENTENCE = " Using a subscription this way may breach the vendor's terms and can get your account limited."
 ADDED_SECTION_HEAD = "**Adding a key and what each setting does.**"
+MODELS_SECTION_HEAD = "**Which model answers, and Connections.**"
+QUICK_SECTION_HEAD = "**Quick answers and the portfolio guide.**"
 JOBS_SECTION_HEAD = "**Background data jobs.**"
 
 
@@ -57,12 +59,16 @@ def test_help_page_is_the_reviewed_wording() -> None:
     # every reviewed heading and paragraph is there, word for word, in order; the coding agents paragraph has the one added sentence after it
     expected = [b + ADDED_SENTENCE if b.startswith("**Coding agents as models.**") else b for b in REVIEWED_HELP]
     assert kept[: len(expected)] == expected
-    assert blocks[: section_at] == expected  # the added section comes after the reviewed text
+    assert blocks[: section_at] == expected  # the added sections come after the reviewed text
     assert blocks[section_at].startswith(ADDED_SECTION_HEAD)
-    # after the settings section come its list items, then (added with the Jobs panel) one paragraph about the data jobs and its own list items
-    jobs_at = next(i for i, b in enumerate(blocks) if b.startswith(JOBS_SECTION_HEAD))
-    assert jobs_at > section_at and all(b.startswith("- **") for b in blocks[section_at + 1 : jobs_at]) and jobs_at - section_at >= 5
-    assert all(b.startswith("- **") for b in blocks[jobs_at + 1 :]) and len(blocks) - jobs_at >= 4
+    # after the reviewed text come the added sections in this order: the settings, the models and Connections (added with the chat column's badge), the quick answers and the portfolio guide, and the
+    # data jobs (added with the Jobs panel). Each is one paragraph and then its own list items, and nothing else.
+    heads = [ADDED_SECTION_HEAD, MODELS_SECTION_HEAD, QUICK_SECTION_HEAD, JOBS_SECTION_HEAD]
+    at = [next(i for i, b in enumerate(blocks) if b.startswith(head)) for head in heads]
+    assert at == sorted(at) and at[0] == section_at
+    for start, end in zip(at, [*at[1:], len(blocks)]):
+        assert all(b.startswith("- **") for b in blocks[start + 1 : end])
+        assert end - start >= 4  # the head and at least three items
     assert "\r" not in page
 
 
@@ -113,3 +119,13 @@ def test_the_help_page_tells_what_the_jobs_panel_does_and_that_the_schedule_is_o
     jobs = page[page.index(JOBS_SECTION_HEAD) :]
     for word in ("switch", "Run now", "0.25 to 744", "may have started", "Off unless you ask", "athena jobs schedule off", "network"):
         assert word in jobs, word
+
+
+def test_help_explains_connections_and_simple_answers() -> None:
+    page = (ROOT / "docs" / "help.md").read_text(encoding="utf-8")
+    models = page[page.index(MODELS_SECTION_HEAD) : page.index(QUICK_SECTION_HEAD)]
+    for word in ("Connections", "cannot be connected", "not detected", "Sign in", "Connect", "Google", "Gmail", "Codex", "Gemini CLI", "Antigravity", "never reads", "family", "API key", "coding agent"):
+        assert word in models, word
+    quick = page[page.index(QUICK_SECTION_HEAD) : page.index(JOBS_SECTION_HEAD)]
+    for word in ("not a live price", "last stored daily close", "Answer simple questions without a model", "Copy check command", "never logs in", "set", "not set"):
+        assert word in quick, word

@@ -155,6 +155,8 @@ cwd = "D:/path/to/athena"
 
 An agent with no MCP support can run `athena <command>` in a shell instead.
 
+Google Antigravity is an editor, not a command-line agent, so Athena cannot run it as a model (the dashboard's Connections tab lists it as not supported). You can use Athena from Antigravity by adding Athena's MCP server (`athena agents setup other` prints the snippet), if your Antigravity version supports MCP servers.
+
 ## Safety rules
 
 - Paper mode is the default. `trade_preview` and `trade_confirm` work on the paper desk.
