@@ -566,6 +566,13 @@ def test_trade_kill_is_still_a_card_in_live_mode(chat):
     assert result.card is not None and result.card.tool == "trade_kill"
 
 
+def test_the_kill_card_does_not_promise_to_cancel_a_live_order(chat):
+    result = chat.send("stop", FakeLLM(say("trade_kill")), FakeCall(), broker_tools=True)
+
+    assert result.card.title == "Switch trading off? Open paper orders are cancelled; live orders are not."
+    assert "python -m athena.brokers kill" in "\n".join(result.card.lines)
+
+
 def test_no_model_with_broker_tools_names_what_is_left_out(chat, monkeypatch):
     def no_models(**options):
         raise AthenaError("no models configured")

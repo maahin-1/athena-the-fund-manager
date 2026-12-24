@@ -8,8 +8,8 @@ Two rules keep the wire clean and the order desk safe:
 
 - Standard output is the protocol channel, so each call runs with ``sys.stdout`` sent to
   ``sys.stderr``. That switch is process-wide, so calls run one at a time.
-- Nothing here adds a way to send a real order: the tools are the registry's, and
-  ``trade_confirm`` and ``trade_cancel`` refuse in live mode (``trade_kill`` alone reaches real orders).
+- Nothing here adds a way to send or cancel a real order: the tools are the registry's. In live mode
+  ``trade_confirm`` and ``trade_cancel`` refuse, and ``trade_kill`` only switches trading off.
 
 Run it with ``athena mcp`` or ``python -m athena.agent.mcp``. This module is called ``mcp`` like
 the SDK it uses; the imports below are absolute, so they reach the SDK, not this file.
@@ -31,9 +31,7 @@ from mcp.server.stdio import stdio_server
 from athena.agent import paths, tools
 from athena.agent.envelope import dumps, fail
 from athena.agent.schema import (  # noqa: F401 - part of this module's names, as they were before the schema moved
-    ACTS_ON_BROKER_TOOLS,
     CHANGES_STATE,
-    CHANGES_STATE_AND_BROKER,
     SPENDS_MODEL_CALLS,
     describe,
     input_schema,
@@ -43,9 +41,9 @@ from athena.agent.schema import (  # noqa: F401 - part of this module's names, a
 SERVER_NAME = "athena"
 INSTRUCTIONS = (
     "Athena fund manager. Every tool answers with one JSON object: {ok, data, as_of} when it worked, "
-    "{ok: false, error, hint} when it did not. No tool sends a real order: in live mode a person "
-    "confirms at a console. A `disclaimer` field comes with a rating: pass it on with any rating "
-    "you repeat."
+    "{ok: false, error, hint} when it did not. No tool sends or cancels a real order: in live mode a "
+    "person does both at a console. A `disclaimer` field comes with a rating: pass it on with any "
+    "rating you repeat."
 )
 # The MCP hints that the registry does not carry, in one place so what a client asks a person to approve
 # is decided here and nowhere else. ``destructiveHint``: the tool cancels orders or stops a running process.
