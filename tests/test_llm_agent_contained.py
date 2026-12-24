@@ -291,7 +291,8 @@ def test_codex_reply_from_last_agent_message(tmp_path):
     items = ({"id": "a", "type": "agent_message", "text": "first draft"},)
     client, runner = codex(tmp_path, codex_out("the ₹ answer", items=items))
     assert client.complete("s", "u") == "the ₹ answer"
-    assert client.last_usage == {"prompt_tokens": 13, "completion_tokens": 4, "total_tokens": 17}
+    # cached_input_tokens (3) is part of input_tokens (10), so it is not added again
+    assert client.last_usage == {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14}
     attempt = client.last_attempts[0]
     assert attempt == {"n": 1, "model": "codex:default", "outcome": "ok", "status": None, "retry": False, "detail": "",
                        "contained": True, "sandbox": "read-only", "tools_observed": []}
@@ -301,7 +302,7 @@ def test_codex_reply_from_last_agent_message(tmp_path):
 def test_codex_reply_function_returns_the_four_parts():
     reply, usage, tools, problem = ac._codex_reply(codex_out("hi").encode())
     assert (reply, tools, problem) == ("hi", [], "")
-    assert usage == {"prompt_tokens": 13, "completion_tokens": 4, "total_tokens": 17}
+    assert usage == {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14}
 
 
 @pytest.mark.parametrize("usage", [None, {}, "x", {"input_tokens": "9"}, {"input_tokens": True, "output_tokens": -1}])

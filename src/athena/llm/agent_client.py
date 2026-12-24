@@ -488,7 +488,8 @@ def _codex_reply(stdout: bytes) -> tuple[str, dict[str, int], list[str], str]:
             elif kind == "item.completed" and item_type == "agent_message":
                 message = item.get("text")  # type: ignore[union-attr]
         elif kind == "turn.completed":
-            usage = _usage_of(event.get("usage"), ("input_tokens", "cached_input_tokens"), "output_tokens")
+            # cached_input_tokens is the cached part of input_tokens, not tokens on top of it
+            usage = _usage_of(event.get("usage"), ("input_tokens",), "output_tokens")
         elif kind in ("turn.failed", "error") and not vendor:
             vendor = _vendor_problem(_error_text(event))
     if tooled:
