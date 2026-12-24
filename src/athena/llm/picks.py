@@ -117,10 +117,17 @@ def _unwrap(source: str) -> str:
     return text
 
 
+def _by_contained_agent(source: str) -> bool:
+    """Whether ``source`` (``route:model``) is a coding agent whose tools cannot be switched off."""
+    spec = AGENTS.get(source.partition(":")[0].strip().lower())
+    return spec is not None and spec.contained
+
+
 def models_used(calls: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """One row per role from the run envelope's calls (design 3.9): the specialist, judge and chat first, then any other
     role in the order first seen. A call with no role is not a row. ``fallback`` is true when an answering source,
-    with ``cache (...)`` unwrapped, differs from the one asked."""
+    with ``cache (...)`` unwrapped, differs from the one asked. A row also holds ``contained: True`` (and otherwise no
+    such key) when a contained agent gave any of its answers."""
     by_role: dict[str, dict[str, Any]] = {}
     for call in calls:
         role = str(call.get("role") or "")
@@ -143,6 +150,9 @@ def models_used(calls: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
         row["badge"] = badge_dict(describe(row["asked"]))
         row["answered_badges"] = [badge_dict(describe(a)) for a in row["answered"]]
     return [
-        {key: row[key] for key in ("role", "asked", "answered", "fallback", "from_cache", "badge", "answered_badges")}
+        {
+            **{key: row[key] for key in ("role", "asked", "answered", "fallback", "from_cache", "badge", "answered_badges")},
+            **({"contained": True} if any(map(_by_contained_agent, row["answered"])) else {}),
+        }
         for row in rows
     ]
