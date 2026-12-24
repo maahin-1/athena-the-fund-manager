@@ -3,6 +3,7 @@ import {
   type ModelsStatus, type SettingsForm,
 } from '../settings';
 import { el } from './base';
+import { PickerPanel } from './pickerview';
 import { checkbox, json, row, section, why } from './viewkit';
 
 interface ChatSettings {
@@ -19,8 +20,10 @@ export class SettingsView {
   private chat: ChatSettings | null = null;
   private problem = '';
   private disposed = false;
+  private readonly picker: PickerPanel;
 
-  constructor() {
+  constructor(opts: { openConnections?: () => void } = {}) {
+    this.picker = new PickerPanel(opts);
     this.paint();
     void this.refresh();
   }
@@ -62,6 +65,7 @@ export class SettingsView {
     } catch {
       this.problem = 'the server could not be reached';
     }
+    void this.picker.refresh(); // the judge rule and the provider order both change what the picker may offer and refuse
     await this.refresh();
   }
 
@@ -97,7 +101,7 @@ export class SettingsView {
       return;
     }
     if (s.settingsProblem) this.element.append(el('div', 'note pf-bad', s.settingsProblem));
-    this.element.append(this.providersSection(s), this.judgeSection(s), this.chatSection(s));
+    this.element.append(this.providersSection(s), this.picker.element, this.judgeSection(s), this.chatSection(s)); // the picker keeps its own state, so the same element is mounted on every paint
   }
 
   private providersSection(s: ModelsStatus): HTMLElement {
@@ -157,5 +161,6 @@ export class SettingsView {
 
   dispose(): void {
     this.disposed = true;
+    this.picker.dispose();
   }
 }
