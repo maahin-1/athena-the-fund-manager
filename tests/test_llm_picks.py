@@ -65,7 +65,7 @@ def test_validate_refuses_unknown_role_route_bad_id_and_unusable_route():
     assert picks.ROLES == ("specialist", "judge", "chat")
     assert picks.validate({"specialist": ok, "judge": None}, settings, ALL_USABLE, None) is None
     assert picks.validate({"resolver": ok}, settings, ALL_USABLE, None) == "That role cannot be picked."
-    assert picks.validate({"chat": Pick("codex", "x")}, settings, ALL_USABLE, None) == "That route is not one this program knows."
+    assert picks.validate({"chat": Pick("mystery", "x")}, settings, ALL_USABLE, None) == "That route is not one this program knows."
     assert picks.validate({"chat": Pick("custom:gone", "x")}, settings, ALL_USABLE, None) == (
         "That route is not one this program knows.")
     bad_id = picks.validate({"chat": Pick("openai", "bad id; rm")}, settings, ALL_USABLE, None)
@@ -85,7 +85,9 @@ def test_route_ok():
     assert picks.route_ok("custom:ollama", {"ollama"})
     assert not picks.route_ok("custom:ollama", set())
     assert not picks.route_ok("custom:", {""})
-    assert not picks.route_ok("codex", ()) and not picks.route_ok("", ())
+    assert picks.route_ok("codex", ()) and picks.route_ok("gemini-cli", ())
+    assert picks.ROUTE_LABELS["codex"] == "Codex" and picks.ROUTE_LABELS["gemini-cli"] == "Gemini CLI"
+    assert not picks.route_ok("mystery", ()) and not picks.route_ok("", ())
 
 
 def _call(role, asked, answered, origin="live", outcome="answered"):

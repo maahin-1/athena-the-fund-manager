@@ -9,13 +9,14 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
-from athena.llm.agent_client import MODEL_ID
+from athena.llm.agent_client import AGENTS, MODEL_ID
 from athena.llm.custom import _MSG_MODEL
 from athena.llm.families import FAMILY_NAMES, UNKNOWN, badge_dict, describe, family_of
 from athena.llm.store import PROVIDER_NAMES, ModelSettings, Pick
 
 ROLES = ("specialist", "judge", "chat")
-ROUTE_LABELS = {"openrouter": "OpenRouter", "nvidia": "NVIDIA", "openai": "OpenAI", "claude-code": "Claude Code"}
+ROUTE_LABELS = {"openrouter": "OpenRouter", "nvidia": "NVIDIA", "openai": "OpenAI", "claude-code": "Claude Code", "codex": "Codex",
+                "gemini-cli": "Gemini CLI"}
 
 _MSG_ROLE = "That role cannot be picked."
 _MSG_ROUTE = "That route is not one this program knows."
@@ -27,13 +28,13 @@ _MSG_NOT_CONNECTED = "{label} is not connected: {reason}. Connect it in the Conn
 
 
 def route_ok(route: str, custom_ids: Collection[str]) -> bool:
-    """A provider, ``claude-code`` or ``custom:<id>`` of an other API that exists."""
+    """A provider, a coding agent or ``custom:<id>`` of an other API that exists."""
     if not isinstance(route, str):
         return False
     if route.startswith("custom:"):
         conn_id = route[len("custom:"):]
         return bool(conn_id) and conn_id in custom_ids
-    return route in PROVIDER_NAMES or route == "claude-code"
+    return route in PROVIDER_NAMES or route in AGENTS
 
 
 def _source(pick: Pick) -> str:
