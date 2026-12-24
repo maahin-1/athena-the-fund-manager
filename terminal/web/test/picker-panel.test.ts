@@ -304,6 +304,25 @@ describe('PickerPanel', () => {
     expect(p.element.querySelector('.picker-tools-note')!.textContent).toBe('Other coding tools are not supported.');
   });
 
+  describe('a long selected text', () => {
+    it('is in the select\'s title (tooltip), for the saved pick and after a change', async () => {
+      current = view({ picks: { specialist: sonnetPick, judge: null, chat: null } });
+      const p = await make();
+      expect(select(p, 'specialist').title).toBe('sonnet · subscription');
+      expect(select(p, 'judge').title).toBe('Automatic');
+      choose(select(p, 'judge'), 'openai gpt-5.4');
+      expect(select(p, 'judge').title).toBe('gpt-5.4 · paid');
+      choose(select(p, 'judge'), '__other__');
+      expect(select(p, 'judge').title).toBe('Other model id…');
+    });
+
+    it('is also in the title for a typed pick the list does not offer', async () => {
+      current = view({ picks: { specialist: { ...sonnetPick, model: 'my-typed-model-9' }, judge: null, chat: null } });
+      const p = await make();
+      expect(select(p, 'specialist').title).toBe('my-typed-model-9 · via Claude Code');
+    });
+  });
+
   describe('routes that are not connected', () => {
     const off = (p: PickerPanel): HTMLElement[] => [...p.element.querySelectorAll<HTMLElement>('.picker-route-off')];
 

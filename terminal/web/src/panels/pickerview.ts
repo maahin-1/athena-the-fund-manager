@@ -315,6 +315,7 @@ export class PickerPanel {
       select.append(new Option('Other model id…', OTHER_VALUE));
     }
     select.value = usable ? (this.sel[role] ?? AUTOMATIC_VALUE) : AUTOMATIC_VALUE;
+    select.title = select.options[select.selectedIndex]?.text ?? ''; // the column is narrow: the select may cut the text, the tooltip keeps all of it
     select.addEventListener('change', () => {
       this.sel[role] = select.value;
       if (role === 'chat') this.fallback[role] = true;

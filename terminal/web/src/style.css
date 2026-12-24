@@ -825,7 +825,7 @@ abbr.fact { text-decoration: underline dotted; cursor: help; }
 /* model picker (Settings view) */
 .picker-role { display: flex; flex-direction: column; gap: 2px; border-top: 1px solid var(--border); padding-top: 4px; }
 .picker-name { min-width: 56px; }
-.picker-select, .picker-other-route, .picker-other-id { flex: 1; min-width: 100px; max-width: 100%; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 3px; padding: 2px 4px; font: inherit; }
+.picker-select, .picker-other-route, .picker-other-id { flex: 1; min-width: 100px; max-width: 100%; box-sizing: border-box; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 3px; padding: 2px 4px; font: inherit; }
 .picker-badge { display: flex; flex-wrap: wrap; gap: 0 10px; }
 .picker-badge-id { font-family: Consolas, monospace; overflow-wrap: anywhere; }
 .picker-problem, .picker-view-problem, .picker-issue, .picker-conflict, .picker-id-note, .picker-unsupported, .picker-tools-note, .picker-empty-text, .picker-route-off, .picker-same-family { overflow-wrap: anywhere; }
@@ -833,7 +833,16 @@ abbr.fact { text-decoration: underline dotted; cursor: help; }
 .picker-conflict:empty, .picker-id-note:empty { display: none; }
 .picker-save { align-self: flex-start; }
 /* connections area of the chat column */
-.conn { display: flex; flex-direction: column; gap: 8px; }
+.conn { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+/* Other APIs: every field shrinks with the column (it can be about 180 px wide) and nothing makes the view scroll sideways */
+.conn-custom, .conn-tools { min-width: 0; }
+.conn-custom-form, .conn-custom-row { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.conn-custom-row { border-top: 1px solid var(--border); padding-top: 4px; }
+.conn-custom-field { min-width: 0; }
+.conn-custom-field input, .conn-custom-key-input { flex: 1 1 80px; width: 100%; min-width: 0; max-width: 100%; box-sizing: border-box; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 3px; padding: 2px 4px; font: inherit; }
+.conn-actions .conn-custom-key-input { width: auto; }
+.conn-custom-field-name { flex: 0 0 auto; }
+.conn-custom-url-text, .conn-custom-models-text, .conn-custom-problem { min-width: 0; overflow-wrap: anywhere; }
 .conn-top { justify-content: flex-end; }
 .conn-provider, .conn-agent, .conn-unsup { border-top: 1px solid var(--border); padding-top: 4px; display: flex; flex-direction: column; gap: 4px; }
 .conn-head { justify-content: space-between; }
