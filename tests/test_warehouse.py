@@ -6,7 +6,7 @@ from athena.contracts import AthenaError
 from athena.pit.bhavcopy import BhavcopyStore, Row
 from athena.warehouse.build import format_status
 from athena.warehouse.ingest import MAX_CONSECUTIVE_FAILURES, ingest_prices, ingest_universe, ready_through, universe_rows
-from athena.warehouse.warehouse import Warehouse
+from athena.warehouse.warehouse import Warehouse, weekdays
 
 IST = timezone(timedelta(hours=5, minutes=30))
 NOW = datetime(2026, 10, 12, 20, 30, tzinfo=IST)  # a Monday evening, after the file is out
@@ -143,6 +143,36 @@ def test_missing_days_before_a_run_that_gave_up_are_not_judged():
     summary = ingest_prices(w, store, date(2026, 8, 3), NOW, until=date(2026, 8, 7))
     assert w.day_status(date(2026, 8, 3), date(2026, 8, 7)) == {date(2026, 8, 3): "pending", date(2026, 8, 4): "pending"}
     assert summary["stopped"] and summary["no_session"] == 0 and store.forgotten == [date(2026, 8, 3), date(2026, 8, 4)]
+
+
+def nightly(missing, last_night):
+    """One run on the evening of each weekday from 1 June 2026 to `last_night`, as the nightly job makes them, with no file for the
+    days in `missing`. Returns the warehouse, the store, and for each night whether that run said it stopped."""
+    w = Warehouse(":memory:")
+    since = date(2026, 5, 25)
+    store = FakeStore({day: {"TCS": row("TCS")} for day in weekdays(since, last_night) if day not in missing})
+    stopped = {}
+    for night in weekdays(date(2026, 6, 1), last_night):
+        stopped[night] = ingest_prices(w, store, since, datetime(night.year, night.month, night.day, 20, 30, tzinfo=IST))["stopped"]
+    return w, store, stopped
+
+
+def test_nightly_runs_through_a_long_outage_record_no_holiday():
+    first, last = date(2026, 6, 1), date(2026, 8, 14)  # no file from 1 June on; 1 June is more than 30 days old from 2 July
+    w, store, stopped = nightly(set(weekdays(first, last)), last)
+    assert set(w.day_status(first, last).values()) == {"pending"}
+    assert [night for night, said in stopped.items() if said] == weekdays(date(2026, 7, 2), last)
+    assert set(store.forgotten) == set(weekdays(first, last - timedelta(days=31)))  # every day that grew old is asked for again
+
+
+@pytest.mark.parametrize("length, expected", [(1, "no_session"), (3, "no_session"), (4, "pending")])
+def test_nightly_runs_settle_a_short_closure_as_holidays_and_never_a_longer_one(length, expected):
+    closed = weekdays(date(2026, 6, 3), date(2026, 6, 8))[:length]  # Wednesday 3 June on; files before and after
+    w, store, stopped = nightly(set(closed), date(2026, 7, 31))
+    status = w.day_status(closed[0], closed[-1])
+    assert [status[day] for day in closed] == [expected] * length
+    assert any(stopped.values()) is (expected == "pending")
+    assert set(store.forgotten) == (set(closed) if expected == "pending" else set())
 
 
 def test_a_refused_day_is_a_gap_and_three_in_a_row_stop_the_run():

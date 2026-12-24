@@ -38,22 +38,25 @@ def ingest_prices(
 ) -> dict[str, Any]:
     """Load every weekday from `since` to `until` (default: the latest ready day) that is not already settled. A day already
     loaded or known to have no session is skipped; a pending day is asked for again. A missing file makes a day a holiday only
-    when the day is more than `HOLIDAY_AFTER_DAYS` old and no more than `MAX_HOLIDAY_RUN` such days come together; a longer
-    run stays pending and sets `stopped`, and the later days are still loaded. Returns what happened."""
+    when the day is more than `HOLIDAY_AFTER_DAYS` old and the unbroken run of missing days it starts or belongs to, the recent
+    days at its end counted, is no longer than `MAX_HOLIDAY_RUN`; in a longer run the older days stay pending and `stopped` is
+    set, and the later days are still loaded. Returns what happened."""
     ready = ready_through(now)
     last = min(until, ready) if until else ready
     known = warehouse.day_status(since, last)
     summary: dict[str, Any] = {"loaded": 0, "no_session": 0, "pending": 0, "failed": [], "skipped": 0, "stopped": False}
     streak = 0
     run: list[date] = []  # older days with no file, not yet judged
+    tail: list[date] = []  # recent days with no file that follow them without a break: already pending, but part of the run's length
 
     def judge_run(complete: bool = True) -> None:
         """Holidays when few came together; pending when there are more, or when the loading gave up before their end."""
-        long = len(run) > MAX_HOLIDAY_RUN
+        length = len(run) + len(tail)
+        long = length > MAX_HOLIDAY_RUN
         status = NO_SESSION if complete and not long else PENDING
         if long:
             summary["stopped"] = True
-            on_progress(f"{len(run)} weekdays in a row from {run[0]} have no file: too many to be holidays")
+            on_progress(f"{length} weekdays in a row from {run[0]} have no file: too many to be holidays")
         for missing in run:
             if status == PENDING:
                 store.forget_missing(missing)
@@ -61,6 +64,7 @@ def ingest_prices(
             summary[status] += 1
             on_progress(f"{missing}: no file ({status})")
         run.clear()
+        tail.clear()
 
     for day in weekdays(since, last):
         if known.get(day) in (LOADED, NO_SESSION):
@@ -88,6 +92,8 @@ def ingest_prices(
         elif settled:
             run.append(day)
         else:
+            if run:
+                tail.append(day)
             warehouse.mark_day(day, PENDING, now)
             summary[PENDING] += 1
             on_progress(f"{day}: no file ({PENDING})")
