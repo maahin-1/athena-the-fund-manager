@@ -131,6 +131,14 @@ def check_base_url(value: str) -> str:
         address = ipaddress.IPv4Address(host)
     except ValueError:
         address = None
+        try:  # a decimal, hex or octal spelling (2130706433, 0x7f000001, 0177.0.0.1, 127.1) that a name lookup turns into an address
+            address = ipaddress.IPv4Address(socket.inet_ntoa(socket.inet_aton(host)))
+        except (OSError, ValueError):
+            pass
+        if address is not None:
+            if address.is_global and not (address.is_private or address.is_multicast or address.is_reserved):
+                raise ValueError(_MSG_SHAPE)  # a public address is written as four numbers with dots
+            host = ""  # the address checks below refuse it
     if address is not None:
         if host != "127.0.0.1" and (
             not address.is_global or address.is_private or address.is_loopback or address.is_link_local
@@ -161,6 +169,14 @@ def _address(text: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
     return address
 
 
+_NAT64 = (ipaddress.IPv6Network("64:ff9b::/96"), ipaddress.IPv6Network("64:ff9b:1::/48"))
+
+
+def _is_nat64(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """A NAT64 address (the well-known prefix and the local-use one) carries an IPv4 address inside it, so on a network with NAT64 it can reach a private host; the guard does not use it."""
+    return isinstance(address, ipaddress.IPv6Address) and any(address in network for network in _NAT64)
+
+
 def _checked_addresses(host: str, resolver: Resolver) -> list[str]:
     """The addresses ``host`` resolves to now, every one of them allowed (all loopback for a local host, else all global).
     Raises a non-retryable ``ProviderError`` otherwise."""
@@ -176,7 +192,7 @@ def _checked_addresses(host: str, resolver: Resolver) -> list[str]:
     if host in _LOCAL_HOSTS:
         ok = all(a.is_loopback for a in parsed)  # type: ignore[union-attr]
     else:
-        ok = all(a.is_global for a in parsed)  # type: ignore[union-attr]
+        ok = all(a.is_global and not _is_nat64(a) for a in parsed)  # type: ignore[union-attr]
     if not ok:
         raise ProviderError(_MSG_PRIVATE_NOW, retryable=False)
     return [a.split("%", 1)[0] for a in answers]
