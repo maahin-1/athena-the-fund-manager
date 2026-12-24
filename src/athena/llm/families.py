@@ -76,7 +76,10 @@ def _parse(source: str) -> tuple[str, str, str]:
     if head in _AGENTS:
         return head, tail if colon else "", ""
     provider = ""
-    if colon and head in _PROVIDERS:
+    if colon and head == "custom" and ":" in tail:
+        custom_id, _, text = tail.partition(":")
+        provider = f"custom:{custom_id}"
+    elif colon and head in _PROVIDERS:
         provider, text = head, tail
     vendor, slash, model = text.partition("/")
     if slash and vendor in _VENDORS:
