@@ -1,4 +1,4 @@
-import { customBody, customIdProblem, CUSTOM_LIMITS, OTHER_TOOLS_TITLE, readCustomConns, readOtherToolsNote, REFUSE, type CustomConn } from '../connections';
+import { customBody, customIdProblem, CUSTOM_LIMITS, OTHER_TOOLS_TITLE, readCustomConns, readOtherToolsNote, REFUSE, typedIdsUnreadable, type CustomConn } from '../connections';
 import { el } from './base';
 import { json, row, section, why } from './viewkit';
 
@@ -35,7 +35,8 @@ export class CustomApis {
       const r = await fetch('/api/models/picker');
       const body = await json(r);
       if (this.disposed) return;
-      if (r.ok) {
+      if (r.ok && typedIdsUnreadable(body)) this.loadProblem = 'the server sent a model picker this page cannot read';
+      else if (r.ok) {
         this.conns = readCustomConns(body);
         this.note = readOtherToolsNote(body);
         this.loadProblem = '';
@@ -144,8 +145,8 @@ export class CustomApis {
     this.idInput.value = c.id;
     this.labelInput.value = c.label;
     this.urlInput.value = c.baseUrl;
-    this.retype = c.listed !== undefined;
-    this.modelsInput.value = c.models.join(', ');
+    this.retype = c.listed !== undefined && !c.typedIds; // a listed connection shows the server's ids: without the typed ones they must be typed again
+    this.modelsInput.value = (c.typedIds ?? c.models).join(', ');
     this.keyInput.value = ''; // a key is never shown, so there is nothing to edit
     this.actionProblem = '';
     this.paint();

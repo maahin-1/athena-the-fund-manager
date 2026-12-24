@@ -38,6 +38,12 @@ describe('readPicker', () => {
     expect(readPicker(raw({ judge_other_family: 'yes' }))).toBeNull();
   });
 
+  it('takes the typed ids of an other API only as a list of strings, on the route or in its custom block', () => {
+    const custom = (over: Record<string, unknown>) => readPicker(raw({ routes: [route('custom:ollama', 'Ollama', [], { kind: 'custom', ...over })] }));
+    for (const good of [{}, { typed_ids: [] }, { typed_ids: ['llama3.1:8b'] }, { custom: { typed_ids: ['a', 'b'] } }, { custom: {} }]) expect(custom(good), JSON.stringify(good)).not.toBeNull();
+    for (const bad of [{ typed_ids: 'a' }, { typed_ids: null }, { typed_ids: [1] }, { custom: { typed_ids: 'a' } }]) expect(custom(bad), JSON.stringify(bad)).toBeNull();
+  });
+
   it('reads a well formed view', () => {
     const v = view({ picks: { specialist: { route: 'claude-code', model: 'sonnet', fallback: true, badge: { family_name: 'Anthropic', line: 'Claude', route: 'agent', bad: 3 }, cost: 'subscription', issue: null }, judge: null, chat: null } });
     expect(v.routes).toHaveLength(4);

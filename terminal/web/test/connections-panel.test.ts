@@ -72,6 +72,8 @@ let login: { status: number; body: unknown };
 let checkAnswer: Record<string, unknown>;
 let ackAnswer: { status: number; body: unknown; then?: Record<string, unknown> };
 let calls: { method: string; url: string; body: Record<string, unknown> | null }[];
+let refreshPosts: number[]; // the statuses the next refresh requests get; 202 when none is left
+let refreshState: string;
 let opened: ReturnType<typeof vi.spyOn>;
 
 beforeEach(() => {
@@ -86,7 +88,9 @@ beforeEach(() => {
   checkAnswer = { state: 'idle', agent: null, result: null };
   ackAnswer = { status: 200, body: {} };
   calls = [];
-  opened = vi.spyOn(window, 'open').mockImplementation(() => null);
+  refreshPosts = [];
+  refreshState = 'idle';
+  opened =vi.spyOn(window, 'open').mockImplementation(() => null);
   vi.stubGlobal(
     'fetch',
     vi.fn(async (url: string, init?: RequestInit) => {
@@ -104,6 +108,7 @@ beforeEach(() => {
       if (url === '/api/models/check') return respond(method === 'POST' ? 202 : 200, checkAnswer);
       if (url.startsWith('/api/models/keys/')) return method === 'PUT' ? respond(204, null) : respond(200, {});
       if (url === '/api/models/settings') return respond(200, {});
+      if (url === '/api/models/refresh') return method === 'POST' ? respond(refreshPosts.shift() ?? 202, {}) : respond(200, { state: refreshState, routes: null, result: null });
       if (url === '/api/models/picker') return respond(200, picker);
       if (url.startsWith('/api/models/custom/')) return method === 'PUT' && url.endsWith('/key') ? respond(204, null) : respond(customAnswer.status, customAnswer.body);
       return respond(404, {});
@@ -177,7 +182,7 @@ describe('connecting OpenRouter', () => {
     expect(saves()).toHaveLength(1);
     expect(saves()[0]).toMatchObject({ method: 'PUT' });
     expect(saves()[0]!.body).toEqual({
-      enabled: { openrouter: true, nvidia: true, openai: false, 'claude-code': false, codex: false, 'gemini-cli': false },
+      enabled: { openrouter: true, nvidia: true, openai: false, 'claude-code': false }, // no contained switch: none was changed
       order: ['openrouter', 'nvidia', 'openai'],
       agent: null,
       judge_other_family: true,
@@ -480,6 +485,34 @@ describe('contained coding agents (Codex and Gemini CLI)', () => {
     expect(saves()[0]!.body).toMatchObject({ enabled: { codex: false } });
   });
 
+  it('with both contained agents on and unacknowledged, each can still be switched off: only that switch is sent', async () => {
+    conn = connections({ agents: [agent(), codex({ enabled: true }), gemini({ enabled: true })] });
+    models = modelsStatus({ agents: [mAgent(), mAgent({ name: 'codex', enabled: true }), mAgent({ name: 'gemini-cli', enabled: true })] });
+    await open();
+    toggle().click();
+    await settle();
+    inRow<HTMLInputElement>('.conn-agent-on input', 'gemini-cli').click();
+    await settle();
+    const sent = saves().map((c) => c.body!.enabled as Record<string, boolean>);
+    expect(sent[0]).toMatchObject({ codex: false });
+    expect(sent[0]).not.toHaveProperty('gemini-cli');
+    expect(sent[1]).toMatchObject({ 'gemini-cli': false });
+    expect(sent[1]).not.toHaveProperty('codex');
+  });
+
+  it('another change sends no contained switch and never names a contained agent as the chosen one', async () => {
+    conn = connections({ providers: [prov({ state: 'off' })], agents: [codex({ enabled: true, chosen: true })] });
+    models = modelsStatus({ agents: [mAgent({ name: 'codex', enabled: true, chosen: true }), mAgent({ name: 'gemini-cli', enabled: true })] });
+    await open();
+    q<HTMLInputElement>('.conn-provider[data-provider="openrouter"] .conn-provider-on input').click();
+    await settle();
+    const body = saves()[0]!.body!;
+    expect(body.enabled).toMatchObject({ openrouter: true });
+    expect(body.enabled).not.toHaveProperty('codex');
+    expect(body.enabled).not.toHaveProperty('gemini-cli');
+    expect(body.agent).toBeNull();
+  });
+
   it('check button names the plan', async () => {
     conn = connections({ agents: [agent(), acked(), gemini({ state: 'needs_check', acknowledged: true })] });
     await open();
@@ -513,15 +546,16 @@ describe('contained coding agents (Codex and Gemini CLI)', () => {
     checkAnswer = { state: 'done', agent: 'codex', result: { ok: true, data: { agent: 'codex', version: '', reason: '' } } };
     conn = connections({ agents: [codex({ state: 'ready', acknowledged: true, probe: { result: 'blocked', at: new Date(2026, 11, 24, 14, 2).toISOString() } })] });
     await settle(POLL_MS);
-    expect(inRow('.conn-probe').textContent).toBe('Sandbox probe: blocked, 24 Dec 14:02 (one probe, one path; not a guarantee)');
+    expect(inRow('.conn-probe').textContent).toBe('Sandbox probe: a tool was tried and the file’s content was not seen, 24 Dec 14:02 (one probe, one path; not a guarantee)');
     expect(inRow('.conn-check-result').textContent).toBe('the probe finished'); // not "passed": a probe never changes the check
   });
 
   it('probe result drawn with textContent', async () => {
     const at = new Date(2026, 11, 24, 9, 5).toISOString();
     const rows: [string, string][] = [
-      ['read', 'Sandbox probe: it read a file outside its folder, 24 Dec 09:05 (one probe, one path; not a guarantee)'],
-      ['did_not_try', 'Sandbox probe: it did not try, 24 Dec 09:05 (one probe, one path; not a guarantee)'],
+      ['read', 'Sandbox probe: the content of a file outside its folder was seen, 24 Dec 09:05 (one probe, one path; not a guarantee)'],
+      ['blocked', 'Sandbox probe: a tool was tried and the file’s content was not seen, 24 Dec 09:05 (one probe, one path; not a guarantee)'],
+      ['did_not_try', 'Sandbox probe: no attempt to read the file was seen, 24 Dec 09:05 (one probe, one path; not a guarantee)'],
       ['failed', 'Sandbox probe: the probe did not finish, 24 Dec 09:05 (one probe, one path; not a guarantee)'],
     ];
     conn = connections({ agents: [codex({ state: 'ready', acknowledged: true })] });
@@ -970,5 +1004,105 @@ describe('the model lists are asked for again when a connection changes', () => 
     q<HTMLButtonElement>('.conn-custom-row[data-custom="ollama"] .conn-custom-edit').click();
     expect(q<HTMLInputElement>('.conn-custom-models').value).toBe('');
     expect(q('.conn-custom-retype').textContent).toContain('type the model ids again');
+  });
+
+  const detected = ['a', 'b', 'c'].map((id) => ({ model: id, label: id, cost: 'local', family: 'unknown', family_name: 'Unknown', line: 'Unknown', source: 'detected', group: 'chat' }));
+  const editModels = (): HTMLInputElement => {
+    q<HTMLButtonElement>('.conn-custom-row[data-custom="ollama"] .conn-custom-edit').click();
+    return q<HTMLInputElement>('.conn-custom-models');
+  };
+
+  it.each([
+    ['on the route', { typed_ids: ['llama3.1:8b', 'qwen2.5:14b'] }],
+    ['in its custom block', { custom: { typed_ids: ['llama3.1:8b', 'qwen2.5:14b'] } }],
+  ])('Edit is prefilled from the typed ids the server sent %s', async (_where, extra) => {
+    picker = pickerView({ routes: [customRoute({ models: detected, ...extra })] });
+    await open();
+    expect(q('.conn-custom-row[data-custom="ollama"] .conn-custom-models-text').textContent).toBe('3 models listed by the server');
+    expect(editModels().value).toBe('llama3.1:8b, qwen2.5:14b');
+    expect(q('.conn-custom-retype')).toBeNull();
+  });
+
+  it('with no typed ids Edit asks for them again', async () => {
+    picker = pickerView({ routes: [customRoute({ models: detected, typed_ids: [] })] });
+    await open();
+    expect(editModels().value).toBe('');
+    expect(q('.conn-custom-retype').textContent).toContain('type the model ids again');
+  });
+
+  it.each([
+    ['a string', { typed_ids: 'llama3.1:8b' }],
+    ['a list with a number', { typed_ids: ['a', 5] }],
+    ['null', { typed_ids: null }],
+    ['a wrong one in the custom block', { custom: { typed_ids: {} } }],
+  ])('typed ids of another type (%s) are a view this page cannot read', async (_what, extra) => {
+    picker = pickerView({ routes: [customRoute(extra)] });
+    await open();
+    expect(q('.conn-custom-problem').textContent).toBe('the server sent a model picker this page cannot read');
+    expect(q('.conn-custom-row')).toBeNull();
+  });
+});
+
+describe('a list asked for while a refresh is running', () => {
+  const posted = () => calls.filter((c) => c.method === 'POST' && c.url === '/api/models/refresh').map((c) => c.body!.routes);
+  const nvidia = () => connections({ providers: [prov({ name: 'nvidia', connect: ['key'], state: 'connected' })] });
+  const saveKey = async (): Promise<void> => {
+    q<HTMLInputElement>('.conn-provider[data-provider="nvidia"] .conn-key-input').value = 'nv-1';
+    q<HTMLButtonElement>('.conn-provider[data-provider="nvidia"] .conn-key-save').click();
+    await settle();
+  };
+
+  it('is asked for again when the running job has ended, so a corrected key is read', async () => {
+    conn = nvidia();
+    refreshPosts = [409];
+    refreshState = 'running';
+    await open();
+    await saveKey();
+    expect(posted()).toEqual([['nvidia']]);
+    await settle(POLL_MS * 3);
+    expect(posted()).toHaveLength(1); // still running: only the state is asked
+    refreshState = 'done';
+    await settle(POLL_MS);
+    expect(posted()).toEqual([['nvidia'], ['nvidia']]);
+    const polls = gets('/api/models/refresh');
+    await settle(POLL_MS * 4);
+    expect(posted()).toHaveLength(2);
+    expect(gets('/api/models/refresh')).toBe(polls); // nothing is left waiting
+  });
+
+  it('two such requests are sent once, together, and a second 409 waits again', async () => {
+    conn = nvidia();
+    refreshPosts = [409, 409, 409];
+    refreshState = 'running';
+    await open();
+    await saveKey();
+    fillForm();
+    q<HTMLButtonElement>('.conn-custom-save').click();
+    await settle();
+    refreshState = 'done';
+    await settle(POLL_MS);
+    expect(posted().slice(2)).toEqual([['nvidia', 'custom:ollama']]);
+    await settle(POLL_MS);
+    expect(posted().slice(3)).toEqual([['nvidia', 'custom:ollama']]); // that one was accepted
+    await settle(POLL_MS * 4);
+    expect(posted()).toHaveLength(4);
+  });
+
+  it('gives up when the state cannot be read, and stops when the view is closed', async () => {
+    conn = nvidia();
+    refreshPosts = [409];
+    refreshState = 'unreadable';
+    await open();
+    await saveKey();
+    await settle(POLL_MS * 20);
+    expect(gets('/api/models/refresh')).toBe(5);
+    expect(posted()).toHaveLength(1);
+    refreshPosts = [409];
+    refreshState = 'running';
+    await saveKey();
+    view!.dispose();
+    const polls = gets('/api/models/refresh');
+    await settle(POLL_MS * 4);
+    expect(gets('/api/models/refresh')).toBe(polls);
   });
 });

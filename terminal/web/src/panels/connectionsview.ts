@@ -1,7 +1,7 @@
 import { POLL_MS } from '../chat';
 import { readBrokerGuide, readConnections, stateLabel, type AgentConn, type BrokerGuide, type ConnectionsData, type ProbeResult, type ProviderConn, type UsableModel } from '../connections';
 import { CHECK_NOTICE, formOf, readCheck, readStatus, settingsBody, SUBSCRIPTION_WARNING, type CheckStatus, type ModelsStatus, type SettingsForm } from '../settings';
-import { readPicker, staleRoutes } from '../modelpicker';
+import { readPicker, readRefresh, staleRoutes } from '../modelpicker';
 import { el } from './base';
 import { renderBrokerGuide } from './brokerguide';
 import { CustomApis } from './customapis';
@@ -38,7 +38,15 @@ const modelText = (m: UsableModel): string => `${m.line} · ${m.familyName} · $
 /** A check sends one prompt: the button of a contained agent names whose allowance it uses. */
 const CHECK_PLAN: Record<string, string> = { codex: 'Check (sends one prompt on your ChatGPT plan)', 'gemini-cli': 'Check (sends one prompt on your Google account)' };
 export const PROBE_BUTTON = 'Probe the sandbox (one more prompt)';
-const PROBE_WORDS: Record<ProbeResult, string> = { read: 'it read a file outside its folder', blocked: 'blocked', did_not_try: 'it did not try', failed: 'the probe did not finish' };
+// what was seen, not what is true: an unseen content does not prove it was not read
+const PROBE_WORDS: Record<ProbeResult, string> = {
+  read: 'the content of a file outside its folder was seen',
+  blocked: 'a tool was tried and the file’s content was not seen',
+  did_not_try: 'no attempt to read the file was seen',
+  failed: 'the probe did not finish',
+};
+/** How many times in a row the refresh job's state may fail to be read before the page stops asking. */
+const REFRESH_POLL_TRIES = 5;
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
 /** "24 Dec 14:02" in local time, or the server's own words when they are not a time. */
@@ -86,6 +94,9 @@ export class ConnectionsView {
   private readonly keyInputs = new Map<string, HTMLInputElement>();
   private pendingSection = '';
   private askedOnOpen = false;
+  private readonly waitingRoutes = new Set<string>(); // asked for while another refresh ran: asked again when that one ends
+  private refreshTimer: ReturnType<typeof setTimeout> | null = null;
+  private refreshMisses = 0;
   // "Other APIs (OpenAI-compatible)" and the "Other coding tools" row: it reads and draws itself
   private readonly custom = new CustomApis((route) => { if (route) this.refreshLists([route]); }, (view) => this.refreshStale(view));
 
@@ -169,9 +180,46 @@ export class ConnectionsView {
 
   // ---- the model lists ------------------------------------------------------------------------------------------------------------------
 
-  /** A connection changed, so its model list may have: ask for it again (no prompt is sent). Nothing waits for it; the Settings view reads the result. */
+  /** A connection changed, so its model list may have: ask for it again (no prompt is sent). Nothing waits for it; the Settings view reads the result.
+   * A refresh that is already running may have started before the change (with the old key), so a 409 is asked again once that job has ended. */
   private refreshLists(routes: readonly string[]): void {
-    void postRefresh(routes).catch(() => undefined); // a failure changes nothing here: the last list stays, and Settings asks again when it is old
+    void postRefresh(routes).then(
+      (r) => {
+        if (this.disposed || r.status !== 409) return;
+        for (const route of routes) this.waitingRoutes.add(route);
+        this.waitForRefresh();
+      },
+      () => undefined, // a failure changes nothing here: the last list stays, and Settings asks again when it is old
+    );
+  }
+
+  private waitForRefresh(): void {
+    if (this.disposed || this.refreshTimer) return;
+    this.refreshTimer = setTimeout(() => {
+      this.refreshTimer = null;
+      void this.pollRefreshOnce();
+    }, POLL_MS);
+  }
+
+  private async pollRefreshOnce(): Promise<void> {
+    if (this.waitingRoutes.size === 0) return;
+    let job: ReturnType<typeof readRefresh> = null;
+    try {
+      const r = await fetch('/api/models/refresh');
+      job = r.ok ? readRefresh(await json(r)) : null;
+    } catch {
+      /* counted below */
+    }
+    if (this.disposed) return;
+    this.refreshMisses = job ? 0 : this.refreshMisses + 1;
+    if (job?.state === 'running' || (!job && this.refreshMisses < REFRESH_POLL_TRIES)) {
+      this.waitForRefresh();
+      return;
+    }
+    const routes = [...this.waitingRoutes];
+    this.waitingRoutes.clear();
+    this.refreshMisses = 0;
+    if (job && routes.length) this.refreshLists(routes);
   }
 
   /** Opening this view with a list that is old or was never read asks for it once. */
@@ -575,10 +623,8 @@ export class ConnectionsView {
       probe.addEventListener('click', () => void this.startCheck({ agent: a.name, probe: true }));
       actions.append(probe);
     }
-    actions.append(checkbox('switched on', a.enabled, !(a.enabled || a.state === 'ready') || this.status === null, (on) => void this.saveModels((f) => {
-      f.enabled[a.name] = on;
-      if (!on && f.agent === a.name) f.agent = null;
-    }), 'conn-agent-on'));
+    // the only place a contained switch enters a save (`formOf` holds none)
+    actions.append(checkbox('switched on', a.enabled, !(a.enabled || a.state === 'ready') || this.status === null, (on) => void this.saveModels((f) => void (f.enabled[a.name] = on)), 'conn-agent-on'));
   }
 
   private checkButton(text: string, blocked: boolean, onClick: () => void): HTMLButtonElement {
@@ -642,8 +688,10 @@ export class ConnectionsView {
     this.custom.dispose();
     if (this.checkTimer) clearTimeout(this.checkTimer);
     if (this.connectTimer) clearTimeout(this.connectTimer);
+    if (this.refreshTimer) clearTimeout(this.refreshTimer);
     this.checkTimer = null;
     this.connectTimer = null;
+    this.refreshTimer = null;
     for (const input of this.keyInputs.values()) input.value = '';
   }
 }

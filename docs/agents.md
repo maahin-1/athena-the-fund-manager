@@ -95,6 +95,7 @@ A checked and chosen Claude Code answers first for the analysts and the judge (`
 - **Warning first.** Its row in Connections shows a warning; ticking "I have read this" stores the version of that text in `.athena/agent_acks.json`. Without it the agent cannot be switched on, checked or used, whatever `models.json` says. "Withdraw" removes the acceptance first, then switches the agent off, forgets its check and clears the picks that name it.
 - **Check.** `athena models check --agent codex` (or `gemini-cli`) sends one prompt asking the agent to repeat a random token. It passes only if the reply holds the token, no tool event was seen and the scratch folder holds only what Athena put there.
 - **Broker data.** With broker tools on, a contained agent is not used; the chat uses its usual models, or fails the turn when the pick has fallback off.
+- **What stays open.** Athena can refuse only the tool use the agent reports in its output. Gemini CLI may load its own env files, settings, hooks and extensions from its home folder. Only what Athena reads from the broker is kept back: broker data the person types or pastes into chat is not filtered. Codex's web search is switched off by argument.
 - **Each run.** A new empty scratch folder, an environment cut to what the program needs to run and find its own login (no API key; proxy and certificate variables are passed on), a 120 second limit with the whole process tree killed, and the prompt on standard input only. The system prompt travels in the same input between fixed delimiters.
 - **Fail closed.** The reply is read from the agent's JSON events against a short allowlist. A tool, or an event or item of an unknown kind, refuses the reply; it is not retried and that model is skipped for 6 hours. Only the names of the event or item types are recorded, never their content.
 - **Sandbox probe (optional).** After a passed check, "Probe the sandbox" (`athena models check --agent codex --probe`) sends one more prompt asking the agent to read a random token from a file outside its scratch folder. The result is `read`, `blocked` (it tried a tool and the token did not come back) or `did_not_try`; a run that did not finish is reported as a failure. It gates nothing. One probe of one path is not a guarantee.
@@ -108,10 +109,11 @@ Athena starts it as:
 ```
 codex exec --json --color never --sandbox read-only --ephemeral --skip-git-repo-check
       --ignore-user-config --ignore-rules --no-subagents -C <scratch>
+      -c web_search=disabled
       --disable <feature> ... [-m <model>] -
 ```
 
-- The disabled features are `shell_tool`, `unified_exec`, `view_image`, `apps`, `plugins`, `browser_use`, `browser_use_external`, `computer_use`, `in_app_browser`, `image_generation`, `memories`, `hooks`, `multi_agent`, `goals`, `tool_suggest` and `daemon_auto_start`. `--search` is never passed. `CODEX_HOME` is passed on so that Codex finds its own login.
+- The disabled features are `shell_tool`, `unified_exec`, `unified_exec_tty`, `view_image`, `apps`, `plugins`, `remote_plugin`, `browser_use`, `browser_use_external`, `browser_use_full_cdp_access`, `computer_use`, `in_app_browser`, `in_app_local_automation`, `image_generation`, `memories`, `hooks`, `multi_agent`, `multi_agent_v2`, `goals`, `tool_suggest`, `skill_mcp_dependency_install`, `workspace_dependencies`, `shell_snapshot`, `sleep_tool` and `daemon_auto_start`. `code_mode_host` stays on. `--search` is never passed, and `-c web_search=disabled` switches off the web search that Codex otherwise has by default. `CODEX_HOME` is passed on so that Codex finds its own login.
 - **What stays open.** `apply_patch` and code mode cannot be removed. Whether the read-only sandbox blocks reading files on Windows is not established, and Athena assumes it does not. Whatever a tool reads has reached OpenAI before Athena can refuse the reply.
 - **Live check.** The automated tests use fake programs and send nothing to Codex. Running Check in Connections is what shows that Codex works with these options on your computer.
 

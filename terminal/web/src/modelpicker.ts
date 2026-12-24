@@ -98,6 +98,13 @@ function readModel(m: unknown): PickerModel | null {
   return { model, label: str(label) || model, cost: str(cost) ?? 'unknown', family, familyName: str(familyName) || family, line: str(line) ?? '', source, group };
 }
 
+/** The model ids a person typed for an other API (`typed_ids`), on the route object or in its `custom` block. Undefined when the server sent none, null when it is not a list of strings. */
+export function readTypedIds(route: Record<string, unknown>): string[] | null | undefined {
+  const v = route.typed_ids !== undefined ? route.typed_ids : isObject(route.custom) ? route.custom.typed_ids : undefined;
+  if (v === undefined) return undefined;
+  return Array.isArray(v) && v.every((id) => typeof id === 'string') ? (v as string[]) : null;
+}
+
 function readRoute(r: unknown): PickerRoute | null {
   if (!isObject(r) || typeof r.route !== 'string' || !r.route || typeof r.usable !== 'boolean' || !Array.isArray(r.models)) return null;
   const models: PickerModel[] = [];
@@ -109,6 +116,7 @@ function readRoute(r: unknown): PickerRoute | null {
   const kind = r.kind === 'agent' || r.kind === 'custom' ? r.kind : 'api';
   const list = r.list === undefined ? null : readList(r.list);
   if (r.list !== undefined && !list) return null;
+  if (kind === 'custom' && readTypedIds(r) === null) return null;
   return { route: r.route, label: str(r.label) || r.route, kind, usable: r.usable, state: str(r.state) ?? '', reason: str(r.reason) ?? '', privateOk: r.private_ok === true, models, list };
 }
 

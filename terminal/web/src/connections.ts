@@ -1,4 +1,5 @@
 import { readBadge, type ModelBadge } from './chat';
+import { readTypedIds } from './modelpicker';
 
 /** The Connections view's data and wording, with no DOM. Nothing here holds a key, a token or a broker value: the server says "connected", "set" or "not set", and every reader copies only the fields named
  * here, so a field the server should not have sent (a planted `key` or `token`) goes no further. Everything the server says is untrusted text: the views draw it with `textContent` only. */
@@ -251,6 +252,8 @@ export interface CustomConn {
   key: 'set' | 'not set';
   /** How many models the server listed itself, when it did: `models` then does not hold the typed ids. */
   listed?: number;
+  /** The ids as the person typed them, when the server sent any. */
+  typedIds?: string[];
 }
 
 /** What the Connections view says about other coding tools when the server sent no note of its own. Design section 3.7. */
@@ -292,6 +295,8 @@ function readCustomConn(v: unknown): CustomConn | null {
   if (!isObject(v) || v.kind !== 'custom' || typeof v.route !== 'string' || !v.route.startsWith('custom:')) return null;
   const id = v.route.slice('custom:'.length);
   if (!CUSTOM_ID.test(id) || typeof v.base_url !== 'string' || !v.base_url) return null;
+  const typed = readTypedIds(v);
+  if (typed === null) return null;
   const models: string[] = [];
   let listed = 0;
   for (const m of Array.isArray(v.models) ? v.models : []) {
@@ -300,10 +305,16 @@ function readCustomConn(v: unknown): CustomConn | null {
     else models.push(m.model);
   }
   // Only the exact word "set" reads as set; anything else, a key value included, is dropped and reads as "not set".
-  return { id, label: str(v.label, id), baseUrl: v.base_url, models, key: v.key === 'set' ? 'set' : 'not set', ...(listed ? { listed } : {}) };
+  return { id, label: str(v.label, id), baseUrl: v.base_url, models, key: v.key === 'set' ? 'set' : 'not set', ...(listed ? { listed } : {}), ...(typed?.length ? { typedIds: [...typed] } : {}) };
 }
 
-/** The other APIs in what `GET /api/models/picker` answers. Malformed rows are skipped, and no field but the five above is copied. */
+/** Whether an other API in the view carries `typed_ids` of another type: the page then says it cannot read the view, rather than drop the row unsaid. */
+export function typedIdsUnreadable(view: unknown): boolean {
+  if (!isObject(view) || !Array.isArray(view.routes)) return false;
+  return view.routes.some((r) => isObject(r) && r.kind === 'custom' && readTypedIds(r) === null);
+}
+
+/** The other APIs in what `GET /api/models/picker` answers. Malformed rows are skipped, and no field but those of `CustomConn` is copied. */
 export function readCustomConns(view: unknown): CustomConn[] {
   if (!isObject(view) || !Array.isArray(view.routes)) return [];
   const out: CustomConn[] = [];

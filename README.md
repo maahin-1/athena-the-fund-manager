@@ -18,7 +18,7 @@ It is built for one independent investor who wants an institutional-style resear
 
 - **Code computes, models interpret.** Every ratio, growth rate and valuation is arithmetic done in code. The language models only read the results, and a check rejects any number they cite that is not in the data.
 - **Valuation on Aswath Damodaran's method.** Cost of capital, industry benchmarks, country risk, distress and option dilution follow his published workbooks, and every input is listed on the page. See [Built on Damodaran's valuation method](#built-on-damodarans-valuation-method).
-- **Works with your coding agent or your API key.** The `athena` command and an MCP server give any coding agent the same tools, and the dashboard has a chat column that runs them. Models are reached by an API key (OpenRouter first) or by Claude Code. See [Use Athena from a coding agent](#use-athena-from-a-coding-agent) and [Chat, portfolio and settings in the dashboard](#chat-portfolio-and-settings-in-the-dashboard).
+- **Works with your coding agent or your API key.** The `athena` command and an MCP server give any coding agent the same tools, and the dashboard has a chat column that runs them. Models are reached by an API key (OpenRouter first) or by a coding agent you already use (Claude Code, Codex or Gemini CLI). See [Use Athena from a coding agent](#use-athena-from-a-coding-agent) and [Chat, portfolio and settings in the dashboard](#chat-portfolio-and-settings-in-the-dashboard).
 - **Free data only.** NSE and BSE archives, the exchange's XBRL filings, AMFI, Yahoo Finance and Damodaran's datasets. No paid data vendor. See [Free data only](#free-data-only-no-paid-vendors).
 - **Negative results are published.** The analysts, a time-series forecasting model and 21 valuation rules were tested against plain baselines. None showed reliable skill, so conviction is capped. See [What we tested, and what did not work](#what-we-tested-and-what-did-not-work).
 - **Built like production software.** More than 5,700 offline tests across Python, Rust and TypeScript, point-in-time data so nothing from the future leaks in, and a CI gate that pins the test counts.
@@ -223,9 +223,11 @@ The terminal has two columns at its right edge, each of which collapses to a thi
 
 > **Placeholder for the maintainer:** a screenshot of a real chat conversation with a confirm card belongs here. It needs a real model, so it is not included yet.
 
-**Connections** shows which model routes are usable and lets you connect them: OpenRouter (sign in with your OpenRouter account, or paste a key), OpenAI and NVIDIA keys, and the Claude Code coding agent (installed, signed in, switched on, checked). Codex, Gemini CLI and Antigravity are listed as not supported, each with the reason. A key is shown back only as "set" or "not set". "Other APIs (OpenAI-compatible)" adds up to four connections to another vendor's API or to a model server on this computer. The broker guide and the notes are here too.
+**Connections** shows which model routes are usable and lets you connect them: OpenRouter (sign in with your OpenRouter account, or paste a key), OpenAI and NVIDIA keys, and the coding agents (installed, signed in, checked, switched on): Claude Code, and Codex and Gemini CLI, which run contained after you accept their warning. Antigravity is listed as not supported, with the reason. A key is shown back only as "set" or "not set". "Other APIs (OpenAI-compatible)" adds up to four connections to another vendor's API or to a model server on this computer. The broker guide and the notes are here too.
 
 ![Connections: OpenRouter, OpenAI and NVIDIA keys, Claude Code, and the routes that are not supported (top of the tab)](assets/dashboard-connections.png)
+
+The screenshot above was taken before Codex and Gemini CLI could be picked.
 
 **Settings** keep the provider order, the judge preference and the chat options (broker tools, free model tiers, quick answers). The providers are listed in the order saved in that install; the built-in order is OpenRouter, then NVIDIA, then OpenAI.
 
@@ -248,13 +250,13 @@ The terminal has two columns at its right edge, each of which collapses to a thi
 Two routes, chosen in the dashboard settings and shown by `athena models status`:
 
 1. **An API key.** OpenRouter comes first in every tier, then NVIDIA NIM, then OpenAI. A key can go in your local settings file or be entered in the dashboard, which stores it in `.athena/keys.json`. A key in the settings file wins over a stored one. No route or tool returns a key.
-2. **A coding agent.** Athena can run your installed **Claude Code** headless, with its tools turned off, as the model for the analysts and the judge. It is off until you switch it on, and `athena models check` (or the Check button) must pass for that program and version first. Background readers of filings keep using API keys when any is set.
+2. **A coding agent.** Athena can run your installed coding agent headless as a model. Every agent is off until you switch it on, and `athena models check` (or the Check button) must pass for that program and version first. Background readers of filings keep using API keys when any is set.
+   - **Claude Code** runs with its own tools turned off, as the model for the analysts and the judge.
+   - **Codex** and **Gemini CLI** run *contained*, because their own tools cannot all be switched off. Each runs in an empty folder without your API keys (Codex in its read-only sandbox, Gemini CLI with a policy that asks it to deny every tool), and an answer in which the agent reports a tool use is refused. You accept a warning for each in Connections first, and each answers only where you pick it. They are not sent what Athena reads from your broker; broker data you type or paste into the chat is not filtered. A tool can still read a file before the answer is refused. **Gemini CLI has never been run with Athena**: its support is built from its documentation. Details: [docs/agents.md](docs/agents.md#a-coding-agent-as-the-model).
 
 > **Vendor terms.** Using a subscription this way may breach the vendor's terms and can get your account limited. Athena asks you to accept this before it switches an agent on or checks it. Use an API key where the vendor asks for one.
 
-Only Claude Code is supported. **Codex** is not: its `apply_patch` tool is added from the model's own description and no option removes it, so it cannot be run with its tools off (a read-only sandbox limits what the tool does; it does not turn it off). **Gemini CLI** is not: it was not installed where this was written, so no option that turns its tools off was checked. `athena models status` and the settings page give the same reasons. Codex and Gemini CLI can still use Athena as MCP clients (see above); this is only about using them as Athena's own model.
-
-**Other coding tools and other APIs.** No other command-line tool (Codex, opencode and so on) can be added as a model, because Athena cannot check that its own tools are switched off. For another vendor's models, add its OpenAI-compatible API in the dashboard's Connections tab (up to four; `https://`, or `http://` only for `127.0.0.1` or `localhost`) and pick one of its models in Settings. A connection on this computer can serve chat that includes broker data; a remote one never does. Details: [docs/agents.md](docs/agents.md#other-openai-compatible-apis).
+**Other coding tools and other APIs.** No other command-line tool (opencode and so on) can be added as a model, because Athena cannot check that its own tools are switched off. For another vendor's models, add its OpenAI-compatible API in the dashboard's Connections tab (up to four; `https://`, or `http://` only for `127.0.0.1` or `localhost`) and pick one of its models in Settings. A connection on this computer can serve chat that includes broker data; a remote one never does. Details: [docs/agents.md](docs/agents.md#other-openai-compatible-apis).
 
 **Judge from another model family.** A setting, off by default, asks for a judge from a different family than the models that served the analysts, so that the judge does not favour its own family's arguments. If no such model is set up, the status says so and the judge runs in the normal order. Each verdict records which model judged it.
 
@@ -352,7 +354,7 @@ scripts\terminal.ps1 -Fake    # deterministic fake prices, no broker needed
 
 **Brokers.** Paper trading is the default. See [Brokers and orders](#brokers-and-orders).
 
-**First run.** The dashboard opens with a "Before you start" screen. Add a model key or pick a coding agent in the chat column's Settings; see [How Athena reaches a model](#how-athena-reaches-a-model).
+**First run.** The dashboard opens with a "Before you start" screen. Add a model key or set up a coding agent in the chat column's Connections tab; see [How Athena reaches a model](#how-athena-reaches-a-model).
 
 The older Streamlit dashboard also still runs:
 
@@ -368,7 +370,7 @@ All settings live in `.env`; [`.env.example`](.env.example) lists every key and 
 
 | Key | Needed for |
 | --- | --- |
-| `NVIDIA_API_KEY`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY` | The LLM analysts, the judge and the chat (at least one is needed, unless a coding agent is set up). The dashboard's Settings can store these keys instead. |
+| `NVIDIA_API_KEY`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY` | The LLM analysts, the judge and the chat (at least one is needed, unless a coding agent is set up). The dashboard's Connections tab can store these keys instead. |
 | `ANGEL_API_KEY`, `ANGEL_CLIENT_CODE`, `ANGEL_PIN`, `ANGEL_TOTP_SECRET` | The live price and options stream (read-only). |
 | `KITE_API_KEY` and related keys | Optional Zerodha connection. |
 | `FRED_API_KEY`, `HF_TOKEN` | Optional extras. |
@@ -437,7 +439,7 @@ Not by itself. Research verdicts, the live stream, the portfolio column and the 
 NSE-listed stocks and ETFs, plus index and stock futures and options (NFO) for the derivatives views. Bonds and mutual funds are on the roadmap.
 
 ### Which AI models does it use?
-Any OpenAI-compatible provider, with OpenRouter first, then NVIDIA NIM and OpenAI, routed by tier: cheap, mid, strong and judge. You can also use Claude Code as the model, after a check and a warning about vendor terms; Codex and Gemini CLI cannot be used that way. In Settings you can pick the model for the analysts, the judge and the chat. A monthly call ceiling and a reply cache keep costs bounded.
+Any OpenAI-compatible provider, with OpenRouter first, then NVIDIA NIM and OpenAI, routed by tier: cheap, mid, strong and judge. You can also use a coding agent as the model, after a check and a warning about vendor terms: Claude Code with its tools off, or Codex and Gemini CLI contained (Gemini CLI has never been run with Athena). In Settings you can pick the model for the analysts, the judge and the chat. A monthly call ceiling and a reply cache keep costs bounded.
 
 ### Can I use Athena from Claude Code, Codex or another coding agent?
 Yes, as tools: `athena agents setup <agent>` prints the MCP configuration. See [Use Athena from a coding agent](#use-athena-from-a-coding-agent).

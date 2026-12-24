@@ -106,12 +106,14 @@ export interface SettingsForm {
   acknowledged: boolean; // the warning's box
 }
 
-/** The form the status describes, to change one thing in and save. With no saved order it holds none (an empty list), so the router's built-in order stays in force until a person moves a provider. */
+/** The form the status describes, to change one thing in and save. With no saved order it holds none (an empty list), so the router's built-in order stays in force until a person moves a provider.
+ * It holds no contained agent's switch: the server reads `enable=codex` as a new switch-on and refuses it without a current acknowledgement, so only a switch the person changes is added. A contained agent is never `agent`. */
 export function formOf(s: ModelsStatus, acknowledged: boolean): SettingsForm {
   const enabled: Record<string, boolean> = {};
+  const agents = s.agents.filter((a) => !CONTAINED_AGENTS.includes(a.name));
   for (const p of s.providers) enabled[p.name] = p.enabled;
-  for (const a of s.agents) enabled[a.name] = a.enabled;
-  return { enabled, order: s.orderSaved ? [...s.order] : [], agent: s.agents.find((a) => a.chosen)?.name ?? null, judgeOtherFamily: s.judgeOtherFamily, acknowledged };
+  for (const a of agents) enabled[a.name] = a.enabled;
+  return { enabled, order: s.orderSaved ? [...s.order] : [], agent: agents.find((a) => a.chosen)?.name ?? null, judgeOtherFamily: s.judgeOtherFamily, acknowledged };
 }
 
 /** The body of `PUT /api/models/settings`. `acknowledged` is in it only when a coding agent is switched on and the box is ticked. */
