@@ -1,0 +1,432 @@
+"""The helper's model picker operations: the view, saving the picks, other APIs and their keys. Nothing here calls out, and no
+reply, log line or file this module writes to the screen holds a key."""
+from __future__ import annotations
+
+import json
+import logging
+import socket
+
+import pytest
+import requests
+
+from athena import connections, terminal_models
+from athena.agent import tools
+from athena.fallback import HealthRegistry
+from athena.llm import custom, store
+from athena.llm.store import ModelSettings, Pick
+
+KEY = "sk-custom-1234567890abcdef"
+OPENAI_KEY = "sk-openai-1234567890abcdef"
+OPENROUTER_KEY = "sk-or-1234567890abcdef"
+
+
+@pytest.fixture(autouse=True)
+def no_outside_call(monkeypatch):
+    """Nothing here may reach the network or a name server."""
+    def unfaked(*args, **kwargs):
+        pytest.fail("an unfaked network call")
+
+    monkeypatch.setattr(requests, "post", unfaked)
+    monkeypatch.setattr(requests.Session, "request", unfaked)
+    monkeypatch.setattr(socket, "getaddrinfo", unfaked)
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    """Every path in a temporary folder; no provider key and no coding agent. Returns the paths."""
+    paths = {
+        "models": tmp_path / "models.json", "keys": tmp_path / "keys.json", "checks": tmp_path / "checks.json",
+        "health": tmp_path / "llm_health.json",
+    }
+    for name, attribute in (("models", "MODELS_PATH"), ("keys", "KEYS_PATH"), ("checks", "CHECKS_PATH"), ("health", "HEALTH_PATH")):
+        monkeypatch.setattr(terminal_models, attribute, paths[name])
+    monkeypatch.setattr(tools, "KEYS_PATH", paths["keys"])
+    monkeypatch.setattr(connections, "KEYS_PATH", paths["keys"])
+    monkeypatch.setattr(connections, "SETTINGS_PATH", paths["models"])
+    monkeypatch.setattr(connections, "CHECKS_PATH", paths["checks"])
+    monkeypatch.setattr(connections, "CHAT_SETTINGS_PATH", tmp_path / "chat_settings.json")
+    monkeypatch.setattr(connections, "ENV_FILE", tmp_path / "absent.cfg")
+    monkeypatch.setattr(connections, "ENVIRON", {})
+    monkeypatch.setattr(connections, "find_agent", lambda name, path=None: None)
+    monkeypatch.setattr(connections, "check_passed", lambda name, exe, path=None, runner=None: False)
+    monkeypatch.setattr(terminal_models, "ENV_FILE", tmp_path / "absent.cfg")
+    for name in store.KEY_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    tools.reset_secret_cache()
+    return paths
+
+
+def run(capsys, op, *args):
+    """The envelope an operation printed, and everything it wrote."""
+    assert op(list(args)) == 0
+    captured = capsys.readouterr()
+    return json.loads(captured.out), captured.out + captured.err
+
+
+def connect(world, **keys):
+    """Set provider keys by name (``openai``, ``openrouter``, ``nvidia``)."""
+    names = {"openai": "OPENAI_API_KEY", "openrouter": "OPENROUTER_API_KEY", "nvidia": "NVIDIA_API_KEY"}
+    for provider, value in keys.items():
+        store.set_key(names[provider], value, world["keys"])
+
+
+def words(**roles):
+    """The nine words in the fixed order; a role not given is Automatic."""
+    out = []
+    for role in ("specialist", "judge", "chat"):
+        pick = roles.get(role)
+        if pick is None:
+            out += [f"{role}.route=none", f"{role}.model=none", f"{role}.fallback=true"]
+        else:
+            route, model, *rest = pick
+            out += [f"{role}.route={route}", f"{role}.model={model}", f"{role}.fallback={'false' if rest and not rest[0] else 'true'}"]
+    return out
+
+
+def save_custom(capsys, conn_id="ollama", base_url="http://127.0.0.1:11434/v1", models=("llama3.1:8b",), label="Ollama on this PC"):
+    return run(capsys, terminal_models.custom_save, f"id={conn_id}", f"label={label}", f"base_url={base_url}", *[f"model={m}" for m in models])
+
+
+# ---- the view --------------------------------------------------------------------------------------------------------------------------
+
+VIEW_KEYS = {"roles", "routes", "picks", "judge_other_family", "analyst_family", "conflict", "custom_tools_note", "problem"}
+
+
+def test_picker_view_shape(world, capsys):
+    connect(world, openai=OPENAI_KEY)
+    reply, _ = run(capsys, terminal_models.models_picker)
+    data = reply["data"]
+    assert reply["ok"] is True and set(data) == VIEW_KEYS
+    assert data["roles"] == ["specialist", "judge", "chat"]
+    assert all(isinstance(row["usable"], bool) and row["route"] and row["label"] and row["kind"] in ("api", "agent", "custom") for row in data["routes"])
+    names = [row["route"] for row in data["routes"]]
+    assert {"openrouter", "nvidia", "openai", "claude-code", "codex", "gemini-cli"} <= set(names)
+    openai = next(row for row in data["routes"] if row["route"] == "openai")
+    assert openai["usable"] is True and openai["state"] == "connected" and openai["kind"] == "api"
+    model = next(m for m in openai["models"] if m["model"] == "gpt-5.4")
+    assert model["cost"] == "paid" and model["family"] == "openai" and model["family_name"] == "OpenAI" and model["line"] == "GPT"
+    assert data["custom_tools_note"] == connections.CUSTOM_TOOLS_NOTE
+    assert data["judge_other_family"] is False and data["conflict"] is None and data["problem"] is None
+
+
+def test_picker_disabled_when_nothing_connected(world, capsys):
+    data = run(capsys, terminal_models.models_picker)[0]["data"]
+    assert all(row["usable"] is False and row["models"] == [] for row in data["routes"])
+    assert data["picks"] == {"specialist": None, "judge": None, "chat": None}
+    unusable = {row["route"]: row for row in data["routes"]}
+    assert unusable["codex"]["state"] == "not_supported" and unusable["codex"]["reason"]
+    assert unusable["openai"]["state"] == "needs_key" and unusable["openai"]["reason"]
+
+
+def test_a_connected_coding_agent_lists_its_models(world, capsys, monkeypatch):
+    monkeypatch.setattr(connections, "find_agent", lambda name, path=None: "C:/bin/claude.exe" if name == "claude-code" else None)
+    monkeypatch.setattr(connections, "check_passed", lambda name, exe, path=None, runner=None: name == "claude-code")
+    store.save_settings(ModelSettings({"claude-code": True}, (), "claude-code", False), world["models"])
+    data = run(capsys, terminal_models.models_picker)[0]["data"]
+    row = next(r for r in data["routes"] if r["route"] == "claude-code")
+    assert row["usable"] is True and row["kind"] == "agent" and row["state"] == "connected"
+    assert {"default", "opus", "sonnet", "haiku"} <= {m["model"] for m in row["models"]}
+    sonnet = next(m for m in row["models"] if m["model"] == "sonnet")
+    assert sonnet["family"] == "anthropic" and sonnet["cost"] == "subscription"
+
+
+def test_picker_shows_degraded_pick_issue(world, capsys):
+    connect(world, openai=OPENAI_KEY)
+    store.save_settings(ModelSettings({}, (), None, False, picks={"judge": Pick("openai", "gpt-5.4", True)}), world["models"])
+    HealthRegistry(world["health"]).mark_degraded("openai:gpt-5.4", "HTTP 404 " + "x" * 400)
+    data = run(capsys, terminal_models.models_picker)[0]["data"]
+    pick = data["picks"]["judge"]
+    assert pick["route"] == "openai" and pick["model"] == "gpt-5.4" and pick["fallback"] is True
+    assert pick["badge"]["family"] == "openai" and pick["cost"] == "paid"
+    assert pick["issue"].startswith("OpenAI refused gpt-5.4 (HTTP 404") and pick["issue"].endswith("Pick another model.")
+    assert "may have been removed" in pick["issue"] and len(pick["issue"]) < 330
+    assert data["picks"]["specialist"] is None
+
+
+def test_a_healthy_pick_has_no_issue(world, capsys):
+    connect(world, openai=OPENAI_KEY)
+    store.save_settings(ModelSettings({}, (), None, False, picks={"chat": Pick("openai", "gpt-5.4-mini", False)}), world["models"])
+    pick = run(capsys, terminal_models.models_picker)[0]["data"]["picks"]["chat"]
+    assert pick["issue"] is None and pick["fallback"] is False
+
+
+def test_a_pick_whose_route_lost_its_key_says_so(world, capsys):
+    store.save_settings(ModelSettings({}, (), None, False, picks={"chat": Pick("openai", "gpt-5.4-mini", True)}), world["models"])
+    issue = run(capsys, terminal_models.models_picker)[0]["data"]["picks"]["chat"]["issue"]
+    assert issue.startswith("OpenAI is not connected:") and "Connections" in issue
+
+
+def test_picker_view_has_the_family_conflict_when_the_rule_is_on(world, capsys):
+    connect(world, openai=OPENAI_KEY, openrouter=OPENROUTER_KEY)
+    store.save_settings(ModelSettings({}, (), None, True, picks={
+        "specialist": Pick("openai", "gpt-5.4", True), "judge": Pick("openrouter", "openai/gpt-6.1-sol", True)}), world["models"])
+    data = run(capsys, terminal_models.models_picker)[0]["data"]
+    assert data["judge_other_family"] is True and data["analyst_family"] == "openai"
+    assert data["conflict"].startswith('While "Judge from another family" is on') and "both are OpenAI" in data["conflict"]
+
+
+def test_an_other_api_is_a_route_with_its_state(world, capsys):
+    save_custom(capsys)
+    save_custom(capsys, "remote", "https://api.example.com/v1", ("some-model",), "Remote")
+    run(capsys, terminal_models.custom_key_set, "id=remote", KEY)
+    data = run(capsys, terminal_models.models_picker)[0]["data"]
+    rows = {row["route"]: row for row in data["routes"]}
+    local, remote = rows["custom:ollama"], rows["custom:remote"]
+    assert local["kind"] == "custom" and local["usable"] is True and local["state"] == "connected" and local["label"] == "Ollama on this PC"
+    assert local["base_url"] == "http://127.0.0.1:11434/v1" and local["key"] == "not set" and local["private_ok"] is True
+    assert local["models"][0]["model"] == "llama3.1:8b" and local["models"][0]["family"] == "meta" and local["models"][0]["cost"] == "local"
+    assert remote["key"] == "set" and remote["private_ok"] is False and remote["models"][0]["cost"] == "unknown"
+    assert KEY not in json.dumps(data)
+
+
+def test_picker_makes_no_network_call(world, capsys):
+    connect(world, openai=OPENAI_KEY)
+    save_custom(capsys)
+    assert run(capsys, terminal_models.models_picker)[0]["ok"] is True  # the autouse guard fails the test on any call
+
+
+# ---- picks -----------------------------------------------------------------------------------------------------------------------------
+
+def test_picks_save_round_trip(world, capsys):
+    connect(world, openai=OPENAI_KEY, openrouter=OPENROUTER_KEY)
+    save_custom(capsys)
+    reply, _ = run(capsys, terminal_models.picks_save, *words(
+        specialist=("openrouter", "anthropic/claude-sonnet-5.5"), judge=("openai", "gpt-5.4", False), chat=("custom:ollama", "llama3.1:8b")))
+    assert reply["ok"] is True
+    picks = reply["data"]["picks"]
+    assert picks["specialist"]["route"] == "openrouter" and picks["specialist"]["fallback"] is True
+    assert picks["judge"]["fallback"] is False and picks["judge"]["badge"]["family"] == "openai"
+    assert picks["chat"]["model"] == "llama3.1:8b" and picks["chat"]["route"] == "custom:ollama"
+    saved = store.load_settings(world["models"])
+    assert saved.picks == {"specialist": Pick("openrouter", "anthropic/claude-sonnet-5.5", True), "judge": Pick("openai", "gpt-5.4", False),
+                           "chat": Pick("custom:ollama", "llama3.1:8b", True)}
+    assert len(saved.custom) == 1  # the connections are kept
+    again = run(capsys, terminal_models.picks_save, *words(judge=("openai", "gpt-5.4")))[0]["data"]["picks"]
+    assert again["specialist"] is None and again["chat"] is None and again["judge"]["route"] == "openai"
+    assert store.load_settings(world["models"]).picks == {"judge": Pick("openai", "gpt-5.4", True)}
+
+
+def test_a_role_with_no_route_ignores_its_model_and_fallback(world, capsys):
+    reply, _ = run(capsys, terminal_models.picks_save, "specialist.route=none", "specialist.model=%%%", "specialist.fallback=maybe",
+                   *words()[3:])
+    assert reply["ok"] is True and reply["data"]["picks"] == {"specialist": None, "judge": None, "chat": None}
+
+
+def test_picks_save_keeps_other_settings(world, capsys):
+    connect(world, openai=OPENAI_KEY)
+    store.save_settings(ModelSettings({"openai": False}, ("openai",), None, False), world["models"])
+    # openai is switched off in the settings: its route is then not connected
+    reply, _ = run(capsys, terminal_models.picks_save, *words(chat=("openai", "gpt-5.4")))
+    assert reply["ok"] is False and "OpenAI is not connected" in reply["error"]
+    assert store.load_settings(world["models"]).enabled == {"openai": False}
+
+
+BAD_WORDS = {
+    "unknown role": ["audit.route=openai", "audit.model=gpt-5.4", "audit.fallback=true", *words()[3:]],
+    "too few": words()[:8],
+    "twice": [*words()[:8], "chat.route=none"],
+    "extra word": [*words(), "chat.extra=1"],
+    "no equals sign": [*words()[:8], "chat.fallback"],
+    "unknown route": words(chat=("mystery", "gpt-5.4")),
+    "bad model id": words(chat=("openai", "-bad id")),
+    "empty model": words(chat=("openai", "")),
+    "custom that does not exist": words(chat=("custom:ghost", "m")),
+    "fallback not a flag": [*words()[:6], "chat.route=openai", "chat.model=gpt-5.4", "chat.fallback=yes"],
+}
+
+
+@pytest.mark.parametrize("case", BAD_WORDS)
+def test_picks_save_refuses_unknown_role_route_and_bad_id(world, capsys, case):
+    connect(world, openai=OPENAI_KEY)
+    reply, written = run(capsys, terminal_models.picks_save, *BAD_WORDS[case])
+    assert reply["ok"] is False and reply["error"], case
+    assert "fault" not in reply
+    assert "-bad id" not in written and "mystery" not in written and "ghost" not in written
+    assert not world["models"].exists()
+
+
+@pytest.mark.parametrize("route", ["codex", "gemini-cli"])
+def test_picks_save_refuses_agents_that_are_not_supported(world, capsys, route):
+    reply, _ = run(capsys, terminal_models.picks_save, *words(specialist=(route, "default")))
+    assert reply["ok"] is False and "not supported" in reply["error"] and "default" not in reply["error"]
+    assert not world["models"].exists()
+
+
+def test_picks_save_refuses_a_route_that_is_not_connected(world, capsys):
+    reply, _ = run(capsys, terminal_models.picks_save, *words(judge=("nvidia", "openai/gpt-oss-20b")))
+    assert reply["ok"] is False
+    assert reply["error"].startswith("NVIDIA is not connected:") and "Connections" in reply["error"]
+
+
+def test_judge_family_conflict_is_refused_on_save_when_the_rule_is_on(world, capsys):
+    connect(world, openai=OPENAI_KEY, openrouter=OPENROUTER_KEY)
+    store.save_settings(ModelSettings({}, (), None, True), world["models"])
+    reply, _ = run(capsys, terminal_models.picks_save, *words(
+        specialist=("openai", "gpt-5.4"), judge=("openrouter", "openai/gpt-6.1-sol")))
+    assert reply["ok"] is False and reply["error"].startswith('While "Judge from another family" is on') and "both are OpenAI" in reply["error"]
+    ok_reply, _ = run(capsys, terminal_models.picks_save, *words(
+        specialist=("openai", "gpt-5.4"), judge=("openrouter", "anthropic/claude-sonnet-5.5")))
+    assert ok_reply["ok"] is True
+
+
+def test_judge_family_conflict_is_allowed_when_the_rule_is_off(world, capsys):
+    connect(world, openai=OPENAI_KEY, openrouter=OPENROUTER_KEY)
+    reply, _ = run(capsys, terminal_models.picks_save, *words(
+        specialist=("openai", "gpt-5.4"), judge=("openrouter", "openai/gpt-6.1-sol")))
+    assert reply["ok"] is True and reply["data"]["picks"]["judge"]["route"] == "openrouter"
+
+
+def test_a_store_that_cannot_be_written_is_a_store_fault(world, capsys, monkeypatch):
+    connect(world, openai=OPENAI_KEY)
+
+    def broken(settings, path=None):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(store, "save_settings", broken)
+    reply, written = run(capsys, terminal_models.picks_save, *words(chat=("openai", "gpt-5.4")))
+    assert reply["ok"] is False and reply["fault"] == "store" and "disk full" not in written
+
+
+# ---- other APIs ------------------------------------------------------------------------------------------------------------------------
+
+def test_custom_save_round_trip_and_replace_by_id(world, capsys):
+    reply, _ = save_custom(capsys, models=("llama3.1:8b", "qwen2.5:14b", "llama3.1:8b"))
+    assert reply["ok"] is True
+    assert reply["data"] == {"id": "ollama", "label": "Ollama on this PC", "base_url": "http://127.0.0.1:11434/v1",
+                             "models": ["llama3.1:8b", "qwen2.5:14b"], "key": "not set"}
+    again, _ = save_custom(capsys, base_url="http://localhost:11434/v1/", models=("other",), label="Ollama 2")
+    assert again["data"]["base_url"] == "http://localhost:11434/v1" and again["data"]["models"] == ["other"]
+    saved = store.load_settings(world["models"]).custom
+    assert [c.id for c in saved] == ["ollama"] and saved[0].label == "Ollama 2"
+
+
+def test_custom_save_keeps_the_key_it_has(world, capsys):
+    save_custom(capsys)
+    run(capsys, terminal_models.custom_key_set, "id=ollama", KEY)
+    assert save_custom(capsys, models=("a", "b"))[0]["data"]["key"] == "set"
+
+
+def test_custom_save_allows_at_most_four(world, capsys):
+    for number in range(4):
+        assert save_custom(capsys, f"api{number}", f"https://api{number}.example.com/v1", ("m",))[0]["ok"] is True
+    reply, _ = save_custom(capsys, "api4", "https://api4.example.com/v1", ("m",))
+    assert reply["ok"] is False and reply["error"] == "At most 4 other APIs can be added."
+    assert save_custom(capsys, "api2", "https://other.example.com/v1", ("m",))[0]["ok"] is True  # a replacement is not a fifth
+    assert len(store.load_settings(world["models"]).custom) == 4
+
+
+@pytest.mark.parametrize("url", ["http://10.0.0.1/v1", "http://192.168.1.5:8080/v1", "http://169.254.169.254/", "https://printer.local/v1",
+                                 "http://example.com/v1", "https://u:p@example.com", "https://example.com/v1?x=1", "https://[::1]/v1",
+                                 "http://127.0.0.2/v1"])
+def test_custom_save_python_is_the_authority_on_the_address(world, capsys, url):
+    reply, written = save_custom(capsys, base_url=url)
+    assert reply["ok"] is False and reply["error"] and "fault" not in reply
+    assert url not in written and url.split("//")[1] not in written
+    assert not world["models"].exists()
+
+
+@pytest.mark.parametrize("fields", [
+    {"conn_id": "openai"}, {"conn_id": "claude-code"}, {"conn_id": "A"}, {"conn_id": "a_b"}, {"conn_id": "x" * 25},
+    {"label": ""}, {"label": "x" * 41}, {"models": []}, {"models": ("bad id",)}, {"models": tuple(f"m{n}" for n in range(9))},
+], ids=lambda f: next(iter(f)) + "-" + str(next(iter(f.values())))[:12])
+def test_custom_save_refuses_bad_fields_with_fixed_text(world, capsys, fields):
+    reply, _ = save_custom(capsys, **fields)
+    assert reply["ok"] is False and reply["error"] and reply["hint"] and "fault" not in reply
+    assert not world["models"].exists()
+
+
+def test_custom_save_refuses_unknown_or_repeated_words(world, capsys):
+    for argv in (["id=ollama", "label=x", "base_url=https://a.example.com", "extra=1", "model=m"],
+                 ["id=ollama", "id=other", "label=x", "base_url=https://a.example.com", "model=m"],
+                 ["id=ollama", "label=x", "model=m"], ["label"]):
+        reply, _ = run(capsys, terminal_models.custom_save, *argv)
+        assert reply["ok"] is False and "fault" not in reply, argv
+    assert not world["models"].exists()
+
+
+def test_custom_save_delete_clears_picks(world, capsys):
+    connect(world, openai=OPENAI_KEY)
+    save_custom(capsys)
+    run(capsys, terminal_models.custom_key_set, "id=ollama", KEY)
+    run(capsys, terminal_models.picks_save, *words(specialist=("custom:ollama", "llama3.1:8b"), judge=("openai", "gpt-5.4"),
+                                                  chat=("custom:ollama", "llama3.1:8b")))
+    reply, _ = run(capsys, terminal_models.custom_delete, "id=ollama")
+    assert reply["ok"] is True and reply["data"] == {"id": "ollama", "deleted": True, "picks_cleared": ["specialist", "chat"]}
+    saved = store.load_settings(world["models"])
+    assert saved.custom == () and saved.picks == {"judge": Pick("openai", "gpt-5.4", True)} and saved.problem == ""
+    assert store.custom_key("ollama", world["keys"]) == ""
+    assert store.read_stored_key("OPENAI_API_KEY", world["keys"]) == OPENAI_KEY  # a built-in key is not touched
+
+
+def test_custom_delete_of_nothing_is_still_an_answer(world, capsys):
+    reply, _ = run(capsys, terminal_models.custom_delete, "id=ghost")
+    assert reply["data"] == {"id": "ghost", "deleted": True, "picks_cleared": []}
+    for argv in (["ghost"], ["id=A"], []):
+        assert run(capsys, terminal_models.custom_delete, *argv)[0]["ok"] is False
+
+
+def test_custom_key_set_and_delete(world, capsys):
+    save_custom(capsys)
+    reply, written = run(capsys, terminal_models.custom_key_set, "id=ollama", KEY)
+    assert reply["data"] == {"id": "ollama", "key": "set"} and KEY not in written
+    assert store.read_stored_key("CUSTOM_OLLAMA_API_KEY", world["keys"]) == KEY
+    assert tools.redact(f"refused: {KEY}") == "refused: <redacted>"
+    reply, written = run(capsys, terminal_models.custom_key_delete, "id=ollama")
+    assert reply["data"] == {"id": "ollama", "key": "not set"} and KEY not in written
+    assert store.custom_key("ollama", world["keys"]) == ""
+
+
+@pytest.mark.parametrize("argv", [["id=ghost", KEY], ["id=ollama"], [KEY], ["ollama", KEY], ["id=ollama", KEY, "more"], ["id=ollama", "bad key"],
+                                  ["id=ollama", ""], ["id=ollama", "sk-\u20b9-1234567890"]])
+def test_custom_key_set_refuses_without_quoting(world, capsys, argv):
+    save_custom(capsys)
+    reply, written = run(capsys, terminal_models.custom_key_set, *argv)
+    assert reply["ok"] is False and "fault" not in reply
+    assert KEY not in written and "bad key" not in written
+    assert not world["keys"].exists()
+
+
+def test_custom_key_delete_refuses_a_bad_id(world, capsys):
+    for argv in (["ghost"], [], ["id=A"], ["id=a", "id=b"]):
+        assert run(capsys, terminal_models.custom_key_delete, *argv)[0]["ok"] is False
+
+
+def test_the_custom_key_store_fault_is_a_store_fault(world, capsys, monkeypatch):
+    save_custom(capsys)
+    world["keys"].write_text("[]", encoding="utf-8")  # a keys file that cannot be used
+    reply, _ = run(capsys, terminal_models.custom_key_set, "id=ollama", KEY)
+    assert reply["ok"] is False and reply["fault"] == "store"
+
+
+def test_no_key_in_any_reply_or_log(world, capsys, caplog):
+    caplog.set_level(logging.DEBUG)
+    connect(world, openai=OPENAI_KEY)
+    out = []
+    out.append(save_custom(capsys))
+    out.append(run(capsys, terminal_models.custom_key_set, "id=ollama", KEY))
+    out.append(run(capsys, terminal_models.models_picker))
+    out.append(run(capsys, terminal_models.picks_save, *words(chat=("custom:ollama", "llama3.1:8b"))))
+    out.append(run(capsys, terminal_models.custom_key_set, "id=ollama", KEY + " broken"))
+    out.append(run(capsys, terminal_models.custom_key_delete, "id=ollama"))
+    out.append(run(capsys, terminal_models.custom_key_set, "id=ollama", KEY))
+    out.append(run(capsys, terminal_models.custom_delete, "id=ollama"))
+    everything = "".join(text for _, text in out) + caplog.text + world["models"].read_text(encoding="utf-8")
+    assert KEY not in everything and OPENAI_KEY not in everything
+
+
+def test_the_picker_operations_never_start_anything(world, capsys, monkeypatch):
+    """No process is started by the view or by saving: the route states come from the keys and the check records."""
+    import subprocess
+
+    def unfaked(*args, **kwargs):
+        pytest.fail("a process was started")
+
+    monkeypatch.setattr(subprocess, "Popen", unfaked)
+    monkeypatch.setattr(subprocess, "run", unfaked)
+    run(capsys, terminal_models.models_picker)
+    save_custom(capsys)
+    run(capsys, terminal_models.picks_save, *words(chat=("custom:ollama", "llama3.1:8b")))
+
+
+def test_limits_come_from_the_custom_module():
+    assert (custom.CONNECTIONS_MAX, custom.MODELS_MAX) == (4, 8)

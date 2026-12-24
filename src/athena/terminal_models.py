@@ -5,16 +5,31 @@ from __future__ import annotations
 
 import contextlib
 import sys
+import tempfile
 from collections.abc import Sequence
+from dataclasses import replace
+from datetime import datetime
+from pathlib import Path
+from typing import Any
 
+from athena import connections
 from athena.agent import tools
 from athena.agent.envelope import dumps, fail, ok
-from athena.llm import store
+from athena.contracts import AthenaError
+from athena.fallback import HealthRegistry
+from athena.llm import catalogue, custom, picks, store
+from athena.llm.agent_client import AGENTS
 from athena.llm.envfile import DEFAULT_ENV_FILE as ENV_FILE
-from athena.llm.router import PROVIDERS
+from athena.llm.families import badge_dict, describe
+from athena.llm.router import HEALTH_PATH as _ROUTER_HEALTH_PATH
+from athena.llm.router import PROVIDERS, build_router
+from athena.llm.store import ModelSettings, Pick
 
 PROVIDER_KEYS: dict[str, str] = {name: PROVIDERS[name].key_name for name in ("openrouter", "nvidia", "openai")}
 KEYS_PATH = store.KEYS_PATH  # a seam the tests replace
+MODELS_PATH = store.SETTINGS_PATH  # seams for the picker: the settings, the agent checks and the list of models found unusable
+CHECKS_PATH = store.CHECKS_PATH
+HEALTH_PATH = _ROUTER_HEALTH_PATH
 _EXPECTED = f"one of {', '.join(PROVIDER_KEYS)}"
 
 
@@ -102,3 +117,289 @@ def key_delete(argv: Sequence[str]) -> int:
     except OSError:  # the key is deleted; only what the environment settings say is unknown
         still = None
     return _print(ok({"provider": provider, "key": "not set", "still_set_in_environment": still}))
+
+
+# ---- the model picker (design sections 3.1 to 3.10, 5.3 and 5.4) -------------------------------------------------------------------------
+# Every refusal is fixed text from `llm.picks`, `llm.custom` or this block; none holds a value it refused. A key arrives only in `custom_key_set`.
+
+_HINT_FIELD = "fix the field and save again"
+_MSG_PICK_WORDS = "expected specialist, judge and chat, each with .route, .model and .fallback"
+_HINT_PICK_WORDS = "<role>.route=<route or none>, <role>.model=<id>, <role>.fallback=<true or false>"
+_MSG_CUSTOM_WORDS = "expected id=, label=, base_url= and one to eight model= words"
+_HINT_CUSTOM_WORDS = "id=<name>, label=<text>, base_url=<url>, model=<id> for each model"
+_MSG_CUSTOM_COUNT = f"At most {custom.CONNECTIONS_MAX} other APIs can be added."
+_MSG_NO_CUSTOM = "There is no other API with that name."
+_MSG_FALLBACK_WORD = "fallback is true or false"
+_STATE_REASONS = {
+    "needs_key": "no key is set",
+    "off": "it is switched off",
+    "not_detected": "its command was not found on this computer",
+    "needs_check": "it has not passed its check",
+    "ready": "it is not chosen and switched on in Settings",
+}
+_ISSUE_REASON_MAX = 160
+
+
+def _pairs(argv: Sequence[str], names: Sequence[str], repeatable: Sequence[str] = ()) -> dict[str, list[str]] | None:
+    """The ``name=value`` words, each name from ``names`` and given once unless it is in ``repeatable``; None otherwise."""
+    found: dict[str, list[str]] = {}
+    for word in argv:
+        name, mark, value = word.partition("=")
+        if not mark or name not in names or (name in found and name not in repeatable):
+            return None
+        found.setdefault(name, []).append(value)
+    return found
+
+
+def _settings() -> ModelSettings:
+    return store.load_settings(MODELS_PATH) or ModelSettings({}, (), None, False)
+
+
+def specialist_first(settings: ModelSettings) -> str | None:
+    """The first model the analysts would be asked with no pick for them (the family rule's reference when that role is
+    Automatic), or None when none is set up. The router is built from a copy of the settings without picks; no model is asked."""
+    with tempfile.TemporaryDirectory() as folder:
+        copy = Path(folder) / "models.json"
+        store.save_settings(replace(settings, picks={}, problem=""), copy)
+        try:
+            router = build_router(env_file=connections.ENV_FILE, environ=connections.ENVIRON, settings_path=copy, keys_path=KEYS_PATH,
+                                  health_path=None, checks_path=CHECKS_PATH, agent_runner=connections.AGENT_RUNNER)
+            names = router.client_for("specialist").names
+        except (AthenaError, ValueError, OSError):
+            return None
+    return names[0] if names else None
+
+
+def _custom_cost(conn: custom.CustomConnection) -> str:
+    return "local" if custom.is_local(conn.base_url) else "unknown"
+
+
+def _model_row(route: str, entry: catalogue.CatalogueEntry) -> dict[str, str]:
+    return catalogue.entry_view(route, entry)
+
+
+def _route_rows(settings: ModelSettings) -> list[dict[str, Any]]:
+    """Every route the picker knows with its state, why it cannot be used, and its models when it can. Starts nothing but the
+    ``--version`` call that ``store.check_passed`` makes for an agent with a passed check."""
+    keys, keys_problem = connections._key_states()
+    rows: list[dict[str, Any]] = []
+    for row in connections._providers(settings, {} if keys_problem else keys):
+        usable = row["state"] == "connected"
+        rows.append({"route": row["name"], "label": row["label"], "kind": "api", "usable": usable, "state": row["state"],
+                     "reason": "" if usable else _STATE_REASONS.get(row["state"], ""),
+                     "models": [_model_row(row["name"], e) for e in catalogue.entries_for(row["name"])] if usable else []})
+    runner = connections._once_per_call(connections.AGENT_RUNNER)
+    for name in AGENTS:
+        row = connections._agent_row(name, settings, runner)
+        usable = row["state"] == "connected"
+        reason = "" if usable else (row["reason"] if row["state"] == "not_supported" else _STATE_REASONS.get(row["state"], ""))
+        rows.append({"route": name, "label": row["label"], "kind": "agent", "usable": usable, "state": row["state"], "reason": reason,
+                     "models": [_model_row(name, e) for e in catalogue.entries_for(name)] if usable else []})
+    for conn in settings.custom:
+        models = []
+        for model in conn.models:
+            badge = describe(f"custom:{conn.id}:{model}")
+            models.append({"model": model, "label": model, "cost": _custom_cost(conn), "family": badge.family,
+                           "family_name": badge.family_name, "line": badge.line})
+        rows.append({"route": f"custom:{conn.id}", "label": conn.label, "kind": "custom", "usable": True, "state": "connected", "reason": "",
+                     "base_url": conn.base_url, "key": "set" if store.custom_key_set(conn.id, KEYS_PATH) else "not set",
+                     "private_ok": custom.is_local(conn.base_url), "models": models})
+    return rows
+
+
+def _issue(pick: Pick, rows: dict[str, dict[str, Any]], degraded: dict[str, str], until: dict[str, float], ttl: float | None) -> str | None:
+    row = rows.get(pick.route)
+    label = row["label"] if row else "That route"
+    if row is None or not row["usable"]:
+        return picks._MSG_NOT_CONNECTED.format(label=label, reason=(row or {}).get("reason") or "it is not available")
+    name = f"{pick.route}:{pick.model}"
+    if name not in degraded:
+        return None
+    reason = tools.redact(degraded[name]).replace("\n", " ")[:_ISSUE_REASON_MAX]
+    at = ""
+    if name in until and ttl is not None:
+        at = " at " + datetime.fromtimestamp(until[name] - ttl).strftime("%H:%M")
+    return f"{label} refused {pick.model} ({reason}){at}; it may have been removed. Pick another model."
+
+
+def _picks_view(settings: ModelSettings, rows: list[dict[str, Any]]) -> dict[str, dict[str, Any] | None]:
+    by_route = {row["route"]: row for row in rows}
+    health = HealthRegistry(HEALTH_PATH)
+    degraded = health.degraded()
+    out: dict[str, dict[str, Any] | None] = {}
+    for role in picks.ROLES:
+        pick = settings.picks.get(role)
+        if pick is None:
+            out[role] = None
+            continue
+        conn = next((c for c in settings.custom if f"custom:{c.id}" == pick.route), None)
+        source = f"custom:{conn.id}:{pick.model}" if conn is not None else f"{pick.route}:{pick.model}"
+        out[role] = {"route": pick.route, "model": pick.model, "fallback": pick.fallback, "badge": badge_dict(describe(source)),
+                     "cost": _custom_cost(conn) if conn is not None else catalogue.cost_of(pick.route, pick.model),
+                     "issue": _issue(pick, by_route, degraded, health._until, health._ttl)}
+    return out
+
+
+def picker_view() -> dict[str, Any]:
+    """The picker's data (design 5.4). Nothing here asks a model or the network, and nothing in it is a key."""
+    settings = _settings()
+    rows = _route_rows(settings)
+    first = None if "specialist" in settings.picks else specialist_first(settings)
+    family = picks.analyst_family(settings, first)
+    keys_problem = connections._key_states()[1]
+    return {
+        "roles": list(picks.ROLES), "routes": rows, "picks": _picks_view(settings, rows),
+        "judge_other_family": settings.judge_other_family, "analyst_family": family,
+        "conflict": picks.family_conflict(family, settings.picks.get("judge"), settings.judge_other_family),
+        "custom_tools_note": connections.CUSTOM_TOOLS_NOTE, "problem": settings.problem or keys_problem or None,
+    }
+
+
+def models_picker(argv: Sequence[str]) -> int:
+    with contextlib.redirect_stdout(sys.stderr):  # loading prints too: nothing may reach stdout but the reply
+        view = picker_view()
+    return _print(ok(view))
+
+
+def _usable(rows: list[dict[str, Any]]) -> dict[str, tuple[bool, str]]:
+    return {row["route"]: (row["usable"], row["reason"]) for row in rows}
+
+
+def _parse_picks_words(argv: Sequence[str]) -> dict[str, Pick | None] | str:
+    """The picks the nine words name (a role with route ``none`` is None), or the refusal text."""
+    names = [f"{role}.{field}" for role in picks.ROLES for field in ("route", "model", "fallback")]
+    found = _pairs(argv, names)
+    if found is None or len(found) != len(names):
+        return _MSG_PICK_WORDS
+    chosen: dict[str, Pick | None] = {}
+    for role in picks.ROLES:
+        route, model, fallback = (found[f"{role}.{field}"][0] for field in ("route", "model", "fallback"))
+        if route == "none":
+            chosen[role] = None  # its model and fallback words are not read
+            continue
+        if fallback not in ("true", "false"):
+            return _MSG_FALLBACK_WORD
+        spec = AGENTS.get(route)
+        if spec is not None and not spec.supported:
+            return f"{connections.AGENT_LABELS.get(route, route)} is not supported: {spec.reason}"
+        chosen[role] = Pick(route, model, fallback == "true")
+    return chosen
+
+
+def picks_save(argv: Sequence[str]) -> int:
+    """The nine words ``<role>.route``, ``.model`` and ``.fallback`` for specialist, judge and chat; a route of ``none`` is Automatic.
+    The picks replace all three roles. Refused with fixed text when a route is not usable or the family rule is on and conflicts."""
+    parsed = _parse_picks_words(argv)
+    if isinstance(parsed, str):
+        return _print(fail(parsed, _HINT_PICK_WORDS))
+    with contextlib.redirect_stdout(sys.stderr):
+        settings = _settings()
+        rows = _route_rows(settings)
+        needs_reference = settings.judge_other_family and parsed.get("judge") is not None and parsed.get("specialist") is None
+        first = specialist_first(settings) if needs_reference else None
+    message = picks.validate(parsed, settings, _usable(rows), first)
+    if message is not None:
+        return _print(fail(message, "pick another model or route"))
+    saved = replace(settings, picks={role: pick for role, pick in parsed.items() if pick is not None}, problem="")
+    try:
+        store.save_settings(saved, MODELS_PATH)
+    except OSError as error:
+        return _store_fault(f"the model settings could not be written: {type(error).__name__}", "check that .athena can be written")
+    return _print(ok({"picks": _picks_view(saved, rows)}))
+
+
+def _custom_from_words(argv: Sequence[str]) -> custom.CustomConnection | str:
+    found = _pairs(argv, ("id", "label", "base_url", "model"), ("model",))
+    if found is None or not all(name in found for name in ("id", "label", "base_url")):
+        return _MSG_CUSTOM_WORDS
+    try:
+        return custom.CustomConnection(custom.check_id(found["id"][0]), custom.check_label(found["label"][0]),
+                                       custom.check_base_url(found["base_url"][0]), custom.check_models(found.get("model", [])))
+    except ValueError as error:  # the texts of `llm.custom` are fixed
+        return str(error)
+
+
+def custom_save(argv: Sequence[str]) -> int:
+    """``id=``, ``label=``, ``base_url=`` and one ``model=`` for each of 1 to 8 models: add the other API, or replace the one with that id."""
+    conn = _custom_from_words(argv)
+    if isinstance(conn, str):
+        return _print(fail(conn, _HINT_CUSTOM_WORDS if conn == _MSG_CUSTOM_WORDS else _HINT_FIELD))
+    settings = _settings()
+    others = [c for c in settings.custom if c.id != conn.id]
+    if len(others) >= custom.CONNECTIONS_MAX:
+        return _print(fail(_MSG_CUSTOM_COUNT, "delete one first"))
+    kept = tuple(conn if c.id == conn.id else c for c in settings.custom) if len(others) < len(settings.custom) else (*settings.custom, conn)
+    try:
+        store.save_settings(replace(settings, custom=kept, problem=""), MODELS_PATH)
+    except OSError as error:
+        return _store_fault(f"the model settings could not be written: {type(error).__name__}", "check that .athena can be written")
+    return _print(ok({"id": conn.id, "label": conn.label, "base_url": conn.base_url, "models": list(conn.models),
+                      "key": "set" if store.custom_key_set(conn.id, KEYS_PATH) else "not set"}))
+
+
+def _id_word(word: str) -> str | None:
+    """The valid id of an ``id=<id>`` word, or None."""
+    name, mark, value = word.partition("=")
+    if name != "id" or not mark:
+        return None
+    try:
+        return custom.check_id(value)
+    except ValueError:
+        return None
+
+
+def custom_delete(argv: Sequence[str]) -> int:
+    """``[id=<id>]``: forget the other API, its key and the picks that name it. Deleting one that is not there is still an answer."""
+    conn_id = _id_word(argv[0]) if len(argv) == 1 else None
+    if conn_id is None:
+        return _print(fail(custom._MSG_ID, "id=<name>"))
+    settings = _settings()
+    route = f"custom:{conn_id}"
+    cleared = [role for role in picks.ROLES if settings.picks.get(role) is not None and settings.picks[role].route == route]
+    try:
+        if any(c.id == conn_id for c in settings.custom) or cleared:
+            remaining = {role: pick for role, pick in settings.picks.items() if pick.route != route}
+            store.save_settings(replace(settings, custom=tuple(c for c in settings.custom if c.id != conn_id), picks=remaining, problem=""), MODELS_PATH)
+        store.delete_custom_key(conn_id, KEYS_PATH)
+    except ValueError as error:
+        return _store_fault(str(error), "fix or delete the key store")
+    except OSError as error:
+        return _store_fault(f"the other API could not be removed: {type(error).__name__}", "check that .athena can be written")
+    tools.reset_secret_cache()
+    return _print(ok({"id": conn_id, "deleted": True, "picks_cleared": cleared}))
+
+
+def custom_key_set(argv: Sequence[str]) -> int:
+    """``[id=<id>, value]``: store the key of an existing other API. No answer repeats an argument, which may be the key in the wrong place."""
+    conn_id = _id_word(argv[0]) if len(argv) == 2 else None
+    if conn_id is None:
+        return _print(fail("expected id=<name> and a key", "id=<name>, then the key as one word"))
+    if not any(c.id == conn_id for c in _settings().custom):
+        return _print(fail(_MSG_NO_CUSTOM, "add the other API first"))
+    try:
+        store.key_value(custom.key_name(conn_id), argv[1])
+    except ValueError as error:  # the store's messages never hold the value
+        return _print(fail(str(error), "paste the key as one word, without spaces or line breaks"))
+    try:
+        store.set_custom_key(conn_id, argv[1], KEYS_PATH)
+    except ValueError as error:
+        return _store_fault(str(error), "fix or delete the key store")
+    except OSError as error:
+        return _store_fault(f"the key store could not be written: {type(error).__name__}", "check that .athena can be written")
+    tools.reset_secret_cache()
+    return _print(ok({"id": conn_id, "key": "set"}))
+
+
+def custom_key_delete(argv: Sequence[str]) -> int:
+    """``[id=<id>]``: forget the key of an other API."""
+    conn_id = _id_word(argv[0]) if len(argv) == 1 else None
+    if conn_id is None:
+        return _print(fail(custom._MSG_ID, "id=<name>"))
+    try:
+        store.delete_custom_key(conn_id, KEYS_PATH)
+    except ValueError as error:
+        return _store_fault(str(error), "fix or delete the key store")
+    except OSError as error:
+        return _store_fault(f"the key store could not be written: {type(error).__name__}", "check that .athena can be written")
+    tools.reset_secret_cache()
+    return _print(ok({"id": conn_id, "key": "not set"}))

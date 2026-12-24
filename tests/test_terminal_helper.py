@@ -54,14 +54,33 @@ def test_the_real_operations_are_the_commands_the_server_ran():
     chat = {name: ops[name] for name in terminal_helper.CHAT_OPERATIONS}
     jobs_ops = {name: ops[name] for name in terminal_helper.JOBS_OPERATIONS}
     connection_ops = {name: ops[name] for name in terminal_helper.CONNECTIONS_OPERATIONS}
+    picker_ops = {name: ops[name] for name in terminal_helper.PICKER_OPERATIONS}
     assert {name: ops[name].__name__ for name in terminal_helper.OAUTH_OPERATIONS} == {"oauth_openrouter_start": "oauth_openrouter_start", "oauth_openrouter_finish": "oauth_openrouter_finish"}
     ops = {name: op for name, op in ops.items() if name not in terminal_helper.OAUTH_OPERATIONS}
     assert ops == {"page": page.main, "valuation": valuation.main, "chart_bars": chart_bars.main, "flow_board": board.main, "portfolio": terminal_helper.portfolio,
                    "models_status": terminal_helper.models_status, "models_key_set": terminal_helper.models_key_set, "models_key_delete": terminal_helper.models_key_delete, **chat, **jobs_ops,
-                   **connection_ops}
+                   **connection_ops, **picker_ops}
     assert set(connection_ops) == {"connections_status", "broker_guide", "agent_login"} and all(op.__name__ == name for name, op in connection_ops.items())
     assert set(jobs_ops) == {"jobs_view", "jobs_set", "jobs_run"} and all(op.__name__ == name for name, op in jobs_ops.items())
     assert set(chat) == {"chat_history", "chat_clear", "chat_settings_get", "chat_settings_set", "models_settings_save", "setup_status"}
+
+
+def test_picker_operations_registered():
+    names = ("models_picker", "models_picks_save", "models_custom_save", "models_custom_delete", "models_custom_key_set", "models_custom_key_delete")
+    assert terminal_helper.PICKER_OPERATIONS == names
+    ops = terminal_helper.operations()
+    assert all(name in ops and ops[name].__name__ == name for name in names)
+
+
+def test_picker_operations_answer_through_the_helper(tmp_path, monkeypatch):
+    from athena import terminal_models
+
+    for attribute, name in (("MODELS_PATH", "models.json"), ("KEYS_PATH", "keys.json"), ("CHECKS_PATH", "checks.json"), ("HEALTH_PATH", "health.json")):
+        monkeypatch.setattr(terminal_models, attribute, tmp_path / name)
+    reply = terminal_helper.handle(terminal_helper.operations(), {"id": 7, "op": "models_custom_delete", "args": ["id=ghost"]})
+    assert reply["ok"] is True and json.loads(reply["out"])["data"] == {"id": "ghost", "deleted": True, "picks_cleared": []}
+    too_many = terminal_helper.handle(terminal_helper.operations(), {"id": 8, "op": "models_picks_save", "args": ["x"] * 17})
+    assert too_many == {"id": 8, "ok": False, "error": "bad request"}
 
 
 def test_warming_runs_a_page_and_a_valuation_and_ignores_their_failure():

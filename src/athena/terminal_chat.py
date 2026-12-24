@@ -14,7 +14,7 @@ from athena.agent import tools
 from athena.agent.envelope import dumps, fail, ok
 from athena.agent.t_status import SUBSCRIPTION_WARNING
 from athena.chat import history
-from athena.llm import store
+from athena.llm import picks, store
 from athena.llm.agent_client import AGENTS
 from athena.llm.store import PROVIDER_NAMES, ModelSettings
 
@@ -126,6 +126,13 @@ def models_settings_save(argv: Sequence[str]) -> int:
     enabled = {**current.enabled, **dict.fromkeys(on, True), **dict.fromkeys(off, False)}
     if any(name in AGENTS and enabled.get(name) is True and current.enabled.get(name) is not True for name in on) and acknowledged is not True:
         return _print(fail(SUBSCRIPTION_WARNING, "show this warning, and send acknowledged=true once it is accepted"))
+    if judge is True and current.picks.get("judge") is not None:  # switching the family rule on while the saved picks already conflict (design 3.2)
+        from athena import terminal_models
+
+        first = None if "specialist" in current.picks else terminal_models.specialist_first(current)
+        conflict = picks.family_conflict(picks.analyst_family(current, first), current.picks["judge"], True)
+        if conflict is not None:
+            return _print(fail(conflict, "pick a judge of another family in the model picker, or leave the setting off"))
     saved = replace(current, enabled=enabled, order=tuple(order) if order is not None else current.order,
                     agent=current.agent if agent is None else (None if agent == "none" else agent),
                     judge_other_family=current.judge_other_family if judge is None else judge, problem="")
