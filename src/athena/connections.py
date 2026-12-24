@@ -74,6 +74,16 @@ OTHERS: tuple[dict[str, str], ...] = (
                   "Athena's MCP server, if your Antigravity version supports MCP servers (docs/agents.md).",
     },
 )
+CUSTOM_TOOLS_NOTE = (
+    "Not supported: Athena cannot check that such a tool's own tools (files, shell, network) are switched off. "
+    "Use that vendor's API as an other API (OpenAI-compatible) instead, or use Athena from that tool through MCP (docs/agents.md)."
+)
+OTHER_TOOLS: dict[str, str] = {
+    "name": "other-tools",
+    "label": "Other coding tools (Codex, opencode, any command-line tool)",
+    "state": "not_supported",
+    "reason": CUSTOM_TOOLS_NOTE,
+}
 NOTES: tuple[str, ...] = (
     "Signing in with a Gmail or Google account connects OpenRouter only. A ChatGPT, Gemini or Google One subscription "
     "cannot be connected from this app: those vendors offer no sign-in for other apps.",
@@ -177,6 +187,7 @@ def status() -> dict[str, Any]:
         "providers": _providers(settings, {} if keys_problem else keys),
         "agents": [_agent_row(name, settings, runner) for name in AGENTS],
         "others": [dict(row) for row in OTHERS],
+        "other_tools": dict(OTHER_TOOLS),
         "notes": list(NOTES),
         "warning": SUBSCRIPTION_WARNING,
         "chat_model": _chat_model(runner),

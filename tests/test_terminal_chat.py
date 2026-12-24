@@ -143,6 +143,34 @@ def test_settings_save_writes_enabled_order_agent_and_judge(capsys, tmp_path):
     assert (settings.agent, settings.order, settings.judge_other_family, settings.enabled) == (None, (), False, {"openai": True, "nvidia": False})
 
 
+def test_turning_judge_rule_on_with_conflicting_picks_is_refused(capsys, tmp_path):
+    picks = {"specialist": store.Pick("claude-code", "opus", True), "judge": store.Pick("claude-code", "sonnet", True)}
+    store.save_settings(store.ModelSettings({}, (), None, False, picks=picks), tmp_path / "models.json")
+    out = run(terminal_chat.models_settings_save, "judge_other_family=true", capsys=capsys)
+    assert out["ok"] is False and out["error"].startswith('While "Judge from another family" is on') and "both are Anthropic" in out["error"]
+    assert saved(tmp_path).judge_other_family is False and saved(tmp_path).picks == picks, "nothing was written"
+    # switching it off, or leaving it as it is, is not refused
+    assert run(terminal_chat.models_settings_save, "judge_other_family=false", capsys=capsys)["ok"]
+    assert run(terminal_chat.models_settings_save, "order=openai", capsys=capsys)["ok"]
+    # a judge of another family is not a conflict
+    other = {**picks, "judge": store.Pick("openai", "gpt-5.4", True)}
+    store.save_settings(store.ModelSettings({}, (), None, False, picks=other), tmp_path / "models.json")
+    assert run(terminal_chat.models_settings_save, "judge_other_family=true", capsys=capsys)["ok"]
+    assert saved(tmp_path).judge_other_family is True and saved(tmp_path).picks == other
+
+
+def test_turning_judge_rule_on_with_an_automatic_specialist_uses_the_first_model_of_its_chain(capsys, tmp_path, monkeypatch):
+    from athena import terminal_models
+
+    judge = {"judge": store.Pick("openai", "gpt-5.4", True)}
+    store.save_settings(store.ModelSettings({}, (), None, False, picks=judge), tmp_path / "models.json")
+    monkeypatch.setattr(terminal_models, "specialist_first", lambda settings: "openrouter:openai/gpt-6.1-sol")
+    out = run(terminal_chat.models_settings_save, "judge_other_family=true", capsys=capsys)
+    assert out["ok"] is False and "both are OpenAI" in out["error"]
+    monkeypatch.setattr(terminal_models, "specialist_first", lambda settings: "openrouter:nvidia/nemotron-3-super-120b-a12b:free")
+    assert run(terminal_chat.models_settings_save, "judge_other_family=true", capsys=capsys)["ok"]
+
+
 def test_settings_save_refuses_names_it_does_not_know(capsys, tmp_path):
     for bad in (["enable=azure"], ["order=openai,azure"], ["agent=emacs"], ["enable=openai", "disable=openai"], ["order=openai,openai"],
                 ["judge_other_family=maybe"], ["bogus=1"], ["enable"], ["acknowledged=yes"]):

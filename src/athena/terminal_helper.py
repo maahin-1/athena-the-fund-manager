@@ -94,6 +94,25 @@ def _connections(name: str) -> Callable[[Sequence[str]], int]:
 
 # --- end Connections ---
 
+# --- Model picker (Task 6): the view, the picks, other APIs and their keys (imported on first use) ---
+PICKER_OPERATIONS = ("models_picker", "models_picks_save", "models_custom_save", "models_custom_delete", "models_custom_key_set", "models_custom_key_delete")
+_PICKER_FUNCTIONS = {"models_picker": "models_picker", "models_picks_save": "picks_save", "models_custom_save": "custom_save",
+                     "models_custom_delete": "custom_delete", "models_custom_key_set": "custom_key_set", "models_custom_key_delete": "custom_key_delete"}
+
+
+def _picker(name: str) -> Callable[[Sequence[str]], int]:
+    """A model picker operation, imported when it is first called, so the helper starts without it."""
+    def run(argv: Sequence[str]) -> int:
+        from athena import terminal_models
+
+        return getattr(terminal_models, _PICKER_FUNCTIONS[name])(argv)
+
+    run.__name__ = name
+    return run
+
+
+# --- end Model picker ---
+
 JOBS_OPERATIONS = ("jobs_view", "jobs_set", "jobs_run")
 CHAT_OPERATIONS = ("chat_history", "chat_clear", "chat_settings_get", "chat_settings_set", "models_settings_save", "setup_status")
 
@@ -125,7 +144,7 @@ def operations() -> dict[str, Callable[[Sequence[str]], int]]:
             "models_status": models_status, "models_key_set": models_key_set, "models_key_delete": models_key_delete,
             **{name: globals()[name] for name in OAUTH_OPERATIONS},
             **{name: _chat(name) for name in CHAT_OPERATIONS}, **{name: _jobs(name) for name in JOBS_OPERATIONS},
-            **{name: _connections(name) for name in CONNECTIONS_OPERATIONS}}
+            **{name: _connections(name) for name in CONNECTIONS_OPERATIONS}, **{name: _picker(name) for name in PICKER_OPERATIONS}}
 
 
 def handle(ops: dict[str, Callable[[Sequence[str]], int]], request: dict[str, Any]) -> dict[str, Any]:

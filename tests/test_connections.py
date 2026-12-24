@@ -83,6 +83,18 @@ def test_provider_states_follow_key_and_switch():
     assert provider(data, "openai")["state"] == "needs_key"
 
 
+def test_connections_status_has_other_tools_row_without_inputs():
+    data = connections.status()
+    row = data["other_tools"]
+    assert row["name"] == "other-tools" and row["state"] == "not_supported"
+    assert row["label"] == "Other coding tools (Codex, opencode, any command-line tool)"
+    assert row["reason"] == connections.CUSTOM_TOOLS_NOTE
+    assert "MCP" in connections.CUSTOM_TOOLS_NOTE and "OpenAI-compatible" in connections.CUSTOM_TOOLS_NOTE
+    assert set(row) == {"name", "label", "state", "reason"}, "no field, route or input for a program path or flags"
+    assert row not in data["agents"] and row not in data["providers"]
+    assert json.dumps(data)  # plain data
+
+
 def test_openrouter_offers_oauth_and_a_key_the_others_a_key():
     data = connections.status()
     assert provider(data, "openrouter")["connect"] == ["oauth", "key"]
