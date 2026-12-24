@@ -17,7 +17,7 @@ from athena.freshness import DEFAULT_LIMITS
 from athena.timing import ENTRY_POLICY, decision_date
 from athena.trading_calendar import TradingCalendar, ist_date
 from athena.contracts import AthenaError
-from athena.llm import envelope
+from athena.llm import envelope, picks
 from athena.orchestrator.blend import participants
 from athena.orchestrator.orchestrator import OK, Orchestrator
 from athena.resolver import Resolution
@@ -205,6 +205,7 @@ class VerdictRunner:
                           "status": "fresh" if freshness["fresh"] else "stale_accepted_historical"},
         }
         payload["run"] = self._envelope(run, payload, technical, fundamentals, freshness)
+        payload["models_used"] = picks.models_used(run.calls)  # [] when no model request was noted; an older stored verdict has no such key
         with self._warehouse(write=True) as warehouse:
             warehouse.put_verdict(symbol, now, facts.data_as_of, facts.close, facts.annual_period, facts.quarter, payload)
             stored = warehouse.latest_verdict(symbol)
