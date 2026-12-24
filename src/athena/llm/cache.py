@@ -81,8 +81,9 @@ class CachedLLM:
     "cache (<model>)" and `last_usage` is empty, so a hit adds nothing to the metered usage. With `avoid` (a model family), the replies are kept under a key of their own (`<tier>-other`), so that the
     plain client of the tier never gets them, and one first made by that family, or by one that cannot be told, is not used: a fallback may have made it."""
 
-    def __init__(self, inner: Any, tier: str, cache: ReplyCache, avoid: str = "", scope: str = ""):
-        self._inner, self._tier, self._cache, self._avoid, self._scope = inner, tier, cache, avoid, scope
+    def __init__(self, inner: Any, tier: str, cache: ReplyCache, avoid: str = "", scope: str = "", role: str = "", only_asked: bool = False):
+        """``only_asked``: for a model the owner picked. A reply is kept only when the model asked first answered it, so a fallback's reply is never stored under the pick's key and the pick is asked again next time."""
+        self._inner, self._tier, self._cache, self._avoid, self._scope, self._role, self._only_asked = inner, tier, cache, avoid, scope, role, only_asked
         self._key_tier = f"{tier}-other" if avoid else tier  # a client that avoids a family keeps its replies to itself
         self._source, self._usage = "", {}
         self._last_key = ""
@@ -99,6 +100,10 @@ class CachedLLM:
     def last_usage(self) -> dict[str, int]:
         return dict(self._usage)
 
+    def _asked(self) -> str:
+        """The model this client asks first: the owner's pick when there is one."""
+        return (getattr(self._inner, "names", None) or [""])[0]  # type: ignore[no-any-return]
+
     def complete(self, system: str, user: str) -> str:
         k = self._last_key = key(self._key_tier, system, user, self._scope)
         hit = self._cache.get(k)
@@ -106,19 +111,23 @@ class CachedLLM:
             hit = None
         if hit is not None:
             self._source, self._usage = f"cache ({hit[1]})", {}
-            envelope.note_call(tier=self._tier, origin="cache", cache_key=k[:16], cache_origin_model=hit[1] or envelope.UNKNOWN, responding_model=f"cache ({hit[1] or envelope.UNKNOWN})", attempts=[],
+            envelope.note_call(tier=self._tier, role=self._role, asked=self._asked(), origin="cache", cache_key=k[:16], cache_origin_model=hit[1] or envelope.UNKNOWN, responding_model=f"cache ({hit[1] or envelope.UNKNOWN})", attempts=[],
                                usage="none: served from the cache", prompt_sha256=envelope.digest(system), input_sha256=envelope.digest(user), chars_in=len(system) + len(user), chars_out=len(hit[0]), outcome="answered")
             return hit[0]
         recorder = envelope.current()
         before = len(recorder.calls) if recorder is not None else 0
         reply = self._inner.complete(system, user)
         self._source, self._usage = "", dict(getattr(self._inner, "last_usage", {}) or {})
-        self._cache.put(k, str(getattr(self._inner, "last_source", "")), reply)
+        answered = str(getattr(self._inner, "last_source", ""))
+        if self._only_asked and answered != self._asked():
+            self._last_key = ""  # nothing was kept: `forget_last` has nothing to drop
+        else:
+            self._cache.put(k, answered, reply)
         if recorder is not None:
             if len(recorder.calls) > before:
                 recorder.calls[-1]["cache"] = "miss"  # the metered client below recorded the request; the cache adds that it was asked
             else:  # an inner client that does not record (no meter): the request is still part of the run
-                envelope.note_call(tier=self._tier, origin="live", cache="miss", metered=False, responding_model=str(getattr(self._inner, "last_source", "") or envelope.UNKNOWN), attempts=envelope.UNKNOWN,
+                envelope.note_call(tier=self._tier, role=self._role, asked=self._asked(), origin="live", cache="miss", metered=False, responding_model=str(getattr(self._inner, "last_source", "") or envelope.UNKNOWN), attempts=envelope.UNKNOWN,
                                    usage=self._usage or envelope.UNKNOWN, prompt_sha256=envelope.digest(system), input_sha256=envelope.digest(user), chars_in=len(system) + len(user), chars_out=len(reply), outcome="answered")
         return reply
 
