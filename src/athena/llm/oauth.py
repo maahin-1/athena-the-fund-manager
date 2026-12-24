@@ -41,6 +41,10 @@ EXCHANGE_SECONDS = 10
 REPLY_MAX = 65536
 CALLBACK_PATH = "/oauth/openrouter/callback/"
 KEY_NAME = "OPENROUTER_API_KEY"
+CLAIM_ATTEMPTS = 8
+CLAIM_RETRY_SECONDS = 0.02
+_replace = os.replace  # seams: tests swap these so no test sleeps or needs a real sharing violation
+_sleep = time.sleep
 
 _BASE = re.compile(r"(?:127\.0\.0\.1|localhost):([1-9]\d{0,4})")
 _CODE = re.compile(r"[A-Za-z0-9._~\-]{1,256}")  # the terminal's ``oauth_code_ok``: 1 to 256 of A-Za-z0-9 . _ ~ -
@@ -91,13 +95,34 @@ def start(callback_base: str, *, path: Path = PENDING_PATH, now: Callable[[], fl
 def _read_pending(path: Path) -> tuple[str, str, float]:
     """``(state, verifier, created)`` from a pending file; fixed text when there is none or it is not one."""
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        for attempt in range(CLAIM_ATTEMPTS):
+            try:
+                text = Path(path).read_text(encoding="utf-8")
+                break
+            except PermissionError:  # Windows: another thread's rename of the same name can deny a read for a moment
+                if attempt + 1 == CLAIM_ATTEMPTS:
+                    raise
+                _sleep(CLAIM_RETRY_SECONDS)
+        data = json.loads(text)
         saved, verifier, created = data["state"], data["verifier"], float(data["created"])
         if not (isinstance(saved, str) and isinstance(verifier, str)):
             raise TypeError
     except (OSError, ValueError, KeyError, TypeError):
         raise OAuthError("no sign-in is waiting; start it again") from None
     return saved, verifier, created
+
+
+def _discard(path: Path) -> None:
+    """Delete a claimed file, retrying a momentary Windows denial; a file that will not go is left for ``_clear_stale_claims``."""
+    for attempt in range(CLAIM_ATTEMPTS):
+        try:
+            path.unlink(missing_ok=True)
+            return
+        except PermissionError:
+            if attempt + 1 < CLAIM_ATTEMPTS:
+                _sleep(CLAIM_RETRY_SECONDS)
+        except OSError:
+            return
 
 
 def _same(saved: str, state: str) -> bool:
@@ -112,14 +137,22 @@ def _take_pending(path: Path, state: str, now: float) -> str:
     if not _same(saved, state):  # a request with the wrong state leaves the waiting flow alone
         raise OAuthError("this sign-in does not match the one that was started")
     claimed = Path(path).with_name(f"{Path(path).name}.claimed-{secrets.token_hex(8)}")
-    try:
-        os.replace(path, claimed)
-    except OSError:
-        raise OAuthError("no sign-in is waiting; start it again") from None  # another finish got it first
+    for attempt in range(CLAIM_ATTEMPTS):
+        try:
+            _replace(path, claimed)
+            break
+        except FileNotFoundError:
+            raise OAuthError("no sign-in is waiting; start it again") from None  # another finish got it first
+        except PermissionError:  # Windows: a sharing violation while another thread renames or reads the file
+            if attempt + 1 == CLAIM_ATTEMPTS:
+                raise OAuthError("no sign-in is waiting; start it again") from None  # nothing consumed; the file stays
+            _sleep(CLAIM_RETRY_SECONDS)
+        except OSError:
+            raise OAuthError("no sign-in is waiting; start it again") from None
     try:
         saved, verifier, created = _read_pending(claimed)
     finally:
-        claimed.unlink(missing_ok=True)
+        _discard(claimed)
     if not _same(saved, state):
         raise OAuthError("this sign-in does not match the one that was started")
     if not 0 <= now - created <= TTL_SECONDS:

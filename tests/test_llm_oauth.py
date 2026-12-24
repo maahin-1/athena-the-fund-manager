@@ -184,6 +184,130 @@ def test_two_finishes_at_once_use_the_flow_once(paths, monkeypatch):
     assert not pend.exists() and not list(pend.parent.glob("pending.json.claimed-*"))
 
 
+def _race_two_finishes(paths, monkeypatch):
+    import threading
+
+    pend, keys = paths
+    state, clock, post, calls = _flow(paths)
+    gate = threading.Barrier(2)
+    real_read = oauth._read_pending
+
+    def meet_after_reading(path):
+        found = real_read(path)
+        if path == pend:
+            try:
+                gate.wait(timeout=5)
+            except threading.BrokenBarrierError:
+                pass
+        return found
+
+    monkeypatch.setattr(oauth, "_read_pending", meet_after_reading)
+    outcomes: list[str] = []
+
+    def attempt():
+        try:
+            oauth.finish(state, "c", path=pend, keys_path=keys, now=clock, post=post)
+            outcomes.append("used")
+        except oauth.OAuthError:
+            outcomes.append("refused")
+
+    threads = [threading.Thread(target=attempt) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    return outcomes, calls
+
+
+def test_the_two_finishes_race_gives_exactly_one_winner_every_round(paths, monkeypatch, tmp_path):
+    for round_no in range(25):
+        round_paths = (tmp_path / f"p{round_no}.json", tmp_path / f"k{round_no}.json")
+        outcomes, calls = _race_two_finishes(round_paths, monkeypatch)
+        assert sorted(outcomes) == ["refused", "used"], f"round {round_no}: {outcomes}"
+        assert len(calls) == 1
+
+
+def test_a_sharing_violation_is_retried_and_one_finish_still_wins(paths, monkeypatch):
+    import threading
+
+    pend, keys = paths
+    state, clock, post, calls = _flow(paths)
+    slept: list[float] = []
+    monkeypatch.setattr(oauth, "_sleep", slept.append)
+    real_replace = os.replace
+    lock = threading.Lock()
+    denied = {"n": 0}
+
+    def flaky_replace(src, dst):
+        with lock:  # the first caller is denied twice, then works; the second finds the file gone
+            if denied["n"] < 2:
+                denied["n"] += 1
+                raise PermissionError("sharing violation")
+            return real_replace(src, dst)
+
+    monkeypatch.setattr(oauth, "_replace", flaky_replace)
+    oauth.finish(state, "c", path=pend, keys_path=keys, now=clock, post=post)
+    assert len(calls) == 1 and len(slept) == 2 and not pend.exists()
+    with pytest.raises(oauth.OAuthError) as caught:  # the other caller: the file is gone
+        oauth.finish(state, "c", path=pend, keys_path=keys, now=clock, post=post)
+    assert str(caught.value) == "no sign-in is waiting; start it again" and len(calls) == 1
+
+
+def test_a_caller_denied_then_told_the_file_is_gone_is_refused_with_fixed_text(paths, monkeypatch):
+    pend, keys = paths
+    state, clock, post, calls = _flow(paths)
+    monkeypatch.setattr(oauth, "_sleep", lambda s: None)
+    answers = iter([PermissionError("busy"), FileNotFoundError("gone")])
+
+    def replace(src, dst):
+        raise next(answers)
+
+    monkeypatch.setattr(oauth, "_replace", replace)
+    with pytest.raises(oauth.OAuthError) as caught:
+        oauth.finish(state, "c", path=pend, keys_path=keys, now=clock, post=post)
+    assert str(caught.value) == "no sign-in is waiting; start it again" and calls == []
+
+
+def test_a_persistent_sharing_violation_refuses_and_leaves_the_pending_file(paths, monkeypatch):
+    pend, keys = paths
+    state, clock, post, calls = _flow(paths)
+    slept: list[float] = []
+    attempts: list[int] = []
+    monkeypatch.setattr(oauth, "_sleep", slept.append)
+
+    def replace(src, dst):
+        attempts.append(1)
+        raise PermissionError("sharing violation")
+
+    monkeypatch.setattr(oauth, "_replace", replace)
+    with pytest.raises(oauth.OAuthError) as caught:
+        oauth.finish(state, "c", path=pend, keys_path=keys, now=clock, post=post)
+    assert str(caught.value) == "no sign-in is waiting; start it again"
+    assert len(attempts) == oauth.CLAIM_ATTEMPTS and len(slept) == oauth.CLAIM_ATTEMPTS - 1
+    assert calls == [] and pend.exists() and not keys.exists()
+
+
+def test_a_momentary_denial_reading_the_claimed_file_is_retried(paths, monkeypatch):
+    from pathlib import Path
+
+    pend, keys = paths
+    state, clock, post, calls = _flow(paths)
+    slept: list[float] = []
+    monkeypatch.setattr(oauth, "_sleep", slept.append)
+    real_read_text = Path.read_text
+    denied = {"n": 0}
+
+    def read_text(self, *args, **kwargs):
+        if ".claimed-" in self.name and denied["n"] < 2:
+            denied["n"] += 1
+            raise PermissionError("sharing violation")
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    oauth.finish(state, "c", path=pend, keys_path=keys, now=clock, post=post)
+    assert len(calls) == 1 and len(slept) == 2 and denied["n"] == 2
+
+
 def test_the_state_is_64_lowercase_hex(paths):
     import re
 
