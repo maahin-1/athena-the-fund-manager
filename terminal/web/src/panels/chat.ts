@@ -317,6 +317,7 @@ export class ChatPanel extends Panel {
 
   /** The short name in the strip: the model line, or what stands in for one. */
   private lineLabel(): string {
+    if (this.running && this.nextRead === 'ok') return this.next?.line ?? 'no model'; // the model that will answer, not how the last answer was made
     if (this.answered) return this.answered.route === 'fast' ? 'answered directly' : this.answered.model?.line ?? 'no model';
     if (this.nextRead === 'ok') return this.next?.line ?? 'no model';
     return 'model unknown';

@@ -440,6 +440,26 @@ describe('the model badge, tabs and strip', () => {
     expect(q(none, '.chat-strip').textContent).toContain('no model');
   });
 
+  it('while a turn runs after a fast answer the strip shows the model that will answer, not the old route', async () => {
+    server.connections.body = connectionsBody(CLAUDE);
+    const p = await open(rig({ 'chat-1': { type: 'chat', group: 'none', shrunk: true } }));
+    server.job = { ...idle, id: 2, state: 'running' };
+    enter(type(p, 'price of SBIN'));
+    await settle();
+    server.history = { entries: [entry({ role: 'user', text: 'price of SBIN' }), entry({ text: 'SBIN closed at 800.' })], problem: '' };
+    server.job = { ...idle, id: 2, state: 'done', reply: 'SBIN closed at 800.', steps: 1, route: 'fast', model: null };
+    await settle(POLL_MS);
+    expect(q(p, '.chat-strip').textContent).toBe('answered directly'); // the answer that was made
+    server.job = { ...idle, id: 3, state: 'running' };
+    enter(type(p, 'is SBIN a good buy'));
+    await settle();
+    expect(q(p, '.chat-strip').textContent).toBe('Claudeworking'); // the model that will answer, never "answered directly working"
+    expect(q(p, '.chat-strip').textContent).not.toContain('answered directly');
+    server.job = { ...idle, id: 3, state: 'done', reply: 'Maybe.', steps: 2, route: 'model', model: CLAUDE };
+    await settle(POLL_MS);
+    expect(q(p, '.chat-strip').textContent).toBe('Claude');
+  });
+
   it('Clear sits in the footer and is hidden off the Chat tab', async () => {
     const p = await open();
     const foot = q(p, '.chat-foot');
