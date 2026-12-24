@@ -249,6 +249,8 @@ export interface CustomConn {
   baseUrl: string;
   models: string[];
   key: 'set' | 'not set';
+  /** How many models the server listed itself, when it did: `models` then does not hold the typed ids. */
+  listed?: number;
 }
 
 /** What the Connections view says about other coding tools when the server sent no note of its own. Design section 3.7. */
@@ -291,9 +293,14 @@ function readCustomConn(v: unknown): CustomConn | null {
   const id = v.route.slice('custom:'.length);
   if (!CUSTOM_ID.test(id) || typeof v.base_url !== 'string' || !v.base_url) return null;
   const models: string[] = [];
-  for (const m of Array.isArray(v.models) ? v.models : []) if (isObject(m) && typeof m.model === 'string' && m.model) models.push(m.model);
+  let listed = 0;
+  for (const m of Array.isArray(v.models) ? v.models : []) {
+    if (!isObject(m) || typeof m.model !== 'string' || !m.model) continue;
+    if (m.source === 'detected' || m.source === 'bundled') listed++; // the server's own list, which the typed ids are not part of
+    else models.push(m.model);
+  }
   // Only the exact word "set" reads as set; anything else, a key value included, is dropped and reads as "not set".
-  return { id, label: str(v.label, id), baseUrl: v.base_url, models, key: v.key === 'set' ? 'set' : 'not set' };
+  return { id, label: str(v.label, id), baseUrl: v.base_url, models, key: v.key === 'set' ? 'set' : 'not set', ...(listed ? { listed } : {}) };
 }
 
 /** The other APIs in what `GET /api/models/picker` answers. Malformed rows are skipped, and no field but the five above is copied. */

@@ -1,10 +1,12 @@
 import {
-  AUTOMATIC_VALUE, analystFamily, findModel, judgeConflict, MODEL_ID, MODEL_ID_TEXT, optionGroups, optionValue, OTHER_VALUE, parseOptionValue, pickFamily, picksBody, readPicker, sameFamilyNote,
-  type Pick, type PickerView,
+  AUTOMATIC_VALUE, analystFamily, findModel, judgeConflict, listStatus, MODEL_ID, MODEL_ID_TEXT, optionGroups, optionValue, OTHER_VALUE,otherCount, parseOptionValue, pickFamily, picksBody,
+  readPicker, readRefresh, sameFamilyNote, staleRoutes,
+  type Pick, type PickerRoute, type PickerView,
 } from '../modelpicker';
+import { POLL_MS } from '../chat';
 import { CONTAINED_AGENTS } from '../settings';
 import { el } from './base';
-import { checkbox, json, section, why } from './viewkit';
+import { checkbox, json, postRefresh, section, why } from './viewkit';
 
 const ROLE_LABEL: Record<string, string> = { specialist: 'Analysts', judge: 'Judge', chat: 'Chat' };
 export const PICKER_INTRO = 'Pick a model for each role, or leave Automatic (the provider order above).';
@@ -14,6 +16,9 @@ const UNREADABLE = 'the server sent a model picker this page cannot read';
 const UNREACHABLE = 'the server could not be reached';
 export const FAMILY_UNKNOWN = 'Family not known for this id: the "Judge from another family" rule cannot check it.';
 export const CONTAINED_ROUTE_NOTE = 'its own tools cannot be switched off: an answer in which it used one is refused, and broker data is never sent to it';
+const SHOW_OTHER_LABEL = 'Show other models (embeddings, image, audio…)';
+/** How many times in a row the job's state may fail to be read before the page stops asking. */
+const POLL_TRIES = 5;
 const KNOWN_FAMILY = (family: string): boolean => family !== '' && family !== 'unknown';
 
 /** The "Models for the analysis" section of the Settings view: one select per role (analysts, judge, chat), the badge of what is picked,
@@ -37,6 +42,15 @@ export class PickerPanel {
   private idNotes = new Map<string, HTMLElement>();
   private familyNotes = new Map<string, HTMLElement>();
   private sameFamilyEl: HTMLElement | null = null;
+  // the detected model lists
+  private showOther = false;
+  private refreshing = false;
+  private refreshNote = '';
+  private again: readonly string[] | 'all' | null = null; // asked while another refresh ran: ask once more when it ends
+  private refreshTimer: ReturnType<typeof setTimeout> | null = null;
+  private misses = 0;
+  private askedOnOpen = false;
+  private saveRefused = false;
 
   constructor(opts: { openConnections?: () => void; onView?: (v: PickerView) => void } = {}) {
     this.openConnections = opts.openConnections;
@@ -53,6 +67,8 @@ export class PickerPanel {
 
   dispose(): void {
     this.disposed = true;
+    if (this.refreshTimer) clearTimeout(this.refreshTimer);
+    this.refreshTimer = null;
   }
 
   private async load(reset: boolean, keepProblem = false): Promise<void> {
@@ -68,6 +84,11 @@ export class PickerPanel {
           this.onView?.(next); // the Settings note names who receives broker data from the saved chat pick
           if (!keep) this.reset(next);
           if (!keepProblem) this.problem = '';
+          if (!this.askedOnOpen) {
+            this.askedOnOpen = true; // once per view: the list shown now stays until the new one is read
+            const stale = staleRoutes(next);
+            if (stale.length) void this.startRefresh(stale);
+          }
         } else this.problem = UNREADABLE;
       } else this.problem = why(r.status, body);
     } catch {
@@ -149,6 +170,7 @@ export class PickerPanel {
       const body = await json(r);
       if (this.disposed) return;
       this.problem = r.ok ? '' : why(r.status, body);
+      this.saveRefused = !r.ok;
       this.saving = false;
       await this.load(r.ok, !r.ok); // a saved pick is drawn as the server now has it; a refused one stays editable
       return;
@@ -160,11 +182,109 @@ export class PickerPanel {
     this.paint();
   }
 
+  // ---- the model lists ------------------------------------------------------------------------------------------------------------------
+
+  private async startRefresh(routes: readonly string[] | 'all'): Promise<void> {
+    if (this.refreshing) return;
+    this.refreshing = true;
+    this.refreshNote = '';
+    this.paint();
+    try {
+      const r = await postRefresh(routes);
+      const body = await json(r);
+      if (this.disposed) return;
+      if (r.status === 202 || r.status === 409) {
+        this.again = r.status === 409 ? routes : null;
+        this.misses = 0;
+        this.pollRefresh();
+        return;
+      }
+      this.refreshNote = why(r.status, body);
+    } catch {
+      if (this.disposed) return;
+      this.refreshNote = UNREACHABLE;
+    }
+    this.refreshing = false;
+    this.paint();
+  }
+
+  private pollRefresh(): void {
+    if (this.disposed) return;
+    this.refreshTimer = setTimeout(() => {
+      this.refreshTimer = null;
+      void this.pollRefreshOnce();
+    }, POLL_MS);
+  }
+
+  private async pollRefreshOnce(): Promise<void> {
+    let job: ReturnType<typeof readRefresh> = null;
+    try {
+      const r = await fetch('/api/models/refresh');
+      job = r.ok ? readRefresh(await json(r)) : null;
+    } catch {
+      /* counted below */
+    }
+    if (this.disposed) return;
+    this.misses = job ? 0 : this.misses + 1;
+    if (job?.state === 'running' || (!job && this.misses < POLL_TRIES)) {
+      this.pollRefresh();
+      return;
+    }
+    this.refreshing = false;
+    const again = job ? this.again : null;
+    this.again = null;
+    this.refreshNote = job ? job.problem : 'the state of the refresh could not be read';
+    await this.load(false, this.saveRefused); // after a failed job too: it may have saved some lists before it was stopped
+    if (again && !this.disposed) await this.startRefresh(again);
+  }
+
+  /** One line per route that can be used, the button that reads the lists again, and the switch for the folded group. */
+  private listsBox(v: PickerView): HTMLElement {
+    const box = el('div', 'picker-lists');
+    const others = otherCount(v);
+    if (others > 0) {
+      box.append(checkbox(`${SHOW_OTHER_LABEL}: ${others}`, this.showOther, false, (on) => {
+        this.showOther = on;
+        this.paint();
+      }, 'picker-other-models'));
+    }
+    for (const r of v.routes.filter((x) => x.usable)) {
+      const line = this.listLine(r);
+      if (line) box.append(line);
+    }
+    if (this.usable()) {
+      const refresh = el('button', 'btn picker-refresh', this.refreshing ? 'Refreshing models…' : 'Refresh models');
+      refresh.type = 'button';
+      refresh.disabled = this.refreshing;
+      refresh.addEventListener('click', () => void this.startRefresh('all'));
+      box.append(refresh);
+    }
+    const note = el('div', 'note pf-bad picker-refresh-note', this.refreshNote);
+    note.hidden = !this.refreshNote;
+    box.append(note);
+    return box;
+  }
+
+  private listLine(r: PickerRoute): HTMLElement | null {
+    const parts: HTMLElement[] = [];
+    const status = listStatus(r);
+    if (status) parts.push(el('span', 'picker-list-status', status));
+    if (CONTAINED_AGENTS.includes(r.route)) parts.push(el('span', 'picker-contained', CONTAINED_ROUTE_NOTE));
+    if (!parts.length) return null;
+    const line = el('div', 'note picker-list');
+    line.dataset.route = r.route;
+    line.append(el('span', 'picker-list-route', r.kind === 'custom' ? `Other API "${r.label}"` : r.label));
+    for (const part of parts) line.append(' · ', part);
+    return line;
+  }
+
   // ---- drawing -------------------------------------------------------------------------------------------------------------------------
 
   private paint(): void {
     if (this.disposed) return;
-    const focused = this.element.querySelector<HTMLElement>(':focus')?.dataset.role;
+    const active = this.element.querySelector<HTMLElement>(':focus');
+    const focused = active?.dataset.role;
+    const focusedClass = active?.classList[0];
     this.body.replaceChildren();
     this.saveBtn = null;
     this.conflictEl = null;
@@ -191,12 +311,7 @@ export class PickerPanel {
     save.addEventListener('click', () => void this.save());
     this.saveBtn = save;
     this.body.append(this.conflictEl, save);
-    for (const r of v.routes.filter((x) => x.usable && CONTAINED_AGENTS.includes(x.route))) {
-      const line = el('div', 'note picker-list');
-      line.dataset.route = r.route;
-      line.append(el('span', 'picker-list-route', r.label), ' · ', el('span', 'picker-contained', CONTAINED_ROUTE_NOTE));
-      this.body.append(line);
-    }
+    this.body.append(this.listsBox(v));
     for (const r of v.routes.filter((x) => !x.usable && x.state !== 'not_supported')) {
       // a route that offers no group: say why, with the reason the server's view carries for it
       const off = el('div', 'note picker-route-off', r.reason ? `${r.label} is not connected: ${r.reason}. ${CONNECT_HINT}` : `${r.label} is not connected. ${CONNECT_HINT}`);
@@ -207,7 +322,8 @@ export class PickerPanel {
     if (missing.length) this.body.append(el('div', 'note picker-unsupported', `Not available here: ${missing.map((r) => (r.reason ? `${r.label} (${r.reason})` : r.label)).join(' · ')}`));
     if (v.customToolsNote) this.body.append(el('div', 'note picker-tools-note', v.customToolsNote));
     this.syncStatus();
-    if (focused) this.body.querySelector<HTMLElement>(`select[data-role="${CSS.escape(focused)}"]`)?.focus();
+    // a repaint (a finished refresh) must not move the cursor out of the field it was in
+    if (focused && focusedClass) this.body.querySelector<HTMLElement>(`.${CSS.escape(focusedClass)}[data-role="${CSS.escape(focused)}"]`)?.focus();
   }
 
   /** Redraw only what depends on the text being typed: Save, the conflict and the id notes. The fields keep their focus. */
@@ -305,7 +421,7 @@ export class PickerPanel {
     if (usable) {
       // the judge options follow the family the analysts would use with the page's own, unsaved choice
       const family = analystFamily(v, this.effective(v)).family;
-      const groups = optionGroups({ ...v, analystFamily: family }, role);
+      const groups = optionGroups({ ...v, analystFamily: family }, role, { showOther: this.showOther, keep: this.sel[role] });
       const values = new Set<string>([AUTOMATIC_VALUE, OTHER_VALUE]);
       for (const g of groups) {
         const group = document.createElement('optgroup');

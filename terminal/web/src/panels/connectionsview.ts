@@ -1,10 +1,11 @@
 import { POLL_MS } from '../chat';
 import { readBrokerGuide, readConnections, stateLabel, type AgentConn, type BrokerGuide, type ConnectionsData, type ProbeResult, type ProviderConn, type UsableModel } from '../connections';
 import { CHECK_NOTICE, formOf, readCheck, readStatus, settingsBody, SUBSCRIPTION_WARNING, type CheckStatus, type ModelsStatus, type SettingsForm } from '../settings';
+import { readPicker, staleRoutes } from '../modelpicker';
 import { el } from './base';
 import { renderBrokerGuide } from './brokerguide';
 import { CustomApis } from './customapis';
-import { checkbox, json, row, section, why } from './viewkit';
+import { checkbox, json, postRefresh, row, section, why } from './viewkit';
 
 /** How long the page waits for OpenRouter to show a key after Connect. */
 export const CONNECT_WINDOW_MS = 3 * 60_000;
@@ -84,7 +85,9 @@ export class ConnectionsView {
   private disposed = false;
   private readonly keyInputs = new Map<string, HTMLInputElement>();
   private pendingSection = '';
-  private readonly custom = new CustomApis(); // "Other APIs (OpenAI-compatible)" and the "Other coding tools" row: it reads and draws itself
+  private askedOnOpen = false;
+  // "Other APIs (OpenAI-compatible)" and the "Other coding tools" row: it reads and draws itself
+  private readonly custom = new CustomApis((route) => { if (route) this.refreshLists([route]); }, (view) => this.refreshStale(view));
 
   constructor(private readonly options: ConnectionsOptions = {}) {
     this.paint();
@@ -164,6 +167,23 @@ export class ConnectionsView {
     }
   }
 
+  // ---- the model lists ------------------------------------------------------------------------------------------------------------------
+
+  /** A connection changed, so its model list may have: ask for it again (no prompt is sent). Nothing waits for it; the Settings view reads the result. */
+  private refreshLists(routes: readonly string[]): void {
+    void postRefresh(routes).catch(() => undefined); // a failure changes nothing here: the last list stays, and Settings asks again when it is old
+  }
+
+  /** Opening this view with a list that is old or was never read asks for it once. */
+  private refreshStale(view: unknown): void {
+    if (this.askedOnOpen) return;
+    const picker = readPicker(view);
+    if (!picker) return;
+    this.askedOnOpen = true;
+    const stale = staleRoutes(picker);
+    if (stale.length) this.refreshLists(stale);
+  }
+
   // ---- changes -------------------------------------------------------------------------------------------------------------------------
 
   /** Save the model settings with one change. True when the server took them. */
@@ -193,7 +213,8 @@ export class ConnectionsView {
     try {
       const r = await fetch(`/api/models/keys/${encodeURIComponent(provider)}`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ value: input.value }) });
       input.value = ''; // empty after every save, good or not
-      if (!r.ok) this.actionProblem = why(r.status, await json(r));
+      if (r.ok) this.refreshLists([provider]);
+      else this.actionProblem = why(r.status, await json(r));
     } catch {
       input.value = '';
       this.actionProblem = 'the server could not be reached';
@@ -207,7 +228,8 @@ export class ConnectionsView {
     this.actionProblem = '';
     try {
       const r = await fetch(`/api/models/keys/${encodeURIComponent(provider)}`, { method: 'DELETE' });
-      if (!r.ok) this.actionProblem = why(r.status, await json(r));
+      if (r.ok) this.refreshLists([provider]);
+      else this.actionProblem = why(r.status, await json(r));
     } catch {
       this.actionProblem = 'the server could not be reached';
     }
@@ -265,6 +287,7 @@ export class ConnectionsView {
     if (openrouter && openrouter.state !== 'needs_key') {
       this.connectNote = { text: 'OpenRouter is connected.', bad: false };
       this.offerFirst = true;
+      this.refreshLists(['openrouter']);
       await this.loadStatus(); // the settings the next step changes
       this.paint();
       return;
@@ -367,7 +390,10 @@ export class ConnectionsView {
       /* the next poll tells */
     }
     if (this.check?.state === 'running') this.pollCheck();
-    else if (this.check) void this.refresh(); // a passed check changes what the status says
+    else if (this.check) {
+      if (this.check.passed && !this.probing && this.check.agent === 'codex') this.refreshLists(['codex']); // of the agents, only Codex can list its models
+      void this.refresh(); // a passed check changes what the status says
+    }
     this.paint();
   }
 

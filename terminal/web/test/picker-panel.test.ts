@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { POLL_MS } from '../src/chat';
 import { PickerPanel } from '../src/panels/pickerview';
 
 const respond = (status: number, body: unknown): Response => new Response(status === 204 ? null : JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
@@ -31,18 +32,27 @@ let current: Record<string, unknown>;
 let calls: { method: string; url: string; body: unknown }[];
 let putStatus: number;
 let putBody: unknown;
+let refreshPost: { status: number; body: unknown }[]; // one answer per POST; the last one repeats
+let job: Record<string, unknown>;
 
 beforeEach(() => {
   current = view();
   calls = [];
   putStatus = 200;
   putBody = { picks: {} };
+  refreshPost = [{ status: 202, body: { state: 'running', routes: 'all', result: null } }];
+  job = { state: 'running', routes: 'all', result: null };
   vi.stubGlobal(
     'fetch',
     vi.fn(async (url: string, init?: RequestInit) => {
       const method = init?.method ?? 'GET';
       calls.push({ method, url, body: init?.body ? JSON.parse(String(init.body)) : null });
       if (url === '/api/models/picker') return respond(200, current);
+      if (url === '/api/models/refresh' && method === 'POST') {
+        const answer = refreshPost.length > 1 ? refreshPost.shift()! : refreshPost[0]!;
+        return respond(answer.status, answer.body);
+      }
+      if (url === '/api/models/refresh') return respond(200, job);
       if (url === '/api/models/picks' && method === 'PUT') {
         if (putStatus === 200) current = { ...current, picks: { ...(current.picks as object), ...(putBody as { picks: object }).picks } };
         return respond(putStatus, putBody);
@@ -383,5 +393,177 @@ describe('PickerPanel', () => {
     const before = p.element.textContent;
     await p.refresh();
     expect(p.element.textContent).toBe(before);
+  });
+});
+
+describe('the detected model lists', () => {
+  const HOUR = 3_600_000;
+  const list = (over: Record<string, unknown> = {}) => ({ source: 'detected', at: new Date(Date.now() - 3 * HOUR - 60_000).toISOString(), stale: false, error: null, shown: 2, total: 2, ...over });
+  const builtIn = (over: Record<string, unknown> = {}) => list({ source: 'built-in', at: null, ...over });
+  const openai = (over: Record<string, unknown> = {}, models = [m('gpt-5.4', 'openai', 'OpenAI', 'GPT'), m('gpt-6', 'openai', 'OpenAI', 'GPT')]) => route('openai', 'OpenAI', models, { list: list(), ...over });
+  const claude = () => route('claude-code', 'Claude Code', [m('opus', 'anthropic', 'Anthropic', 'Claude', 'subscription')], { kind: 'agent', list: builtIn({ shown: 1, total: 1 }) });
+  let panel: PickerPanel | null = null;
+
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => {
+    panel?.dispose();
+    panel = null;
+    vi.useRealTimers();
+  });
+
+  const settle = async (ms = 0): Promise<void> => {
+    await vi.advanceTimersByTimeAsync(ms);
+  };
+  const open = async (): Promise<PickerPanel> => {
+    panel = new PickerPanel();
+    await settle();
+    return panel;
+  };
+  const line = (p: PickerPanel, name: string): string | null => p.element.querySelector(`.picker-list[data-route="${name}"]`)?.textContent ?? null;
+  const button = (p: PickerPanel): HTMLButtonElement => p.element.querySelector<HTMLButtonElement>('.picker-refresh')!;
+  const posts = () => calls.filter((c) => c.method === 'POST' && c.url === '/api/models/refresh');
+  const reads = (url: string) => calls.filter((c) => c.method === 'GET' && c.url === url).length;
+  const options = (p: PickerPanel, role: string): string[] => [...select(p, role).options].map((o) => o.value);
+
+  it('detected time and built-in label', async () => {
+    current = view({ routes: [openai(), claude(), route('custom:ollama', 'ollama', [m('llama', 'meta', 'Meta', 'Llama', 'local')], { kind: 'custom', list: builtIn({ error: 'could not be reached' }) })] });
+    const p = await open();
+    expect(line(p, 'openai')).toBe('OpenAI · detected 3 h ago · showing 2');
+    expect(line(p, 'claude-code')).toBe('Claude Code · built-in list (Claude Code cannot list its models)');
+    expect(line(p, 'custom:ollama')).toBe('Other API "ollama" · could not be reached (built-in: the ids you typed)');
+    expect(posts()).toHaveLength(0); // nothing is stale
+  });
+
+  it('a route and a list error with markup stay text', async () => {
+    current = view({ routes: [openai({ label: 'OpenAI <img src=x>', list: list({ error: '<b>no</b>' }) })] });
+    const p = await open();
+    expect(line(p, 'openai')).toContain('<b>no</b>');
+    expect(p.element.querySelector('img, b')).toBeNull();
+  });
+
+  it('refresh button posts and polls', async () => {
+    current = view({ routes: [openai(), claude()] });
+    const p = await open();
+    expect(button(p).textContent).toBe('Refresh models');
+    button(p).click();
+    await settle();
+    expect(posts().map((c) => c.body)).toEqual([{ routes: 'all' }]);
+    expect(button(p).disabled).toBe(true);
+    await settle(POLL_MS * 2);
+    expect(reads('/api/models/refresh')).toBe(2);
+    expect(reads('/api/models/picker')).toBe(1);
+    current = view({ routes: [openai({ list: list({ at: new Date().toISOString(), shown: 3, total: 3 }) }), claude()] });
+    job = { state: 'done', routes: 'all', result: { ok: true, data: { routes: [] } } };
+    await settle(POLL_MS);
+    expect(reads('/api/models/picker')).toBe(2);
+    expect(line(p, 'openai')).toBe('OpenAI · detected just now · showing 3');
+    expect(button(p).disabled).toBe(false);
+    await settle(POLL_MS * 5);
+    expect(reads('/api/models/refresh')).toBe(3); // polls only while it runs
+  });
+
+  it('a job that failed is reported and the picker is still read again', async () => {
+    current = view({ routes: [openai()] });
+    const p = await open();
+    button(p).click();
+    await settle();
+    job = { state: 'failed', routes: 'all', result: { ok: false, error: 'the refresh took too long and was stopped' } };
+    await settle(POLL_MS);
+    expect(reads('/api/models/picker')).toBe(2);
+    expect(p.element.querySelector('.picker-refresh-note')!.textContent).toBe('the lists could not be refreshed: the refresh took too long and was stopped');
+    expect(button(p).disabled).toBe(false);
+  });
+
+  it('a press while another refresh runs waits for it and then asks once more', async () => {
+    current = view({ routes: [openai()] });
+    refreshPost = [{ status: 409, body: { error: 'a refresh is running', routes: ['nvidia'] } }, { status: 202, body: {} }];
+    const p = await open();
+    button(p).click();
+    await settle();
+    job = { state: 'done', routes: ['nvidia'], result: { ok: true, data: { routes: [] } } };
+    await settle(POLL_MS);
+    expect(posts().map((c) => c.body)).toEqual([{ routes: 'all' }, { routes: 'all' }]);
+    await settle(POLL_MS);
+    expect(button(p).disabled).toBe(false);
+    await settle(POLL_MS * 5);
+    expect(posts()).toHaveLength(2);
+  });
+
+  it('a refused refresh shows the server text and does not poll', async () => {
+    current = view({ routes: [openai()] });
+    refreshPost = [{ status: 403, body: { error: 'the launch token is missing' } }];
+    const p = await open();
+    button(p).click();
+    await settle(POLL_MS * 3);
+    expect(p.element.querySelector('.picker-refresh-note')!.textContent).toBe('the launch token is missing');
+    expect(reads('/api/models/refresh')).toBe(0);
+    expect(button(p).disabled).toBe(false);
+  });
+
+  it('a job that stops answering is given up after a few tries', async () => {
+    current = view({ routes: [openai()] });
+    const p = await open();
+    button(p).click();
+    await settle();
+    job = { state: 'gone' };
+    await settle(POLL_MS * 30);
+    expect(reads('/api/models/refresh')).toBe(5);
+    expect(button(p).disabled).toBe(false);
+  });
+
+  it('dispose stops the polling', async () => {
+    current = view({ routes: [openai({ list: list({ stale: true }) })] });
+    const p = await open();
+    p.dispose();
+    await settle(POLL_MS * 5);
+    expect(reads('/api/models/refresh')).toBe(0);
+  });
+
+  it('stale list triggers one refresh on open', async () => {
+    current = view({ routes: [openai({ list: list({ stale: true }) }), claude()] });
+    job = { state: 'done', routes: ['openai'], result: { ok: true, data: { routes: [] } } };
+    const p = await open();
+    expect(options(p, 'chat')).toContain('openai gpt-5.4'); // the cached list is shown at once
+    expect(posts().map((c) => c.body)).toEqual([{ routes: ['openai'] }]);
+    await settle(POLL_MS * 3); // still stale in the answer: no second request
+    await p.refresh();
+    await settle(POLL_MS * 3);
+    expect(posts()).toHaveLength(1);
+  });
+
+  it('other group folded', async () => {
+    const many = Array.from({ length: 500 }, (_, i) => ({ ...m(`embed-${i}`, 'openai', 'OpenAI', 'GPT'), group: 'other' }));
+    current = view({ routes: [openai({ list: list({ shown: 500, total: 812 }) }, [m('gpt-5.4', 'openai', 'OpenAI', 'GPT'), ...many])] });
+    const p = await open();
+    expect(options(p, 'specialist')).toEqual(['', 'openai gpt-5.4', '__other__']);
+    const fold = (on: boolean): void => {
+      const box = p.element.querySelector<HTMLInputElement>('.picker-other-models input')!; // drawn anew after every change
+      box.checked = on;
+      box.dispatchEvent(new Event('change'));
+    };
+    expect(p.element.querySelector('.picker-other-models')!.textContent).toBe('Show other models (embeddings, image, audio…): 500');
+    fold(true);
+    expect(options(p, 'specialist')).toHaveLength(503);
+    const groups = [...select(p, 'specialist').querySelectorAll('optgroup')].map((g) => g.label);
+    expect(groups).toEqual(['OpenAI · via OpenAI', 'Other (embeddings, image, audio…) · via OpenAI']);
+    choose(select(p, 'specialist'), 'openai embed-7');
+    fold(false); // folded again: the chosen one stays
+    expect(select(p, 'specialist').value).toBe('openai embed-7');
+    expect(options(p, 'specialist')).toEqual(['', 'openai gpt-5.4', 'openai embed-7', '__other__']);
+    expect(options(p, 'chat')).toEqual(['', 'openai gpt-5.4', '__other__']);
+  });
+
+  it('missing pick flagged, not removed', async () => {
+    const issue = 'OpenAI no longer lists gpt-old (checked 14:02). Pick another model, or keep it if you know it still works.';
+    const gone = { route: 'openai', model: 'gpt-old', fallback: true, badge: { family_name: 'OpenAI', line: 'GPT', route: 'api' }, cost: 'paid', issue };
+    current = view({ routes: [openai()], picks: { specialist: gone, judge: null, chat: null } });
+    const p = await open();
+    for (let pass = 0; pass < 2; pass++) {
+      expect(select(p, 'specialist').value).toBe('openai gpt-old');
+      expect(p.element.querySelector('.picker-issue[data-role="specialist"]')!.textContent).toBe(issue);
+      expect(p.element.querySelector('.picker-badge[data-role="specialist"]')!.textContent).toContain('openai:gpt-old');
+      expect(save(p).disabled).toBe(true); // nothing changed: the pick is kept as it is
+      await p.refresh();
+    }
   });
 });

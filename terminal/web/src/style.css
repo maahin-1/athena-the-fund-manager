@@ -832,6 +832,9 @@ abbr.fact { text-decoration: underline dotted; cursor: help; }
 .picker-same-family:empty { display: none; }
 .picker-conflict:empty, .picker-id-note:empty { display: none; }
 .picker-save { align-self: flex-start; }
+.picker-lists { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.picker-refresh { align-self: flex-start; }
+.picker-refresh-note { overflow-wrap: anywhere; }
 /* connections area of the chat column */
 .conn { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 /* Other APIs: every field shrinks with the column (it can be about 180 px wide) and nothing makes the view scroll sideways */

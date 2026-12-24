@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { judgeConflict, MODEL_ID, optionGroups, picksBody, readPicker, type Pick, type PickerView } from '../src/modelpicker';
+import { judgeConflict, listStatus, MODEL_ID, optionGroups, picksBody, readPicker, readRefresh, relativeTime, staleRoutes, type Pick, type PickerView } from '../src/modelpicker';
 
 const m = (model: string, family: string, familyName: string, line: string, over: Record<string, unknown> = {}) => ({ model, label: model, cost: 'paid', family, family_name: familyName, line, ...over });
 const route = (name: string, label: string, models: unknown[], over: Record<string, unknown> = {}) => ({ route: name, label, kind: 'api', usable: true, state: 'connected', reason: '', models, ...over });
@@ -45,6 +45,70 @@ describe('readPicker', () => {
     expect(v.picks.specialist?.badge).toEqual({ family_name: 'Anthropic', line: 'Claude', route: 'agent' });
     expect(v.picks.judge).toBeNull();
     expect(v.judgeOtherFamily).toBe(true);
+  });
+});
+
+const list = (over: Record<string, unknown> = {}) => ({ source: 'detected', at: '2026-12-24T09:00:00+00:00', stale: false, error: null, shown: 1, total: 1, ...over });
+const NOW = Date.parse('2026-12-24T12:05:00+00:00');
+
+describe('the model lists', () => {
+  const one = (over: Record<string, unknown> = {}, models = [m('gpt-5.4', 'openai', 'OpenAI', 'GPT', { source: 'detected', group: 'chat' })]) => readPicker(raw({ routes: [route('openai', 'OpenAI', models, over)] }));
+
+  it('readPicker accepts list fields and rejects bad ones', () => {
+    const v = one({ list: list({ error: 'timed out', shown: 500, total: 812, at: null, stale: true }) })!;
+    expect(v.routes[0]!.list).toEqual({ source: 'detected', at: null, stale: true, error: 'timed out', shown: 500, total: 812 });
+    expect(v.routes[0]!.models[0]).toMatchObject({ source: 'detected', group: 'chat' });
+    const old = one()!; // a view without the block is still read
+    expect(old.routes[0]!.list).toBeNull();
+    expect(one({}, [m('x', 'openai', 'OpenAI', 'GPT')])!.routes[0]!.models[0]).toMatchObject({ source: 'built-in', group: 'chat' });
+    const bad: unknown[] = ['x', 5, [], list({ source: 'failed' }), list({ at: 5 }), list({ stale: 'no' }), list({ error: 7 }), list({ shown: '1' }), list({ total: -1 }), list({ shown: 1.5 })];
+    for (const b of bad) expect(one({ list: b }), JSON.stringify(b)).toBeNull();
+    for (const over of [{ group: 'image' }, { group: 3 }, { source: 'web' }, { source: null }]) expect(one({}, [m('x', 'openai', 'OpenAI', 'GPT', over)]), JSON.stringify(over)).toBeNull();
+  });
+
+  it('relative times', () => {
+    const at = (ms: number): string => new Date(NOW - ms).toISOString();
+    expect([0, 59_000, -5000, 60_000, 59 * 60_000, 3 * 3_600_000, 47 * 3_600_000, 72 * 3_600_000].map((ms) => relativeTime(at(ms), NOW))).toEqual(['just now', 'just now', 'just now', '1 min ago', '59 min ago', '3 h ago', '47 h ago', '3 d ago']);
+    expect(relativeTime(null, NOW)).toBe('');
+    expect(relativeTime('soon', NOW)).toBe('');
+  });
+
+  it('one status line for each way a list can be', () => {
+    const status = (over: Record<string, unknown>, name = 'openai', extra: Record<string, unknown> = {}): string =>
+      listStatus(readPicker(raw({ routes: [route(name, name, [], { list: list(over), ...extra })] }))!.routes[0]!, NOW);
+    expect(status({ shown: 12, total: 12 })).toBe('detected 3 h ago · showing 12');
+    expect(status({ shown: 500, total: 812 })).toBe('detected 3 h ago · showing 500 of 812');
+    expect(status({ source: 'bundled', shown: 12, total: 12 }, 'codex')).toBe('the list bundled with Codex, read 3 h ago · showing 12');
+    expect(status({ source: 'built-in', at: null }, 'claude-code')).toBe('built-in list (Claude Code cannot list its models)');
+    expect(status({ source: 'built-in', at: null }, 'gemini-cli')).toBe('built-in list (Gemini CLI cannot list its models)');
+    expect(status({ source: 'built-in', at: null })).toBe('built-in list');
+    expect(status({ source: 'built-in', error: 'could not be reached' }, 'custom:x', { kind: 'custom' })).toBe('could not be reached (built-in: the ids you typed)');
+    expect(status({ error: 'answered HTTP 500', shown: 3, total: 3 })).toBe('answered HTTP 500, tried 3 h ago (showing the last list read) · showing 3');
+  });
+
+  it('only a usable route with a stale list asks for a refresh, twelve at most', () => {
+    const rows = [route('openai', 'A', [], { list: list({ stale: true }) }), route('nvidia', 'B', [], { list: list() }), route('openrouter', 'C', [], { usable: false, list: list({ stale: true }) }), route('claude-code', 'D', [])];
+    expect(staleRoutes(readPicker(raw({ routes: rows }))!)).toEqual(['openai']);
+    const many = Array.from({ length: 15 }, (_, i) => route(`custom:c${i}`, 'c', [], { list: list({ stale: true }) }));
+    expect(staleRoutes(readPicker(raw({ routes: many }))!)).toHaveLength(12);
+  });
+
+  it('reads the state of a refresh job', () => {
+    expect(readRefresh({ state: 'running', seconds: 2, result: null })).toEqual({ state: 'running', problem: '' });
+    expect(readRefresh({ state: 'done', result: { ok: true, data: { routes: [] } } })).toEqual({ state: 'done', problem: '' });
+    expect(readRefresh({ state: 'done', result: { ok: false, error: 'no such route', hint: 'pick another' } })).toEqual({ state: 'done', problem: 'the lists could not be refreshed: no such route (pick another)' });
+    expect(readRefresh({ state: 'failed', result: { ok: false, error: 'the refresh took too long and was stopped' } })).toEqual({ state: 'failed', problem: 'the lists could not be refreshed: the refresh took too long and was stopped' });
+    expect(readRefresh({ state: 'idle', result: null })).toEqual({ state: 'idle', problem: '' });
+    for (const bad of [null, 'x', {}, { state: 'busy' }]) expect(readRefresh(bad)).toBeNull();
+  });
+
+  it('other models are grouped last and only when asked for, or when already chosen', () => {
+    const v = readPicker(raw({ routes: [route('openai', 'OpenAI', [m('tts-1', 'openai', 'OpenAI', 'GPT', { group: 'other' }), m('gpt-5.4', 'openai', 'OpenAI', 'GPT')]), route('nvidia', 'NVIDIA', [m('nemotron', 'nvidia', 'NVIDIA', 'Nemotron')])] }))!;
+    const labels = (o?: Parameters<typeof optionGroups>[2]): string[] => optionGroups(v, 'specialist', o).flatMap((g) => g.options.map((x) => `${g.label} | ${x.value}`));
+    expect(labels()).toEqual(['OpenAI · via OpenAI | openai gpt-5.4', 'NVIDIA · via NVIDIA | nvidia nemotron']);
+    const other = 'Other (embeddings, image, audio…) · via OpenAI | openai tts-1';
+    expect(labels({ showOther: true })[2]).toBe(other);
+    expect(labels({ keep: 'openai tts-1' })[2]).toBe(other);
   });
 });
 

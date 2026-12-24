@@ -898,3 +898,77 @@ describe('other APIs (OpenAI-compatible)', () => {
     expect(customCalls()).toEqual([]);
   });
 });
+
+describe('the model lists are asked for again when a connection changes', () => {
+  const refreshes = () => calls.filter((c) => c.method === 'POST' && c.url === '/api/models/refresh').map((c) => c.body!.routes);
+  const listed = (name: string, stale: boolean) => ({ route: name, label: name, kind: 'api', usable: true, state: 'connected', reason: '', models: [], list: { source: 'built-in', at: null, stale, error: null, shown: 0, total: 0 } });
+
+  it('once on open for stale lists', async () => {
+    picker = pickerView({ routes: [listed('openai', true), listed('nvidia', false)], judge_other_family: true });
+    await open();
+    await view!.refresh();
+    expect(refreshes()).toEqual([['openai']]);
+  });
+
+  it('after a key is saved or deleted', async () => {
+    conn = connections({ providers: [prov({ name: 'nvidia', connect: ['key'], state: 'connected' })] });
+    await open();
+    q<HTMLInputElement>('.conn-provider[data-provider="nvidia"] .conn-key-input').value = 'nv-1';
+    q<HTMLButtonElement>('.conn-provider[data-provider="nvidia"] .conn-key-save').click();
+    await settle();
+    q<HTMLButtonElement>('.conn-provider[data-provider="nvidia"] .conn-key-delete').click();
+    await settle();
+    expect(refreshes()).toEqual([['nvidia'], ['nvidia']]);
+  });
+
+  it('after OpenRouter is connected', async () => {
+    await open();
+    q<HTMLButtonElement>('.conn-provider[data-provider="openrouter"] .conn-connect').click();
+    await settle();
+    expect(refreshes()).toEqual([]);
+    conn = connections({ providers: [prov({ state: 'off' })] });
+    await settle(POLL_MS);
+    expect(refreshes()).toEqual([['openrouter']]);
+  });
+
+  it('after another API is saved, and not when the save is refused', async () => {
+    await open();
+    fillForm();
+    q<HTMLButtonElement>('.conn-custom-save').click();
+    await settle();
+    expect(refreshes()).toEqual([['custom:ollama']]);
+    customAnswer = { status: 400, body: { error: 'no' } };
+    fillForm({ id: 'other' });
+    q<HTMLButtonElement>('.conn-custom-save').click();
+    await settle();
+    expect(refreshes()).toHaveLength(1);
+  });
+
+  it('after Codex passes its check, and not after a probe', async () => {
+    const codexRow = agent({ name: 'codex', label: 'Codex', state: 'ready', contained: true, acknowledged: true, ack_text: 'w', ack_version: 'codex-2026-12-24' });
+    conn = connections({ agents: [codexRow] });
+    await open();
+    checkAnswer = { state: 'running', agent: 'codex', result: null };
+    q<HTMLButtonElement>('.conn-agent[data-agent="codex"] .conn-agent-check').click();
+    await settle();
+    checkAnswer = { state: 'done', agent: 'codex', result: { ok: true, data: { version: '1', reason: 'passed' } } };
+    await settle(POLL_MS);
+    expect(refreshes()).toEqual([['codex']]);
+    checkAnswer = { state: 'running', agent: 'codex', result: null };
+    q<HTMLButtonElement>('.conn-agent[data-agent="codex"] .conn-agent-probe').click();
+    await settle();
+    checkAnswer = { state: 'done', agent: 'codex', result: { ok: true, data: {} } };
+    await settle(POLL_MS);
+    expect(refreshes()).toHaveLength(1);
+  });
+
+  it('a connection whose server lists its models does not put them in the form as if they had been typed', async () => {
+    const found = ['a', 'b', 'c'].map((id) => ({ model: id, label: id, cost: 'local', family: 'unknown', family_name: 'Unknown', line: 'Unknown', source: 'detected', group: 'chat' }));
+    picker = pickerView({ routes: [customRoute({ models: found })] });
+    await open();
+    expect(q('.conn-custom-row[data-custom="ollama"] .conn-custom-models-text').textContent).toBe('3 models listed by the server');
+    q<HTMLButtonElement>('.conn-custom-row[data-custom="ollama"] .conn-custom-edit').click();
+    expect(q<HTMLInputElement>('.conn-custom-models').value).toBe('');
+    expect(q('.conn-custom-retype').textContent).toContain('type the model ids again');
+  });
+});
