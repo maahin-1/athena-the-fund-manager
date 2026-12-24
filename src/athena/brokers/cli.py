@@ -25,6 +25,7 @@ from typing import Any
 from athena.brokers import human, live, registry, safety
 from athena.brokers.audit import AuditLog
 from athena.brokers.desk import BrokerError, Desk, Refused
+from athena.brokers.lock import LockTimeout
 from athena.brokers.model import OrderError, OrderRequest
 from athena.brokers.live.base import BrokerApiError
 from athena.brokers.paper import PaperBroker
@@ -159,7 +160,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             desk.resume()
             print("trading is on again (within the limits file)")
             return 0
-    except (Refused, BrokerError, OrderError, safety.LimitsError, AthenaError, BrokerApiError) as exc:
+    except (Refused, BrokerError, OrderError, safety.LimitsError, AthenaError, BrokerApiError, LockTimeout) as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 1
     return 0
