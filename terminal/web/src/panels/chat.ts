@@ -405,7 +405,7 @@ export class ChatPanel extends Panel {
     this.side.replaceChildren();
     if (want === 'help') this.side.append(renderHelp(HELP_TEXT)); // the same text as docs/help.md; built here, so a panel that opens on the help view (after a reload) has it too
     else if (want === 'settings') {
-      this.settings = new SettingsView();
+      this.settings = new SettingsView({ openConnections: () => this.showView('connections') });
       this.side.append(this.settings.element);
     } else if (want === 'connections') {
       this.connections = new ConnectionsView({ onData: (data) => this.takeNext(data.chatModel, 'ok') });
