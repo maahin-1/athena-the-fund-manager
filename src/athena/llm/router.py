@@ -168,7 +168,7 @@ class FallbackLLM:
                 if not exc.retryable:
                     self.health.mark_degraded(client.name, str(exc))
                 elif exc.timed_out:
-                    # a model that hangs costs the full timeout on every try (about three minutes with retries); after two calls in a row, leave it alone for a while
+                    # a model that hangs costs the full timeout on every call (it is not retried); after two calls in a row, leave it alone for a while
                     self._timeouts[client.name] = self._timeouts.get(client.name, 0) + 1
                     if self._timeouts[client.name] >= TIMEOUTS_BEFORE_SKIP:
                         self.health.mark_degraded(client.name, f"timed out on {self._timeouts[client.name]} calls in a row", ttl_seconds=SLOW_SKIP_SECONDS)

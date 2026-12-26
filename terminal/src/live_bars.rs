@@ -34,15 +34,20 @@ impl LiveBars {
         LiveBars::default()
     }
 
-    /// One quote: its price at `t` (Unix seconds) and the day's running volume when the quote has one. A quote for an earlier minute than the newest bar
-    /// changes nothing; a new IST day starts the symbol afresh.
+    /// One quote: its price at `t` (Unix seconds) and the day's running volume when the quote has one. A quote for an earlier minute or day than the newest
+    /// bar changes nothing, the running total included; a later IST day starts the symbol afresh.
     pub fn record(&self, symbol: &str, price: f64, total_volume: Option<f64>, t: i64) {
         if !(price.is_finite() && price > 0.0) {
             return;
         }
         let day = (t + IST_OFFSET).div_euclid(DAY);
+        let minute = bucket(t, 60);
         let mut g = self.0.lock().unwrap();
         let s = g.entry(symbol.to_string()).or_default();
+        // the newest bar is of the latest day seen, so this turns away an earlier day as well as an earlier minute
+        if s.bars.last().is_some_and(|b| minute < b.t) {
+            return;
+        }
         if s.day != day {
             *s = Symbol { day, ..Symbol::default() };
         }
@@ -53,7 +58,6 @@ impl LiveBars {
         if total_volume.is_some() {
             s.last_total = total_volume;
         }
-        let minute = bucket(t, 60);
         match s.bars.last_mut() {
             Some(b) if b.t == minute => {
                 b.h = b.h.max(price);
@@ -61,7 +65,6 @@ impl LiveBars {
                 b.c = price;
                 b.v += traded;
             }
-            Some(b) if b.t > minute => {}
             _ => s.bars.push(Bar { t: minute, o: price, h: price, l: price, c: price, v: traded }),
         }
     }
@@ -160,6 +163,18 @@ mod tests {
         let bars = lb.bars("SBIN", 60);
         assert_eq!(bars.len(), 1);
         assert_eq!((bars[0].t, bars[0].o, bars[0].v), (OPEN_T + DAY, 810.0, 0.0));
+    }
+
+    #[test]
+    fn a_tick_from_an_earlier_minute_or_day_changes_nothing() {
+        let lb = LiveBars::new();
+        lb.record("SBIN", 800.0, Some(2000.0), OPEN_T + 65);
+        lb.record("SBIN", 900.0, Some(1700.0), OPEN_T + 5);
+        lb.record("SBIN", 1.0, Some(5.0), OPEN_T - DAY);
+        lb.record("SBIN", 801.0, Some(2100.0), OPEN_T + 70);
+        let bars = lb.bars("SBIN", 60);
+        assert_eq!(bars.len(), 1);
+        assert_eq!((bars[0].h, bars[0].l, bars[0].v), (801.0, 800.0, 100.0));
     }
 
     #[test]

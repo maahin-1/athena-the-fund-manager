@@ -1,9 +1,9 @@
 {
- "cwd": "C:/Users/LEGION/ath-wp07/w/terminal",
+ "cwd": "C:/Users/USER/ath-wp07/w/terminal",
  "kind": "cargo",
  "timeout": 900,
  "env": {
-  "CARGO_TARGET_DIR": "C:/Users/LEGION/ath-wp07/t",
+  "CARGO_TARGET_DIR": "C:/Users/USER/ath-wp07/t",
   "CARGO_NET_OFFLINE": "true"
  },
  "command": [
@@ -21,7 +21,7 @@
   {
    "id": "rs-stream-does-not-reset",
    "note": "R2: the stream does not tell the store a new connection began",
-   "file": "C:/Users/LEGION/ath-wp07/w/terminal/src/angel/stream.rs",
+   "file": "C:/Users/USER/ath-wp07/w/terminal/src/angel/stream.rs",
    "old": "derivs.reset_sequences();",
    "new": "let _ = &derivs;"
   }

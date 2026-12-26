@@ -33,7 +33,8 @@ export const test = base.extend<{ stubPortfolio: void; stubChat: void; dismissFi
   // a spec's own `request` stands for the page: it sends the launch token the served page carries, without which the private routes refuse it
   request: async ({ playwright, baseURL }, use) => {
     const plain = await playwright.request.newContext({ baseURL });
-    const token = /<meta name="athena-token" content="([0-9a-f]+)">/.exec(await (await plain.get('/')).text())?.[1];
+    // as the launch link does: `?k=` answers with the cookie and a redirect to `/`, which this context follows and then gets the page
+    const token = /<meta name="athena-token" content="([0-9a-f]+)">/.exec(await (await plain.get(`/?k=${process.env.ATHENA_E2E_OPEN_KEY}`)).text())?.[1];
     await plain.dispose();
     if (!token) throw new Error('the served page carries no launch token');
     const context = await playwright.request.newContext({ baseURL, extraHTTPHeaders: { 'X-Athena-Token': token } });

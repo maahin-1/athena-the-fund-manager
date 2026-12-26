@@ -1,11 +1,15 @@
 import json
+import os
+import threading
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
-from athena.brokers import registry, safety
+from athena.brokers import cli, registry, safety
 from athena.brokers.audit import AuditLog, redact
 from athena.brokers.desk import BrokerError, Desk, Refused
+from athena.brokers.lock import LockTimeout, exclusive
 from athena.brokers.model import Funds, Order, OrderError, OrderRequest, Price
 from athena.brokers.paper import PaperBroker
 from athena.brokers.quotes import frame_price
@@ -62,7 +66,7 @@ def test_a_buy_fills_at_the_ask_and_takes_cash_and_charges_and_a_sale_books_the_
     assert [(h.symbol, h.quantity, round(h.average_price, 2)) for h in broker.holdings()] == [("SBIN", 10, 100.1)]
     book["price"] = Price(110.0, 109.9, 110.1)
     sell = broker.place(req("SELL", 10, 105.0), "c2")
-    assert sell.status == "filled" and sell.average_price == 109.9 and sell.realised == pytest.approx((109.9 - 100.1) * 10 - sell.charges)
+    assert sell.status == "filled" and sell.average_price == 109.9 and sell.realised == pytest.approx((109.9 - 100.1) * 10 - sell.charges - buy.charges)
     assert broker.holdings() == []
 
 
@@ -99,6 +103,119 @@ def test_placing_twice_with_one_client_id_gives_one_order_and_the_book_survives_
 def test_no_quote_means_an_order_rests_rather_than_fills(tmp_path):
     _, broker, book, _ = make(tmp_path, price=None)
     assert broker.place(req(), "c1").status == "open"
+
+
+FLAT = Price(100.0, 100.0, 100.0)
+
+
+def test_a_round_trip_at_one_price_loses_exactly_the_two_charges(tmp_path):
+    _, broker, _, _ = make(tmp_path, price=FLAT)
+    buy, sell = broker.place(req("BUY", 10, 101.0), "c1"), broker.place(req("SELL", 10, 99.0), "c2")
+    assert sell.realised == pytest.approx(-(buy.charges + sell.charges))
+    assert broker.funds().cash == pytest.approx(100_000 + sell.realised)
+
+
+def test_a_partial_sale_takes_its_share_of_the_buy_charges(tmp_path):
+    _, broker, _, _ = make(tmp_path, price=FLAT)
+    buy, sell = broker.place(req("BUY", 10, 101.0), "c1"), broker.place(req("SELL", 5, 99.0), "c2")
+    assert sell.realised == pytest.approx(-(buy.charges / 2 + sell.charges))
+
+
+def test_a_book_written_before_fees_were_kept_still_sells(tmp_path):
+    _, broker, _, _ = make(tmp_path, price=FLAT)
+    broker.place(req("BUY", 10, 101.0), "c1")
+    path = tmp_path / "paper.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    for holding in data["holdings"].values():
+        del holding["fees"]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    sell = broker.place(req("SELL", 10, 99.0), "c2")
+    assert sell.realised == pytest.approx(-sell.charges)
+
+
+# --- one run at a time ---
+def test_a_held_lock_stops_place_settle_and_cancel(tmp_path):
+    broker = PaperBroker(lambda s, e: None, tmp_path / "paper.json", charges=CHARGES, lock_wait=0.1)
+    with exclusive(tmp_path / "paper.json.lock"):
+        for step in (lambda: broker.place(req(), "c1"), broker.settle, lambda: broker.cancel("P000001")):
+            with pytest.raises(LockTimeout):
+                step()
+
+
+def test_two_brokers_placing_at_once_lose_no_order(tmp_path):
+    def place(prefix):
+        broker = PaperBroker(lambda s, e: None, tmp_path / "paper.json", charges=CHARGES)
+        for n in range(20):
+            broker.place(req(qty=1), f"{prefix}{n}")
+
+    threads = [threading.Thread(target=place, args=(p,)) for p in "ab"]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    orders = PaperBroker(lambda s, e: None, tmp_path / "paper.json", charges=CHARGES).orders()
+    assert len(orders) == 40 and len({o.order_id for o in orders}) == 40
+
+
+def test_quotes_are_fetched_before_the_book_is_locked(tmp_path):
+    asked = []
+    broker = PaperBroker(lambda s, e: asked.append(s), tmp_path / "paper.json", charges=CHARGES, lock_wait=0.1)
+    broker.place(req(), "c1")  # no price: the order rests, so settle has something to ask about
+    for step in (lambda: broker.place(req(symbol="TCS"), "c2"), broker.settle):
+        asked.clear()
+        with exclusive(tmp_path / "paper.json.lock"), pytest.raises(LockTimeout):
+            step()
+        assert asked  # the slow part was done before the wait for the book
+
+
+def test_the_temporary_file_is_this_process_s_own(tmp_path, monkeypatch):
+    _, broker, _, _ = make(tmp_path)
+    replaced, real = [], os.replace
+    monkeypatch.setattr(os, "replace", lambda src, dst: replaced.append(os.path.basename(src)) or real(src, dst))
+    broker.place(req(), "c1")
+    assert replaced == [f"paper.json.{os.getpid()}.tmp"]
+
+
+def refuse_once(monkeypatch, owner, name, wanted):
+    """The first call `wanted` picks answers PermissionError, as Windows does while a file is held for a moment."""
+    real, left = getattr(owner, name), [name]
+
+    def step(*args, **kwargs):
+        if left and wanted(args):
+            left.pop()
+            raise PermissionError(13, "Access is denied")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(owner, name, step)
+    return left
+
+
+def test_a_book_held_for_a_moment_is_waited_for_and_nothing_is_lost(tmp_path, monkeypatch):
+    _, broker, _, _ = make(tmp_path)
+    broker.place(req(), "c1")
+    unread = refuse_once(monkeypatch, Path, "read_text", lambda args: args[0].name == "paper.json")
+    unwritten = refuse_once(monkeypatch, os, "replace", lambda args: str(args[1]).endswith("paper.json"))
+    broker.place(req(), "c2")
+    assert not unread and not unwritten  # each was refused once, and asked again
+    assert [o.client_order_id for o in broker.orders()] == ["c1", "c2"]
+
+
+def test_a_confirm_that_never_got_the_book_leaves_no_unresolved_send(tmp_path):
+    desk, broker, _, _ = make(tmp_path)
+    broker._lock_wait = 0.1
+    token = desk.preview(req()).token
+    with exclusive(tmp_path / "paper.json.lock"), pytest.raises(BrokerError, match="LockTimeout"):
+        desk.confirm(token)
+    assert not (tmp_path / "SENDING").exists() and broker.orders() == []  # nothing reached the book, so there is nothing for a person to resolve
+    assert desk.confirm(desk.preview(req()).token).status == "filled"
+
+
+def test_the_command_line_says_the_book_is_busy_instead_of_crashing(tmp_path, monkeypatch, capsys):
+    broker = PaperBroker(lambda s, e: None, tmp_path / "paper.json", charges=CHARGES, lock_wait=0.1)
+    monkeypatch.setattr(cli, "_desk", lambda: (None, broker))
+    with exclusive(tmp_path / "paper.json.lock"):
+        assert cli.main(["settle"]) == 1
+    assert "refused: paper.json.lock is held by pid" in capsys.readouterr().err
 
 
 # --- the limits ---
@@ -150,6 +267,17 @@ def test_the_daily_order_count_the_deployed_cap_and_the_daily_loss_stop_new_orde
     book2["price"] = Price(90.0, 90.0, 90.1)
     broker2.place(req("SELL", 100, 89.0), "c2")  # sold about Rs 1,000 below cost
     assert "daily loss" in rules(desk2._findings(req("BUY", 1, 90.0)))
+
+
+def test_a_loss_on_an_order_placed_yesterday_and_filled_today_counts_today(tmp_path):
+    desk, broker, book, clock = make(tmp_path, limits=safety.Limits(max_daily_loss=50.0, max_order_value=50_000.0))
+    broker.place(req("BUY", 100, 101.0), "c1")
+    book["price"] = Price(90.0, 90.0, 90.1)
+    broker.place(req("SELL", 100, 95.0), "c2")  # rests: the bid is 90
+    clock.now += timedelta(days=1)
+    book["price"] = Price(96.0, 96.0, 96.1)
+    broker.settle()
+    assert "daily loss" in rules(desk._findings(req("BUY", 1, 96.0)))
 
 
 def test_live_mode_needs_the_allow_list_and_a_live_adapter_and_there_is_none(tmp_path):

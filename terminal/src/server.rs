@@ -1,12 +1,12 @@
 //! The local server: the page, the push WebSocket and a small API. Local only: requests from other hosts or origins are refused, and every `/api/*` route but three public reads needs
-//! the launch token the served page carries.
+//! the launch token the served page carries. The page is given only to a browser that opened the launch link; the built static files are public.
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::body::Bytes;
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{Path, Query, RawQuery, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -23,7 +23,7 @@ use crate::bars::{yahoo_params, Bars, DEFAULT_LIMIT};
 use crate::fundamentals::{FundError, FundamentalsJobs};
 use crate::helper::HelperOp;
 use crate::hub::Hub;
-use crate::launch_token::{LaunchToken, TOKEN_HEADER, TOKEN_META};
+use crate::launch_token::{LaunchToken, OpenCode, TOKEN_HEADER, TOKEN_META};
 use crate::layouts::{LayoutError, LayoutStore};
 
 pub const FRAME_INTERVAL: Duration = Duration::from_millis(16);
@@ -76,6 +76,10 @@ pub struct AppState {
     pub models_refresh: Arc<crate::models::ModelsRefresh>,
     /// Made at this start; private routes need it back.
     pub token: Arc<LaunchToken>,
+    /// What the launcher's link carries: only a browser that opened the link is given the page, and so the token.
+    pub open_key: Arc<LaunchToken>,
+    /// What the link the server opens itself (`--open`) carries in the key's place.
+    pub open_code: Arc<OpenCode>,
 }
 
 /// An Origin header is acceptable only when it is this server's own page.
@@ -167,10 +171,46 @@ pub fn page_request_ok(mode: Option<&str>, site: Option<&str>) -> bool {
     matches!(mode, None | Some("navigate")) || matches!(site, Some("same-origin") | Some("none"))
 }
 
+/// The cookie that says a browser opened the launch link. The port is in its name because browsers do not separate cookies by port.
+fn open_cookie_name(port: u16) -> String {
+    format!("athena_open_{port}")
+}
+
+/// Whether the request carries that cookie with this run's open key. Any of several of the same name will do: another server on this address may have set one.
+fn open_cookie_ok(headers: &HeaderMap, port: u16, key: &LaunchToken) -> bool {
+    let name = open_cookie_name(port);
+    headers
+        .get_all("cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .any(|(n, value)| n == name && key.matches(Some(value)))
+}
+
+/// What anyone without the open key is shown instead of the page. Fixed text, with nothing from the request in it.
+const CLOSED_PAGE: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Athena</title></head><body><p>This page opens only from the launcher's link. Start Athena with scripts\\terminal.ps1 (or the agent's dashboard start): it opens the page in your browser, and the script's window also shows the link. An old bookmark stops working after a restart.</p></body></html>";
+
+fn closed_page() -> Response {
+    (StatusCode::FORBIDDEN, [("content-type", "text/html; charset=utf-8"), ("cache-control", "no-store"), ("referrer-policy", "no-referrer")], CLOSED_PAGE).into_response()
+}
+
 /// `/` and `/index.html`: the built page, read on each request (so a rebuild shows), with this launch's token in it. Never cached: the next launch has another token.
-async fn index_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
+/// A launch link (`?k=`) is answered with the cookie and a redirect to `/`, which takes `k` out of the address bar; the page itself needs that cookie. `k` is the open key, or once, on a
+/// GET only (a HEAD or a link preview must not spend it), the code of the link the server opened itself.
+async fn index_page(State(state): State<AppState>, method: Method, RawQuery(query): RawQuery, headers: HeaderMap) -> Response {
     if !page_request_ok(header(&headers, "sec-fetch-mode"), header(&headers, "sec-fetch-site")) {
         return StatusCode::FORBIDDEN.into_response();
+    }
+    if let Some(presented) = query.as_deref().and_then(|q| q.split('&').find_map(|pair| pair.strip_prefix("k="))) {
+        if !(state.open_key.matches(Some(presented)) || method == Method::GET && state.open_code.spend(presented)) {
+            return closed_page();
+        }
+        let cookie = format!("{}={}; HttpOnly; SameSite=Strict; Path=/", open_cookie_name(state.port), state.open_key.as_str());
+        return (StatusCode::SEE_OTHER, [("location", "/".to_string()), ("set-cookie", cookie), ("cache-control", "no-store".to_string()), ("referrer-policy", "no-referrer".to_string())]).into_response();
+    }
+    if !open_cookie_ok(&headers, state.port, &state.open_key) {
+        return closed_page();
     }
     let Ok(html) = tokio::fs::read_to_string(state.web_dir.join("index.html")).await else {
         return StatusCode::NOT_FOUND.into_response();
@@ -1898,6 +1938,8 @@ mod tests {
 
     const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
+    const TEST_OPEN_KEY: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
     const PAGE: &str = "<!doctype html><html><head><title>t</title></head><body>page</body></html>";
 
     fn with_token(r: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -1906,6 +1948,21 @@ mod tests {
 
     fn token_headers() -> HeaderMap {
         HeaderMap::from_iter([(axum::http::HeaderName::from_static(TOKEN_HEADER), axum::http::HeaderValue::from_static(TEST_TOKEN))])
+    }
+
+    /// The cookie a browser holds after it opened the launcher's link.
+    fn open_cookie(port: u16) -> String {
+        format!("athena_open_{port}={TEST_OPEN_KEY}")
+    }
+
+    /// A client that shows each redirect instead of following it.
+    fn unfollowing() -> reqwest::Client {
+        reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap()
+    }
+
+    /// The page as the browser that opened the launcher's link asks for it.
+    async fn opened(port: u16, path: &str) -> reqwest::Response {
+        reqwest::Client::new().get(format!("http://127.0.0.1:{port}{path}")).header("cookie", open_cookie(port)).send().await.unwrap()
     }
 
     /// The page's own client: every request carries the token.
@@ -1972,7 +2029,7 @@ mod tests {
         let web_dir = std::env::temp_dir().join(format!("athena-srv-web-{port}"));
         std::fs::create_dir_all(&web_dir).unwrap();
         std::fs::write(web_dir.join("index.html"), PAGE).unwrap();
-        let state = AppState { hub: Hub::new(), status, port, web_dir, bars, layouts, verdicts, analyse, work, fundamentals, flow_board: Arc::new(crate::flow_board::FlowBoard::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such-derivs.duckdb"))), chart_explain: Arc::new(crate::chart_explain::ChartExplain::new(vec!["no-such-program-xyz".into()])), sentiment: Arc::new(crate::sentiment::SentimentJobs::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such.duckdb"))), ipo: Arc::new(crate::ipo::IpoJobs::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such.duckdb"))), forensic: crate::forensic_job::ForensicJobs::new(Arc::new(|_u, _c, _k| tokio::process::Command::new("no-such-program-xyz"))), indices: crate::indices::IndexStore::new(), search: Arc::new(crate::search::SearchCache::new(PathBuf::from("no/such.duckdb"))), fund_fetch: crate::fund_fetch::FundFetch::new(Arc::new(|_m, _s| tokio::process::Command::new("no-such-program-xyz"))), lists: Arc::new(LayoutStore::new(std::env::temp_dir().join(format!("athena-srv-lists-{port}")))), pyind: crate::pyind::PyInd::new("no-such-python", std::path::Path::new("no/such/runner.py"), &std::env::temp_dir().join(format!("athena-srv-ind-{port}"))), derivs: crate::derivs::DerivsStore::new(), deriv_quotes: crate::deriv_quotes::DerivQuotes::new(), live_derivs, portfolio, models, chat: chat.unwrap_or_else(|| crate::chat_job::ChatJobs::new(Arc::new(|| tokio::process::Command::new("no-such-program-xyz")))), models_check: check.unwrap_or_else(|| crate::models::ModelsCheck::new(Arc::new(|_| tokio::process::Command::new("no-such-program-xyz")))), models_refresh: refresh.unwrap_or_else(|| crate::models::ModelsRefresh::new(Arc::new(|| tokio::process::Command::new("no-such-program-xyz")))), token: Arc::new(LaunchToken::fixed(TEST_TOKEN)) };
+        let state = AppState { hub: Hub::new(), status, port, web_dir, bars, layouts, verdicts, analyse, work, fundamentals, flow_board: Arc::new(crate::flow_board::FlowBoard::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such-derivs.duckdb"))), chart_explain: Arc::new(crate::chart_explain::ChartExplain::new(vec!["no-such-program-xyz".into()])), sentiment: Arc::new(crate::sentiment::SentimentJobs::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such.duckdb"))), ipo: Arc::new(crate::ipo::IpoJobs::new(vec!["no-such-program-xyz".into()], PathBuf::from("no/such.duckdb"))), forensic: crate::forensic_job::ForensicJobs::new(Arc::new(|_u, _c, _k| tokio::process::Command::new("no-such-program-xyz"))), indices: crate::indices::IndexStore::new(), search: Arc::new(crate::search::SearchCache::new(PathBuf::from("no/such.duckdb"))), fund_fetch: crate::fund_fetch::FundFetch::new(Arc::new(|_m, _s| tokio::process::Command::new("no-such-program-xyz"))), lists: Arc::new(LayoutStore::new(std::env::temp_dir().join(format!("athena-srv-lists-{port}")))), pyind: crate::pyind::PyInd::new("no-such-python", std::path::Path::new("no/such/runner.py"), &std::env::temp_dir().join(format!("athena-srv-ind-{port}"))), derivs: crate::derivs::DerivsStore::new(), deriv_quotes: crate::deriv_quotes::DerivQuotes::new(), live_derivs, portfolio, models, chat: chat.unwrap_or_else(|| crate::chat_job::ChatJobs::new(Arc::new(|| tokio::process::Command::new("no-such-program-xyz")))), models_check: check.unwrap_or_else(|| crate::models::ModelsCheck::new(Arc::new(|_| tokio::process::Command::new("no-such-program-xyz")))), models_refresh: refresh.unwrap_or_else(|| crate::models::ModelsRefresh::new(Arc::new(|| tokio::process::Command::new("no-such-program-xyz")))), token: Arc::new(LaunchToken::fixed(TEST_TOKEN)), open_key: Arc::new(LaunchToken::fixed(TEST_OPEN_KEY)), open_code: Default::default() };
         let stop = CancellationToken::new();
         tokio::spawn(run_fake(state.hub.clone(), stop.clone()));
         let app = router(state.clone());
@@ -2652,7 +2709,7 @@ mod tests {
         let (port, state, stop) = start().await;
         for path in ["/", "/index.html"] {
             let ask = |mode: Option<&'static str>, site: Option<&'static str>| {
-                let mut r = reqwest::Client::new().get(format!("http://127.0.0.1:{port}{path}"));
+                let mut r = reqwest::Client::new().get(format!("http://127.0.0.1:{port}{path}")).header("cookie", open_cookie(port));
                 for (name, value) in [("sec-fetch-mode", mode), ("sec-fetch-site", site)] {
                     if let Some(v) = value {
                         r = r.header(name, v);
@@ -2676,7 +2733,7 @@ mod tests {
     async fn the_page_has_a_strict_content_security_policy_and_keeps_to_its_own_origin() {
         let (port, _state, stop) = start().await;
         for path in ["/", "/index.html"] {
-            let r = reqwest::get(format!("http://127.0.0.1:{port}{path}")).await.unwrap();
+            let r = opened(port, path).await;
             let header = |n: &str| r.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
             assert_eq!(header("cross-origin-resource-policy").as_deref(), Some("same-origin"), "{path}");
             assert_eq!(header("cross-origin-opener-policy").as_deref(), Some("same-origin"), "{path}");
@@ -3421,7 +3478,7 @@ for line in sys.stdin:
     async fn the_page_carries_the_launch_token_and_is_not_cached() {
         let (port, state, stop) = start().await;
         for path in ["/", "/index.html"] {
-            let r = reqwest::get(format!("http://127.0.0.1:{port}{path}")).await.unwrap();
+            let r = opened(port, path).await;
             assert_eq!(r.status(), 200, "{path}");
             let header = |n: &str| r.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
             assert_eq!(header("cache-control").as_deref(), Some("no-store"), "{path}");
@@ -3438,20 +3495,21 @@ for line in sys.stdin:
     async fn a_page_that_cannot_carry_the_token_says_why() {
         let (port, state, stop) = start().await;
         std::fs::write(state.web_dir.join("index.html"), "<body>old</body>").unwrap();
-        let r = reqwest::get(format!("http://127.0.0.1:{port}/")).await.unwrap();
+        let r = opened(port, "/").await;
         assert_eq!(r.status(), 500);
         assert_eq!(r.text().await.unwrap(), "the page has no head element; rebuild it with npm --prefix terminal/web run build");
         std::fs::remove_file(state.web_dir.join("index.html")).unwrap();
-        assert_eq!(reqwest::get(format!("http://127.0.0.1:{port}/")).await.unwrap().status(), 404);
+        assert_eq!(opened(port, "/").await.status(), 404);
         stop.cancel();
     }
 
     #[tokio::test]
     async fn the_page_is_refused_to_a_foreign_host_and_never_carries_the_token() {
         let (port, state, stop) = start().await;
-        for path in ["/", "/index.html"] {
-            let r = client().get(format!("http://127.0.0.1:{port}{path}")).header("Host", format!("evil.test:{port}")).send().await.unwrap();
+        for path in ["/".to_string(), "/index.html".to_string(), format!("/?k={TEST_OPEN_KEY}")] {
+            let r = unfollowing().get(format!("http://127.0.0.1:{port}{path}")).header("cookie", open_cookie(port)).header("Host", format!("evil.test:{port}")).send().await.unwrap();
             assert_eq!(r.status(), 403, "{path}");
+            assert!(r.headers().get("set-cookie").is_none(), "{path}");
             assert!(!r.text().await.unwrap().contains(state.token.as_str()), "{path}");
         }
         stop.cancel();
@@ -3471,6 +3529,157 @@ for line in sys.stdin:
         let mut ws = ws_request(port, &format!("http://127.0.0.1:{port}"));
         ws.headers_mut().insert("Host", format!("evil.test:{port}").parse().unwrap());
         assert!(tokio_tungstenite::connect_async(ws).await.is_err());
+        stop.cancel();
+    }
+
+    // ---- the page is given only to whoever opened it from the launcher's link ----
+
+    #[tokio::test]
+    async fn without_the_open_cookie_the_page_says_how_to_reopen_and_carries_no_token() {
+        let (port, state, stop) = start().await;
+        let other_port = port.wrapping_add(1);
+        for path in ["/", "/index.html"] {
+            for cookie in [
+                None,
+                Some(format!("athena_open_{port}={}", "0".repeat(64))),
+                Some(format!("athena_open_{port}=")),
+                Some(format!("athena_open_{other_port}={TEST_OPEN_KEY}")),
+                Some(format!("athena_open={TEST_OPEN_KEY}")),
+                Some(format!("athena_open_{port}={TEST_TOKEN}")),
+            ] {
+                let mut r = client().get(format!("http://127.0.0.1:{port}{path}"));
+                if let Some(c) = &cookie {
+                    r = r.header("cookie", c);
+                }
+                let r = r.send().await.unwrap();
+                assert_eq!(r.status(), 403, "{path} {cookie:?}");
+                assert!(r.headers().get("set-cookie").is_none(), "{path} {cookie:?}");
+                assert_eq!(r.headers()["cache-control"], "no-store", "{path} {cookie:?}");
+                let body = r.text().await.unwrap();
+                assert!(body.contains("the launcher's link") && body.contains("scripts\\terminal.ps1"), "{path} {cookie:?}: {body}");
+                assert!(!body.contains(state.token.as_str()) && !body.contains(state.open_key.as_str()), "{path} {cookie:?}: {body}");
+            }
+        }
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn the_launchers_link_answers_303_with_a_strict_cookie() {
+        let (port, state, stop) = start().await;
+        for path in ["/", "/index.html"] {
+            let r = unfollowing().get(format!("http://127.0.0.1:{port}{path}?k={TEST_OPEN_KEY}")).send().await.unwrap();
+            assert_eq!(r.status(), 303, "{path}");
+            assert_eq!(r.headers()["location"], "/", "{path}");
+            assert_eq!(r.headers()["set-cookie"].to_str().unwrap(), format!("athena_open_{port}={TEST_OPEN_KEY}; HttpOnly; SameSite=Strict; Path=/"), "{path}");
+            assert_eq!(r.headers()["cache-control"], "no-store", "{path}");
+            assert_eq!(r.headers()["referrer-policy"], "no-referrer", "{path}");
+            assert!(!r.text().await.unwrap().contains(state.token.as_str()), "{path}");
+        }
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_wrong_open_key_is_refused_and_sets_no_cookie() {
+        let (port, state, stop) = start().await;
+        let wrong = ["0".repeat(64), String::new(), TEST_OPEN_KEY.to_uppercase(), format!("{TEST_OPEN_KEY}0"), TEST_OPEN_KEY[..63].to_string(), TEST_TOKEN.to_string()];
+        for path in ["/", "/index.html"] {
+            for k in &wrong {
+                // judged by the link alone: a cookie from before does not carry a wrong link through
+                for cookie in [String::new(), open_cookie(port)] {
+                    let r = unfollowing().get(format!("http://127.0.0.1:{port}{path}?k={k}")).header("cookie", &cookie).send().await.unwrap();
+                    assert_eq!(r.status(), 403, "{path} {k:?}");
+                    assert!(r.headers().get("set-cookie").is_none(), "{path} {k:?}");
+                    let body = r.text().await.unwrap();
+                    assert!(body.contains("the launcher's link") && !body.contains(state.token.as_str()), "{path} {k:?}");
+                }
+            }
+        }
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn the_keyed_link_is_refused_to_a_fetch_or_an_embed_from_elsewhere() {
+        let (port, _state, stop) = start().await;
+        let r = unfollowing().get(format!("http://127.0.0.1:{port}/?k={TEST_OPEN_KEY}")).header("sec-fetch-mode", "no-cors").header("sec-fetch-site", "cross-site").send().await.unwrap();
+        assert_eq!(r.status(), 403);
+        assert!(r.headers().get("set-cookie").is_none());
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn the_open_cookie_is_found_among_other_cookies_and_gives_the_page_with_the_token() {
+        let (port, state, stop) = start().await;
+        let cookies = format!("a=1; athena_open_{port}=stale; {}; b=2", open_cookie(port)); // another server on this address may have set one of the same name
+        let r = reqwest::Client::new().get(format!("http://127.0.0.1:{port}/")).header("cookie", cookies).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        assert!(r.text().await.unwrap().contains(state.token.as_str()));
+        stop.cancel();
+    }
+
+    // ---- the link the server opens itself carries a single-use code, not the key: the opener's command line can be read ----
+
+    /// The value of `k` in a launch link.
+    fn k_of(link: &str) -> String {
+        link.split_once("/?k=").expect("a launch link").1.to_string()
+    }
+
+    #[tokio::test]
+    async fn the_openers_code_gives_the_cookie_once_and_is_refused_after() {
+        let (port, state, stop) = start().await;
+        let link = state.open_code.issue(port).unwrap();
+        assert!(!link.contains(state.open_key.as_str()), "the opener is not given the open key");
+        let r = unfollowing().get(&link).send().await.unwrap();
+        assert_eq!(r.status(), 303);
+        assert_eq!(r.headers()["location"], "/");
+        assert_eq!(r.headers()["set-cookie"].to_str().unwrap(), format!("athena_open_{port}={TEST_OPEN_KEY}; HttpOnly; SameSite=Strict; Path=/"), "the cookie carries the key, not the code");
+        for path in [format!("/?k={}", k_of(&link)), format!("/index.html?k={}", k_of(&link))] {
+            let again = unfollowing().get(format!("http://127.0.0.1:{port}{path}")).send().await.unwrap();
+            assert_eq!(again.status(), 403, "{path}");
+            assert!(again.headers().get("set-cookie").is_none(), "{path}");
+            assert!(again.text().await.unwrap().contains("the launcher's link"), "{path}");
+        }
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn nothing_but_opening_the_openers_link_uses_its_code_up() {
+        let (port, state, stop) = start().await;
+        let link = state.open_code.issue(port).unwrap();
+        let code = k_of(&link);
+        for k in [String::new(), "0".repeat(64), code[..63].to_string()] {
+            assert_eq!(unfollowing().get(format!("http://127.0.0.1:{port}/?k={k}")).send().await.unwrap().status(), 403, "{k:?}");
+        }
+        // the key's own link, a HEAD (a link preview), a fetch from another site, a foreign host, and the code as a cookie
+        assert_eq!(unfollowing().get(format!("http://127.0.0.1:{port}/?k={TEST_OPEN_KEY}")).send().await.unwrap().status(), 303);
+        let head = unfollowing().head(&link).send().await.unwrap();
+        assert!(head.status() == 403 && head.headers().get("set-cookie").is_none());
+        assert_eq!(unfollowing().get(&link).header("sec-fetch-mode", "no-cors").header("sec-fetch-site", "cross-site").send().await.unwrap().status(), 403);
+        assert_eq!(unfollowing().get(&link).header("Host", format!("evil.test:{port}")).send().await.unwrap().status(), 403);
+        assert_eq!(unfollowing().get(format!("http://127.0.0.1:{port}/")).header("cookie", format!("athena_open_{port}={code}")).send().await.unwrap().status(), 403, "the code is not the cookie");
+        assert_eq!(unfollowing().get(&link).send().await.unwrap().status(), 303, "the code was still there");
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn the_keys_own_link_keeps_working_before_and_after_the_code_is_spent() {
+        let (port, state, stop) = start().await;
+        let by_key = format!("http://127.0.0.1:{port}/?k={TEST_OPEN_KEY}");
+        let link = state.open_code.issue(port).unwrap();
+        for _ in 0..3 {
+            assert_eq!(unfollowing().get(&by_key).send().await.unwrap().status(), 303);
+        }
+        assert_eq!(unfollowing().get(&link).send().await.unwrap().status(), 303);
+        for _ in 0..3 {
+            assert_eq!(unfollowing().get(&by_key).send().await.unwrap().status(), 303);
+        }
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn the_open_key_does_not_stand_in_for_the_launch_token() {
+        let (port, _state, stop) = start().await;
+        let r = reqwest::Client::new().get(format!("http://127.0.0.1:{port}/api/layouts")).header(TOKEN_HEADER, TEST_OPEN_KEY).header("cookie", open_cookie(port)).send().await.unwrap();
+        assert_eq!(r.status(), 403);
         stop.cancel();
     }
 

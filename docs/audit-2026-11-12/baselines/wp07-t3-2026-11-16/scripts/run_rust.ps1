@@ -10,7 +10,7 @@ $runs = (Resolve-Path "$here\..").Path + '\runs'
 $id = (Get-Date -Format 'yyyyMMdd-HHmmss') + "-$Label"
 $out = "$runs\$id"
 New-Item -ItemType Directory $out | Out-Null   # fails if the name exists: never reuse a run directory
-$short = 'C:\Users\LEGION\ath-wp07'; $target = "$short\t"; $work = "$short\w"
+$short = 'C:\Users\USER\ath-wp07'; $target = "$short\t"; $work = "$short\w"
 function Stamp($m) { "{0}  {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $m | Add-Content "$out\timeline.txt" }
 Stamp "run $id"
 git -C $repo status --short | Set-Content "$out\git-status.before.txt"

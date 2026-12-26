@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Continue'
 $repo = 'd:\projects\learn-project\athena-the-fund-manager'
-$out = 'C:\Users\LEGION\AppData\Local\Temp\claude\ed5e936a5cc19168\608bc073-258a-4e5c-b2f1-60f2be42ba55\scratchpad\baseline'
+$out = 'C:\Users\USER\AppData\Local\Temp\claude\ed5e936a5cc19168\608bc073-258a-4e5c-b2f1-60f2be42ba55\scratchpad\baseline'
 $null = New-Item -ItemType Directory -Force -Path "$out\review-target", "$out\vite-cache", "$out\no-dotfiles"
 $log = "$out\timeline.txt"
 function Stamp($m) { "{0}  {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $m | Add-Content $log }
@@ -31,9 +31,9 @@ $cfg = "$out\vitest.review.config.mjs"
 @"
 export default {
   root: 'd:/projects/learn-project/athena-the-fund-manager/terminal/web',
-  envDir: 'C:/Users/LEGION/AppData/Local/Temp/claude/ed5e936a5cc19168/608bc073-258a-4e5c-b2f1-60f2be42ba55/scratchpad/baseline/no-dotfiles',
-  cacheDir: 'C:/Users/LEGION/AppData/Local/Temp/claude/ed5e936a5cc19168/608bc073-258a-4e5c-b2f1-60f2be42ba55/scratchpad/baseline/vite-cache',
-  build: { outDir: 'C:/Users/LEGION/AppData/Local/Temp/claude/ed5e936a5cc19168/608bc073-258a-4e5c-b2f1-60f2be42ba55/scratchpad/baseline/dist', target: 'es2022', sourcemap: false },
+  envDir: 'C:/Users/USER/AppData/Local/Temp/claude/ed5e936a5cc19168/608bc073-258a-4e5c-b2f1-60f2be42ba55/scratchpad/baseline/no-dotfiles',
+  cacheDir: 'C:/Users/USER/AppData/Local/Temp/claude/ed5e936a5cc19168/608bc073-258a-4e5c-b2f1-60f2be42ba55/scratchpad/baseline/vite-cache',
+  build: { outDir: 'C:/Users/USER/AppData/Local/Temp/claude/ed5e936a5cc19168/608bc073-258a-4e5c-b2f1-60f2be42ba55/scratchpad/baseline/dist', target: 'es2022', sourcemap: false },
   test: { environment: 'node', include: ['test/**/*.test.ts'] },
 };
 "@ | Set-Content $cfg -Encoding utf8

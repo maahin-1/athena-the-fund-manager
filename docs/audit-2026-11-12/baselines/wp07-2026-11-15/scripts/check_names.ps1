@@ -1,5 +1,5 @@
 # Names-only check of the isolated copy's file list against every protected pattern. No file is opened except this list of names.
-$out = 'C:\Users\LEGION\AppData\Local\Temp\claude\ed5e936a5cc19168\608bc073-258a-4e5c-b2f1-60f2be42ba55\scratchpad\baseline'
+$out = 'C:\Users\USER\AppData\Local\Temp\claude\ed5e936a5cc19168\608bc073-258a-4e5c-b2f1-60f2be42ba55\scratchpad\baseline'
 $names = Get-Content "$out\isolated-copy-audit.txt" | Select-Object -Skip 1
 $checks = [ordered]@{
   'basename .env'                    = '(^|\\)\.env$'

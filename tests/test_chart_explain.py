@@ -122,6 +122,19 @@ def test_a_reply_that_cites_nothing_or_is_not_json_or_a_model_that_errors_is_not
     assert ex.explain(request(), Model(fenced))["read"] == "The last close is 159 [F2]."
 
 
+class Forgetting(Model):
+    forgotten = 0
+
+    def forget_last(self):
+        self.forgotten += 1
+
+
+def test_a_rejected_reading_is_forgotten_by_the_reply_cache():
+    llm = Forgetting("not json at all", json.dumps({"read": "The last close is 159 [F2].", "cited": ["F2"]}))
+    assert ex.explain(request(), llm)["read"] == "The last close is 159 [F2]."
+    assert llm.forgotten == 1
+
+
 def test_without_a_model_the_facts_sheet_is_the_answer_and_too_few_bars_say_so():
     out = ex.explain(request(), None)
     assert out["read"] is None and out["facts"] and "no model is available" in out["notes"][0]

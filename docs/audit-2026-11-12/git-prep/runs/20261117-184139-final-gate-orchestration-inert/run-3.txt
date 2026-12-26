@@ -11,11 +11,11 @@ char:17
     + CategoryInfo          : NotSpecified: (run directory a...never reused): :String) [], RemoteException
     + FullyQualifiedErrorId : NativeCommandError
  
-C:\Users\LEGION\AppData\Local\Temp\fg-test-017e01739307446fb98e338f694481e7\o3
+C:\Users\USER\AppData\Local\Temp\fg-test-017e01739307446fb98e338f694481e7\o3
 At D:\projects\learn-project\athena-the-fund-manager\docs\audit-2026-11-12\git-prep\verify\common.ps1:13 char:41
 + ... th $Path) { throw "run directory already exists (never reused): $Path ...
 +                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
     + CategoryInfo          : OperationStopped: (run directory a...338f694481e7\o3:String) [], RuntimeException
-    + FullyQualifiedErrorId : run directory already exists (never reused): C:\Users\LEGION\AppData\Local\Temp\fg-test- 
+    + FullyQualifiedErrorId : run directory already exists (never reused): C:\Users\USER\AppData\Local\Temp\fg-test- 
    017e01739307446fb98e338f694481e7\o3
  

@@ -1,4 +1,4 @@
-$base = 'C:\Users\LEGION\AppData\Local\Temp\claude\ed5e936a5cc19168\608bc073-258a-4e5c-b2f1-60f2be42ba55\scratchpad\baseline'
+$base = 'C:\Users\USER\AppData\Local\Temp\claude\ed5e936a5cc19168\608bc073-258a-4e5c-b2f1-60f2be42ba55\scratchpad\baseline'
 $b = $base -replace '\\', '/'
 Set-Location 'd:\projects\learn-project\athena-the-fund-manager\terminal\web'
 $env:npm_config_offline = 'true'

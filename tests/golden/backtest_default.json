@@ -139,7 +139,7 @@
      "days": 1770,
      "description": "own it while the daily, weekly and monthly trends are all up; leave when they are no longer aligned",
      "summary": {
-      "average_trade": 0.0178373149206,
+      "average_trade": 0.0170446499103,
       "bars": 1770,
       "benchmark_cagr": 0.0811139162661,
       "benchmark_max_drawdown": -0.0764024091818,
@@ -156,9 +156,9 @@
       "stops": 0,
       "time_in_market": 0.490960451977,
       "total_return": 0.459092993757,
-      "trades": 22,
+      "trades": 23,
       "volatility": 0.064087653524,
-      "win_rate": 0.5,
+      "win_rate": 0.478260869565,
       "worst_trade": -0.0160758255738
      },
      "trades": [
@@ -337,6 +337,14 @@
        "exit_price": 216.339607201,
        "net_return": -0.0080455752442,
        "reason": "signal"
+      },
+      {
+       "entry_day": "2026-10-01",
+       "entry_price": 218.621440262,
+       "exit_day": "2026-10-02",
+       "exit_price": 219.191898527,
+       "net_return": -0.000393980316499,
+       "reason": "end_of_window"
       }
      ]
     },
@@ -622,7 +630,7 @@
      "days": 1770,
      "description": "Buy when the simple moving average (length 50) crosses above the simple moving average (length 200). Sell when the simple moving average (length 50) crosses below the simple moving average (length 200). No protective stop.",
      "summary": {
-      "average_trade": 0.0400982155514,
+      "average_trade": 0.0438803267205,
       "bars": 1770,
       "benchmark_cagr": 0.0811139162661,
       "benchmark_max_drawdown": -0.0764024091818,
@@ -639,7 +647,7 @@
       "stops": 0,
       "time_in_market": 0.742372881356,
       "total_return": 0.350042266593,
-      "trades": 6,
+      "trades": 7,
       "volatility": 0.0779504232037,
       "win_rate": 1.0,
       "worst_trade": 0.0248308659434
@@ -692,12 +700,20 @@
        "exit_price": 201.067266776,
        "net_return": 0.0248308659434,
        "reason": "signal"
+      },
+      {
+       "entry_day": "2026-05-13",
+       "entry_price": 204.894844517,
+       "exit_day": "2026-10-02",
+       "exit_price": 219.191898527,
+       "net_return": 0.0665729937354,
+       "reason": "end_of_window"
       }
      ]
     }
    ],
    "source": "synthetic",
-   "text": "Backtest ZZTESTA  rule: trend  2019-12-23 to 2026-10-02 (1770 trading days)\n  own it while the daily, weekly and monthly trends are all up; leave when they are no longer aligned\n                      strategy    buy and hold\n  total return            45.9%        69.6%\n  yearly return            5.7%         8.1%\n  worst drawdown          -6.3%        -7.6%\n  Sharpe                   0.09         0.32\n  excess over buy and hold: -23.7%   market (NIFTY 50): 133.0%\n  in the market 49.1% of days; 22 trades (0 stopped out), win rate 50.0%, average trade 1.8%, worst -1.6%\n  Cash earns nothing between trades. Past results do not predict future ones.\n\nBacktest ZZTESTA  rule: persona  2019-12-23 to 2026-10-02 (1770 trading days)\n  the Quant/Technical persona's long setup: all three trends up, volume ratio above 1 and reward:risk of at least 2 (a pullback with room back to the 60-day high); leave when the trends stop being aligned\n                      strategy    buy and hold\n  total return             0.0%        69.6%\n  yearly return            0.0%         8.1%\n  worst drawdown           0.0%        -7.6%\n  Sharpe              -27618034236129.63         0.32\n  excess over buy and hold: -69.6%   market (NIFTY 50): 133.0%\n  in the market 0.0% of days; 0 trades (0 stopped out), win rate n/a, average trade n/a, worst n/a\n  Cash earns nothing between trades. Past results do not predict future ones.\n\nBacktest ZZTESTA  rule: Golden cross  2019-12-23 to 2026-10-02 (1770 trading days)\n  Buy when the simple moving average (length 50) crosses above the simple moving average (length 200). Sell when the simple moving average (length 50) crosses below the simple moving average (length 200). No protective stop.\n                      strategy    buy and hold\n  total return            35.0%        69.6%\n  yearly return            4.5%         8.1%\n  worst drawdown          -7.6%        -7.6%\n  Sharpe                  -0.06         0.32\n  excess over buy and hold: -34.6%   market (NIFTY 50): 133.0%\n  in the market 74.2% of days; 6 trades (0 stopped out), win rate 100.0%, average trade 4.0%, worst 2.5%\n  Cash earns nothing between trades. Past results do not predict future ones.\n\nBlinding check (ticker removed, dates shifted 28 years, prices rescaled to 100): trend: same trades, persona: same trades, Golden cross: same trades.\nAssumed costs 15 bps per side and a stop that depends on the rule (trend: a stop 2 x ATR below the entry fill; persona: a stop 2 x ATR below the entry fill; Golden cross: no protective stop); decisions at the close, fills at the next open; cash earns nothing, while the Sharpe ratio still subtracts the overnight rate, which penalises time in cash. Prices are adjusted only for corporate actions on record (splits, bonuses and demergers confirmed by the price gap), never for dividends, and a large overnight break no record explains is left as it is; the NIFTY 50 comparison is a price index; and a position still open at the end counts in the total return but not in the trade statistics.\nA stylized analytical framework, not financial advice; not a registered investment adviser."
+   "text": "Backtest ZZTESTA  rule: trend  2019-12-23 to 2026-10-02 (1770 trading days)\n  own it while the daily, weekly and monthly trends are all up; leave when they are no longer aligned\n                      strategy    buy and hold\n  total return            45.9%        69.6%\n  yearly return            5.7%         8.1%\n  worst drawdown          -6.3%        -7.6%\n  Sharpe                   0.09         0.32\n  excess over buy and hold: -23.7%   market (NIFTY 50): 133.0%\n  in the market 49.1% of days; 23 trades (0 stopped out), win rate 47.8%, average trade 1.7%, worst -1.6%\n  Cash earns nothing between trades. Past results do not predict future ones.\n\nBacktest ZZTESTA  rule: persona  2019-12-23 to 2026-10-02 (1770 trading days)\n  the Quant/Technical persona's long setup: all three trends up, volume ratio above 1 and reward:risk of at least 2 (a pullback with room back to the 60-day high); leave when the trends stop being aligned\n                      strategy    buy and hold\n  total return             0.0%        69.6%\n  yearly return            0.0%         8.1%\n  worst drawdown           0.0%        -7.6%\n  Sharpe              -27618034236129.63         0.32\n  excess over buy and hold: -69.6%   market (NIFTY 50): 133.0%\n  in the market 0.0% of days; 0 trades (0 stopped out), win rate n/a, average trade n/a, worst n/a\n  Cash earns nothing between trades. Past results do not predict future ones.\n\nBacktest ZZTESTA  rule: Golden cross  2019-12-23 to 2026-10-02 (1770 trading days)\n  Buy when the simple moving average (length 50) crosses above the simple moving average (length 200). Sell when the simple moving average (length 50) crosses below the simple moving average (length 200). No protective stop.\n                      strategy    buy and hold\n  total return            35.0%        69.6%\n  yearly return            4.5%         8.1%\n  worst drawdown          -7.6%        -7.6%\n  Sharpe                  -0.06         0.32\n  excess over buy and hold: -34.6%   market (NIFTY 50): 133.0%\n  in the market 74.2% of days; 7 trades (0 stopped out), win rate 100.0%, average trade 4.4%, worst 2.5%\n  Cash earns nothing between trades. Past results do not predict future ones.\n\nBlinding check (ticker removed, dates shifted 28 years, prices rescaled to 100): trend: same trades, persona: same trades, Golden cross: same trades.\nAssumed costs 15 bps per side and a stop that depends on the rule (trend: a stop 2 x ATR below the entry fill; persona: a stop 2 x ATR below the entry fill; Golden cross: no protective stop); decisions at the close, fills at the next open; cash earns nothing, while the Sharpe ratio still subtracts the overnight rate, which penalises time in cash. Prices are adjusted only for corporate actions on record (splits, bonuses and demergers confirmed by the price gap), never for dividends, and a large overnight break no record explains is left as it is; the NIFTY 50 comparison is a price index; and a position still open at the end is sold at the last close with the exit cost and counts as a trade.\nA stylized analytical framework, not financial advice; not a registered investment adviser."
   },
   "ZZTESTB": {
    "bars_fetched": 2100,
@@ -835,7 +851,7 @@
      "days": 1770,
      "description": "own it while the daily, weekly and monthly trends are all up; leave when they are no longer aligned",
      "summary": {
-      "average_trade": -0.00255121850492,
+      "average_trade": -0.00244466762437,
       "bars": 1770,
       "benchmark_cagr": 0.0506412765672,
       "benchmark_max_drawdown": -0.0904440366121,
@@ -852,9 +868,9 @@
       "stops": 0,
       "time_in_market": 0.342372881356,
       "total_return": -0.113973010889,
-      "trades": 47,
+      "trades": 48,
       "volatility": 0.06229660307,
-      "win_rate": 0.31914893617,
+      "win_rate": 0.333333333333,
       "worst_trade": -0.0166120081794
      },
      "trades": [
@@ -1233,6 +1249,14 @@
        "exit_price": 168.759693284,
        "net_return": -0.0159561940135,
        "reason": "signal"
+      },
+      {
+       "entry_day": "2026-08-18",
+       "entry_price": 171.816911687,
+       "exit_day": "2026-10-02",
+       "exit_price": 172.774865151,
+       "net_return": 0.00256322376191,
+       "reason": "end_of_window"
       }
      ]
     },
@@ -1518,7 +1542,7 @@
      "days": 1770,
      "description": "Buy when the simple moving average (length 50) crosses above the simple moving average (length 200). Sell when the simple moving average (length 50) crosses below the simple moving average (length 200). No protective stop.",
      "summary": {
-      "average_trade": 0.0439616421789,
+      "average_trade": 0.0362318297423,
       "bars": 1770,
       "benchmark_cagr": 0.0506412765672,
       "benchmark_max_drawdown": -0.0904440366121,
@@ -1535,10 +1559,10 @@
       "stops": 0,
       "time_in_market": 0.575706214689,
       "total_return": 0.235953808302,
-      "trades": 5,
+      "trades": 6,
       "volatility": 0.0777741006049,
-      "win_rate": 1.0,
-      "worst_trade": 0.0109275765703
+      "win_rate": 0.833333333333,
+      "worst_trade": -0.00241723244068
      },
      "trades": [
       {
@@ -1580,12 +1604,20 @@
        "exit_price": 166.301173982,
        "net_return": 0.0109275765703,
        "reason": "signal"
+      },
+      {
+       "entry_day": "2026-09-01",
+       "entry_price": 172.674711793,
+       "exit_day": "2026-10-02",
+       "exit_price": 172.774865151,
+       "net_return": -0.00241723244068,
+       "reason": "end_of_window"
       }
      ]
     }
    ],
    "source": "synthetic",
-   "text": "Backtest ZZTESTB  rule: trend  2019-12-23 to 2026-10-02 (1770 trading days)\n  own it while the daily, weekly and monthly trends are all up; leave when they are no longer aligned\n                      strategy    buy and hold\n  total return           -11.4%        39.8%\n  yearly return           -1.8%         5.1%\n  worst drawdown         -15.6%        -9.0%\n  Sharpe                  -1.05         0.03\n  excess over buy and hold: -51.2%   market (NIFTY 50): 133.0%\n  in the market 34.2% of days; 47 trades (0 stopped out), win rate 31.9%, average trade -0.3%, worst -1.7%\n  Cash earns nothing between trades. Past results do not predict future ones.\n\nBacktest ZZTESTB  rule: persona  2019-12-23 to 2026-10-02 (1770 trading days)\n  the Quant/Technical persona's long setup: all three trends up, volume ratio above 1 and reward:risk of at least 2 (a pullback with room back to the 60-day high); leave when the trends stop being aligned\n                      strategy    buy and hold\n  total return             0.0%        39.8%\n  yearly return            0.0%         5.1%\n  worst drawdown           0.0%        -9.0%\n  Sharpe              -27618034236129.63         0.03\n  excess over buy and hold: -39.8%   market (NIFTY 50): 133.0%\n  in the market 0.0% of days; 0 trades (0 stopped out), win rate n/a, average trade n/a, worst n/a\n  Cash earns nothing between trades. Past results do not predict future ones.\n\nBacktest ZZTESTB  rule: Golden cross  2019-12-23 to 2026-10-02 (1770 trading days)\n  Buy when the simple moving average (length 50) crosses above the simple moving average (length 200). Sell when the simple moving average (length 50) crosses below the simple moving average (length 200). No protective stop.\n                      strategy    buy and hold\n  total return            23.6%        39.8%\n  yearly return            3.2%         5.1%\n  worst drawdown          -7.3%        -9.0%\n  Sharpe                  -0.22         0.03\n  excess over buy and hold: -16.2%   market (NIFTY 50): 133.0%\n  in the market 57.6% of days; 5 trades (0 stopped out), win rate 100.0%, average trade 4.4%, worst 1.1%\n  Cash earns nothing between trades. Past results do not predict future ones.\n\nPrices adjusted for 1 recorded split or bonus event(s), each confirmed by the price gap: 2024-06-17 (x0.5, synthetic).\nBlinding check (ticker removed, dates shifted 28 years, prices rescaled to 100): trend: same trades, persona: same trades, Golden cross: same trades.\nAssumed costs 15 bps per side and a stop that depends on the rule (trend: a stop 2 x ATR below the entry fill; persona: a stop 2 x ATR below the entry fill; Golden cross: no protective stop); decisions at the close, fills at the next open; cash earns nothing, while the Sharpe ratio still subtracts the overnight rate, which penalises time in cash. Prices are adjusted only for corporate actions on record (splits, bonuses and demergers confirmed by the price gap), never for dividends, and a large overnight break no record explains is left as it is; the NIFTY 50 comparison is a price index; and a position still open at the end counts in the total return but not in the trade statistics.\nA stylized analytical framework, not financial advice; not a registered investment adviser."
+   "text": "Backtest ZZTESTB  rule: trend  2019-12-23 to 2026-10-02 (1770 trading days)\n  own it while the daily, weekly and monthly trends are all up; leave when they are no longer aligned\n                      strategy    buy and hold\n  total return           -11.4%        39.8%\n  yearly return           -1.8%         5.1%\n  worst drawdown         -15.6%        -9.0%\n  Sharpe                  -1.05         0.03\n  excess over buy and hold: -51.2%   market (NIFTY 50): 133.0%\n  in the market 34.2% of days; 48 trades (0 stopped out), win rate 33.3%, average trade -0.2%, worst -1.7%\n  Cash earns nothing between trades. Past results do not predict future ones.\n\nBacktest ZZTESTB  rule: persona  2019-12-23 to 2026-10-02 (1770 trading days)\n  the Quant/Technical persona's long setup: all three trends up, volume ratio above 1 and reward:risk of at least 2 (a pullback with room back to the 60-day high); leave when the trends stop being aligned\n                      strategy    buy and hold\n  total return             0.0%        39.8%\n  yearly return            0.0%         5.1%\n  worst drawdown           0.0%        -9.0%\n  Sharpe              -27618034236129.63         0.03\n  excess over buy and hold: -39.8%   market (NIFTY 50): 133.0%\n  in the market 0.0% of days; 0 trades (0 stopped out), win rate n/a, average trade n/a, worst n/a\n  Cash earns nothing between trades. Past results do not predict future ones.\n\nBacktest ZZTESTB  rule: Golden cross  2019-12-23 to 2026-10-02 (1770 trading days)\n  Buy when the simple moving average (length 50) crosses above the simple moving average (length 200). Sell when the simple moving average (length 50) crosses below the simple moving average (length 200). No protective stop.\n                      strategy    buy and hold\n  total return            23.6%        39.8%\n  yearly return            3.2%         5.1%\n  worst drawdown          -7.3%        -9.0%\n  Sharpe                  -0.22         0.03\n  excess over buy and hold: -16.2%   market (NIFTY 50): 133.0%\n  in the market 57.6% of days; 6 trades (0 stopped out), win rate 83.3%, average trade 3.6%, worst -0.2%\n  Cash earns nothing between trades. Past results do not predict future ones.\n\nPrices adjusted for 1 recorded split or bonus event(s), each confirmed by the price gap: 2024-06-17 (x0.5, synthetic).\nBlinding check (ticker removed, dates shifted 28 years, prices rescaled to 100): trend: same trades, persona: same trades, Golden cross: same trades.\nAssumed costs 15 bps per side and a stop that depends on the rule (trend: a stop 2 x ATR below the entry fill; persona: a stop 2 x ATR below the entry fill; Golden cross: no protective stop); decisions at the close, fills at the next open; cash earns nothing, while the Sharpe ratio still subtracts the overnight rate, which penalises time in cash. Prices are adjusted only for corporate actions on record (splits, bonuses and demergers confirmed by the price gap), never for dividends, and a large overnight break no record explains is left as it is; the NIFTY 50 comparison is a price index; and a position still open at the end is sold at the last close with the exit cost and counts as a trade.\nA stylized analytical framework, not financial advice; not a registered investment adviser."
   }
  },
  "version": 1

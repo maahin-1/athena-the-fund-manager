@@ -1,8 +1,8 @@
 {
-    "candidate":  "C:\\Users\\LEGION\\ath-wp07\\cand-sim",
-    "A_in_process":  "C:\\Users\\LEGION\\ath-wp07\\cand-sim\\src\\athena\\__init__.py",
+    "candidate":  "C:\\Users\\USER\\ath-wp07\\cand-sim",
+    "A_in_process":  "C:\\Users\\USER\\ath-wp07\\cand-sim\\src\\athena\\__init__.py",
     "A_from_candidate":  true,
-    "B_child_process":  "C:\\Users\\LEGION\\ath-wp07\\cand-sim\\src\\athena\\__init__.py",
+    "B_child_process":  "C:\\Users\\USER\\ath-wp07\\cand-sim\\src\\athena\\__init__.py",
     "B_from_candidate":  true,
     "C_dash_m_exit":  0,
     "C_ok":  true,

@@ -6,6 +6,7 @@ keeps the reader waiting for end-of-file until the child ends, which for a job i
 inheritable, so naming all three (a file or the null device each) is what keeps the pipes out."""
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -19,9 +20,9 @@ _CREATE_BREAKAWAY_FROM_JOB = 0x01000000  # leave the job object of the caller, i
 _ACCESS_DENIED = 5
 
 
-def spawn_detached(argv: list[str], cwd: Path, stdout: Path | None = None, stderr: Path | None = None) -> int:
+def spawn_detached(argv: list[str], cwd: Path, stdout: Path | None = None, stderr: Path | None = None, env: dict[str, str] | None = None) -> int:
     """Start `argv` in `cwd` detached from this process and return its pid. No shell. Output goes to the `stdout` and `stderr` files (appended; their folders are made) or to the
-    null device when none is given."""
+    null device when none is given. `env` is added to what the child inherits."""
     base = _DETACHED_PROCESS | _CREATE_NEW_PROCESS_GROUP | _CREATE_NO_WINDOW
     opened = []
     try:
@@ -35,6 +36,8 @@ def spawn_detached(argv: list[str], cwd: Path, stdout: Path | None = None, stder
                 opened.append(handle)
                 streams.append(handle)
         def start(**kwargs: object) -> subprocess.Popen:
+            if env is not None:
+                kwargs["env"] = {**os.environ, **env}
             return subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=streams[0], stderr=streams[1], close_fds=True, **kwargs)
 
         if not _WINDOWS:

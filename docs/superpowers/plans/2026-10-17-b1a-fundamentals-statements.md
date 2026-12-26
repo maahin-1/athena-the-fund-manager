@@ -250,7 +250,7 @@ git commit -m "feat(fundamentals): the row mapping from exchange tags, per layou
 
 **Interfaces:**
 - Consumes: `athena.fundamentals.lines.all_tags()`.
-- Produces: four trimmed real filings (each keeps its root element, undimensioned contexts, and only the facts the mapping reads). The raw downloads sit in the session scratch directory `C:\Users\LEGION\AppData\Local\Temp\claude\d--projects-learn-project-athena-the-fund-manager\608bc073-258a-4e5c-b2f1-60f2be42ba55\scratchpad\xbrl` (TCS_31-Mar-2024.xml, TCS_31-Mar-2020.xml, HDFCBANK_31-Mar-2024.xml, BAJFINANCE_31-Mar-2024.xml). If that folder is gone, re-fetch with the same four filings through `NseResults` (annual list, consolidated, those period ends).
+- Produces: four trimmed real filings (each keeps its root element, undimensioned contexts, and only the facts the mapping reads). The raw downloads sit in the session scratch directory `C:\Users\USER\AppData\Local\Temp\claude\d--projects-learn-project-athena-the-fund-manager\608bc073-258a-4e5c-b2f1-60f2be42ba55\scratchpad\xbrl` (TCS_31-Mar-2024.xml, TCS_31-Mar-2020.xml, HDFCBANK_31-Mar-2024.xml, BAJFINANCE_31-Mar-2024.xml). If that folder is gone, re-fetch with the same four filings through `NseResults` (annual list, consolidated, those period ends).
 
 - [ ] **Step 1: Write the trimming script** `scripts/make_xbrl_fixtures.py`
 
@@ -306,7 +306,7 @@ if __name__ == "__main__":
 
 Run:
 ```bash
-S="C:/Users/LEGION/AppData/Local/Temp/claude/d--projects-learn-project-athena-the-fund-manager/608bc073-258a-4e5c-b2f1-60f2be42ba55/scratchpad/xbrl"
+S="C:/Users/USER/AppData/Local/Temp/claude/d--projects-learn-project-athena-the-fund-manager/608bc073-258a-4e5c-b2f1-60f2be42ba55/scratchpad/xbrl"
 .venv/Scripts/python.exe scripts/make_xbrl_fixtures.py "$S" tcs_fy2024=TCS_31-Mar-2024.xml tcs_fy2020=TCS_31-Mar-2020.xml hdfcbank_fy2024=HDFCBANK_31-Mar-2024.xml bajfinance_fy2024=BAJFINANCE_31-Mar-2024.xml
 ```
 Expected: four lines, each trimmed file under 40,000 bytes. If a file is empty of facts (the regex missed its fact syntax), open the raw file's first fact element and adjust `FACT` before going on.

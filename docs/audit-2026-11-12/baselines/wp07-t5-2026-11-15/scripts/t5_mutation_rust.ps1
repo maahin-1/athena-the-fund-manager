@@ -1,6 +1,6 @@
 # Mutation checks of the Rust snapshot reader, applied to the isolated COPY only (the repo source is never touched), each restored afterwards.
-$work = 'C:\Users\LEGION\ath-wp07\w\terminal'
-$env:CARGO_TARGET_DIR = 'C:\Users\LEGION\ath-wp07\t'; $env:CARGO_NET_OFFLINE = 'true'
+$work = 'C:\Users\USER\ath-wp07\w\terminal'
+$env:CARGO_TARGET_DIR = 'C:\Users\USER\ath-wp07\t'; $env:CARGO_NET_OFFLINE = 'true'
 Set-Location $work
 $snap = "$work\src\snapshot.rs"; $srv = "$work\src\server.rs"
 $origSnap = [System.IO.File]::ReadAllText($snap); $origSrv = [System.IO.File]::ReadAllText($srv)

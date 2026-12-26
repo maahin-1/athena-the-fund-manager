@@ -1,4 +1,4 @@
-$o = 'C:\Users\LEGION\AppData\Local\Temp\claude\ed5e936a5cc19168\608bc073-258a-4e5c-b2f1-60f2be42ba55\scratchpad\baseline'
+$o = 'C:\Users\USER\AppData\Local\Temp\claude\ed5e936a5cc19168\608bc073-258a-4e5c-b2f1-60f2be42ba55\scratchpad\baseline'
 $r = @()
 # ---- the early-return condition of the eight tests: `sh -c true` fails to START. Check it exactly as the tests would, for both PATHs.
 $gitBin = 'C:\Program Files\Git\bin'
@@ -38,6 +38,6 @@ $r += Get-Content "$o\helper-log.after.txt"
 $r += Get-Content "$o\repo-touched.txt"
 $r += (Get-Content "$o\rust-source-tree-hash.txt")
 $r += "HEAD: $(Get-Content "$o\git-head.txt")"
-$r += "work-dir junction removed after run: $(-not (Test-Path 'C:\Users\LEGION\ath-wp07\w\.venv'))"
+$r += "work-dir junction removed after run: $(-not (Test-Path 'C:\Users\USER\ath-wp07\w\.venv'))"
 $r | Set-Content "$o\post-summary.txt"
 $r

@@ -98,18 +98,24 @@ def build_packets(
     chosen = set(symbols) if symbols is not None else None
     rows: list[tuple[str, str, date, list[str], dict[str, Any]]] = []
     screen: list[dict[str, Any]] = []
-    entries = warehouse.universe()
+    built, tries = warehouse.packet_times(), warehouse.packet_tries()
+    never = datetime.min.replace(tzinfo=timezone.utc)
+    # The longest untried first, so a stopped build does not starve the same stocks. By the last try, not the last packet: a symbol that can make no packet would stay first for ever.
+    entries = sorted(
+        (e for e in warehouse.universe() if e["kind"] in (STOCK, ETF) and (chosen is None or e["symbol"] in chosen)),
+        key=lambda e: (tries.get(e["symbol"]) or built.get(e["symbol"], never), e["symbol"]),
+    )
+    tried: list[str] = []
     began = clock()
     for seen, entry in enumerate(entries):
         if should_stop():
             summary["stopped"], summary["reason"] = True, TIME_BUDGET
-            on_progress(f"packets: stopped at the time budget after {seen} of {len(entries)}; the next run starts again from the top")
+            on_progress(f"packets: stopped at the time budget after {seen} of {len(entries)}; the next run starts with the oldest")
             break
         if seen and seen % PROGRESS_EVERY == 0:
             on_progress(f"packets: {seen} of {len(entries)} looked at, {(clock() - began) / 60:.1f} min so far")
         symbol, kind = entry["symbol"], entry["kind"]
-        if kind not in (STOCK, ETF) or (chosen is not None and symbol not in chosen):
-            continue
+        tried.append(symbol)
         bars = history(symbol)
         if len(bars) < MIN_BARS:
             summary["no_prices"] += 1
@@ -144,5 +150,6 @@ def build_packets(
             summary["failed"].append(f"{symbol}: {type(exc).__name__}: {str(exc)[:80]}")
             on_progress(f"{symbol}: packet failed ({type(exc).__name__})")
     warehouse.put_packets(rows, now)
+    warehouse.put_packet_tries(tried, now)
     summary["screen"] = warehouse.put_screen(screen, now, replace_all=chosen is None and not summary.get("stopped"))
     return summary

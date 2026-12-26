@@ -114,7 +114,8 @@ def test_bars_the_checked_layer_adjusted_for_a_recorded_bonus_replay_like_the_tr
     runs = run_rules(checked("SBIN"), ["trend", "persona"], market.riskfree, market.index)
     for adjusted, real in zip(runs, true):
         assert adjusted.summary.benchmark_total_return == pytest.approx(real.summary.benchmark_total_return)
-    assert runs[0].result.trades == () and all(run.blinded_identical for run in runs)
+    assert [t.reason for t in runs[0].result.trades] == ["end_of_window"]  # the bonus stopped nothing out: held to the end
+    assert all(run.blinded_identical for run in runs)
 
 
 def test_the_report_prints_the_worlds_price_notes_on_the_lines_before_the_blinding_check():
@@ -132,8 +133,9 @@ def test_the_assumptions_state_costs_stop_timing_cash_adjustment_index_and_open_
     for expected in ("15 bps per side", "2 x ATR below the entry fill", "decisions at the close", "fills at the next open",
                      "cash earns nothing", "overnight rate", "penalises time in cash", "splits, bonuses and demergers",
                      "no record explains", "never for dividends", "NIFTY 50 comparison is a price index",
-                     "open at the end counts in the total return but not in the trade statistics"):
+                     "a position still open at the end is sold at the last close with the exit cost and counts as a trade"):
         assert expected in text
+    assert "not in the trade statistics" not in text
     assert text.count(". ") <= 1  # one or two sentences
     unstopped = assumptions(Config(stop_atr_multiple=None, cost_bps_per_side=10.0))
     assert "None" not in unstopped and "ATR" not in unstopped and "no protective stop" in unstopped

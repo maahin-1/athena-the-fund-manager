@@ -55,7 +55,7 @@ def test_a_trailing_stop_follows_the_highest_high_up_and_never_comes_down():
 
 def test_a_trailing_stop_that_is_never_touched_leaves_the_position_open():
     result = run_backtest(climbing(), ALWAYS_IN, cfg(trailing_stop_atr=2.0))
-    assert result.trades == () and result.in_market[-1]
+    assert [t.reason for t in result.trades] == ["end_of_window"] and result.in_market[-1]
 
 
 def test_the_higher_of_the_fixed_and_trailing_stops_decides_and_names_the_reason():

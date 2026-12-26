@@ -1,7 +1,7 @@
 {
-    "candidate":  "C:\\Users\\LEGION\\ath-wp07\\cand-sim",
+    "candidate":  "C:\\Users\\USER\\ath-wp07\\cand-sim",
     "python":  "d:\\projects\\learn-project\\athena-the-fund-manager\\.venv\\Scripts\\python.exe",
-    "work":  "C:\\Users\\LEGION\\ath-wp07\\xl-work-r3-20261117-172015",
+    "work":  "C:\\Users\\USER\\ath-wp07\\xl-work-r3-20261117-172015",
     "tools":  {
                   "python":  "Python 3.13.14",
                   "cargo":  "cargo 1.98.1 (797e8a9bc 2026-08-05)",
@@ -18,8 +18,8 @@
                    {
                        "stage":  "1 python writes",
                        "what":  "Python publishes a generation of w.duckdb",
-                       "argv":  "d:\\projects\\learn-project\\athena-the-fund-manager\\.venv\\Scripts\\python.exe -m pytest -v -rs -p no:cacheprovider --basetemp C:\\Users\\LEGION\\ath-wp07\\xl-work-r3-20261117-172015\\pytest-1 tests/test_snapshot_crosslang.py::test_python_writes_a_generation_for_the_rust_reader",
-                       "cwd":  "C:\\Users\\LEGION\\ath-wp07\\cand-sim",
+                       "argv":  "d:\\projects\\learn-project\\athena-the-fund-manager\\.venv\\Scripts\\python.exe -m pytest -v -rs -p no:cacheprovider --basetemp C:\\Users\\USER\\ath-wp07\\xl-work-r3-20261117-172015\\pytest-1 tests/test_snapshot_crosslang.py::test_python_writes_a_generation_for_the_rust_reader",
+                       "cwd":  "C:\\Users\\USER\\ath-wp07\\cand-sim",
                        "exit":  0,
                        "counts":  {
                                       "passed":  1,
@@ -39,7 +39,7 @@
                        "stage":  "2 rust reads python",
                        "what":  "Rust validates and opens the Python generation",
                        "argv":  "cargo test --offline --locked -- --ignored --exact snapshot::tests::a_generation_published_by_the_python_writer_validates_and_opens",
-                       "cwd":  "C:\\Users\\LEGION\\ath-wp07\\cand-sim\\terminal",
+                       "cwd":  "C:\\Users\\USER\\ath-wp07\\cand-sim\\terminal",
                        "exit":  0,
                        "counts":  {
                                       "passed":  1,
@@ -59,7 +59,7 @@
                        "stage":  "3 rust writes",
                        "what":  "Rust publishes two generations",
                        "argv":  "cargo test --offline --locked -- --ignored --exact snapshot::tests::publishes_generations_for_the_python_reader",
-                       "cwd":  "C:\\Users\\LEGION\\ath-wp07\\cand-sim\\terminal",
+                       "cwd":  "C:\\Users\\USER\\ath-wp07\\cand-sim\\terminal",
                        "exit":  0,
                        "counts":  {
                                       "passed":  1,
@@ -78,8 +78,8 @@
                    {
                        "stage":  "4 python reads rust",
                        "what":  "Python validates and opens what Rust published",
-                       "argv":  "d:\\projects\\learn-project\\athena-the-fund-manager\\.venv\\Scripts\\python.exe -m pytest -v -rs -p no:cacheprovider --basetemp C:\\Users\\LEGION\\ath-wp07\\xl-work-r3-20261117-172015\\pytest-4 tests/test_snapshot_crosslang.py::test_python_reads_what_the_rust_writer_published",
-                       "cwd":  "C:\\Users\\LEGION\\ath-wp07\\cand-sim",
+                       "argv":  "d:\\projects\\learn-project\\athena-the-fund-manager\\.venv\\Scripts\\python.exe -m pytest -v -rs -p no:cacheprovider --basetemp C:\\Users\\USER\\ath-wp07\\xl-work-r3-20261117-172015\\pytest-4 tests/test_snapshot_crosslang.py::test_python_reads_what_the_rust_writer_published",
+                       "cwd":  "C:\\Users\\USER\\ath-wp07\\cand-sim",
                        "exit":  0,
                        "counts":  {
                                       "passed":  1,

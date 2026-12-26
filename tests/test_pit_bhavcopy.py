@@ -118,6 +118,35 @@ def test_a_day_is_fetched_once_and_a_holiday_is_remembered(tmp_path):
     assert len([u for u in calls if "26JUN2023" in u or "20230626" in u]) == 2  # both addresses once, never again
 
 
+def test_a_recently_missing_day_leaves_no_cache_file(tmp_path):
+    store = BhavcopyStore(directory=tmp_path, fetch=lambda url: None, today=lambda: date(2026, 10, 12))
+    assert store.day(date(2026, 10, 9)) is None and not list(tmp_path.iterdir())
+
+
+def test_an_empty_cache_file_for_a_recent_day_is_ignored_and_the_day_asked_for_again(tmp_path):
+    (tmp_path / "2026-10-09.csv").write_text("", encoding="utf-8")  # written before the file was out
+    store = BhavcopyStore(directory=tmp_path, fetch=lambda url: None, today=lambda: date(2026, 10, 12))
+    assert store.day(date(2026, 10, 9)) is None and not list(tmp_path.iterdir())  # not kept to be trusted a month from now
+    late = BhavcopyStore(directory=tmp_path, fetch=lambda url: zipped(NEW), today=lambda: date(2026, 10, 12))
+    (tmp_path / "2026-10-09.csv").write_text("", encoding="utf-8")
+    assert late.day(date(2026, 10, 9))["TCS"].close == 4268.50
+
+
+def test_a_missing_day_is_kept_only_when_it_is_more_than_thirty_days_old(tmp_path):
+    store = BhavcopyStore(directory=tmp_path, fetch=lambda url: None, today=lambda: date(2026, 10, 9))
+    assert store.day(date(2026, 9, 9)) is None and store.day(date(2026, 9, 8)) is None  # 30 and 31 days old
+    assert [p.name for p in tmp_path.iterdir()] == ["2026-09-08.csv"]
+
+
+def test_forgetting_a_missing_day_drops_its_empty_file_and_never_a_day_with_rows(tmp_path):
+    store = BhavcopyStore(directory=tmp_path, fetch=lambda url: zipped(OLD) if "30JUN2023" in url else None)
+    store.day(date(2023, 6, 26))
+    store.day(date(2023, 6, 30))
+    for day in (date(2023, 6, 26), date(2023, 6, 30), date(2023, 6, 27)):  # the 27th was never asked for
+        store.forget_missing(day)
+    assert [p.name for p in tmp_path.iterdir()] == ["2023-06-30.csv"]
+
+
 def test_the_second_address_is_tried_when_the_first_has_no_file(tmp_path):
     store = BhavcopyStore(directory=tmp_path, fetch=lambda url: zipped(NEW) if "BhavCopy" in url else None)
     assert store.day(date(2024, 7, 5))["TCS"].close == 4268.50

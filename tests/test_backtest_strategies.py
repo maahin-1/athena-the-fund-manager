@@ -64,8 +64,8 @@ def test_a_strategy_chooses_its_own_stop_not_the_runs_default():
     crash[40] = Bar(day.symbol, day.timestamp, 100.0, 100.5, 80.0, 99.0, 1000.0, NOW, "t")  # trades down through a 2 x ATR stop
     with_stop = run_backtest(crash, strategy(above(50), below(50), stop_atr=2.0), replace(SMALL, stop_atr_multiple=None))
     without = run_backtest(crash, strategy(above(50), below(50)), replace(SMALL, stop_atr_multiple=2.0))
-    assert with_stop.config.stop_atr_multiple == 2.0 and [t.reason for t in with_stop.trades] == ["stop"]
-    assert without.config.stop_atr_multiple is None and without.trades == ()  # still holding: the run's default stop was not applied
+    assert with_stop.config.stop_atr_multiple == 2.0 and [t.reason for t in with_stop.trades] == ["stop", "end_of_window"]  # stopped, then bought again
+    assert without.config.stop_atr_multiple is None and [t.reason for t in without.trades] == ["end_of_window"]  # held: the run's default stop was not applied
 
 
 def test_the_packet_rules_still_use_the_runs_stop_setting():

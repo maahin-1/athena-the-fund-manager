@@ -11,9 +11,6 @@ from athena.agent import tools
 from athena.agent.envelope import fail
 
 CHANGES_STATE = " Changes local state."
-# Kill acts on the broker's own orders when the mode is live, which is more than a local change.
-CHANGES_STATE_AND_BROKER = " Changes local state; in live mode acts on real orders at the broker."
-ACTS_ON_BROKER_TOOLS = frozenset({"trade_kill"})
 SPENDS_MODEL_CALLS = " Spends model calls."
 
 _JSON_TYPES = {str: "string", int: "integer", float: "number", bool: "boolean"}
@@ -48,8 +45,7 @@ def input_schema(tool: tools.Tool) -> dict[str, Any]:
 def describe(tool: tools.Tool) -> str:
     """The tool's summary, then what a caller should know before using it."""
     says_model_calls = "model call" in tool.summary.lower()  # do not say it twice
-    changes = CHANGES_STATE_AND_BROKER if tool.name in ACTS_ON_BROKER_TOOLS else CHANGES_STATE
-    notes = ("" if tool.read_only else changes) + (SPENDS_MODEL_CALLS if tool.calls_model and not says_model_calls else "")
+    notes = ("" if tool.read_only else CHANGES_STATE) + (SPENDS_MODEL_CALLS if tool.calls_model and not says_model_calls else "")
     if not notes:
         return tool.summary
     # a summary with no full stop would run into the note

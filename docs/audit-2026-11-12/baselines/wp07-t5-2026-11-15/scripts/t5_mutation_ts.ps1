@@ -1,10 +1,10 @@
 $repo = 'd:\projects\learn-project\athena-the-fund-manager'
 $file = "$repo\terminal\web\src\provenance.ts"
-$cfg = (Get-ChildItem 'C:\Users\LEGION\AppData\Local\Temp\claude\ed5e936a5cc19168\608bc073-258a-4e5c-b2f1-60f2be42ba55\scratchpad\baseline\runs' -Directory | Where-Object { $_.Name -like '*t5-web-2' }).FullName + '\vitest.config.mjs'
+$cfg = (Get-ChildItem 'C:\Users\USER\AppData\Local\Temp\claude\ed5e936a5cc19168\608bc073-258a-4e5c-b2f1-60f2be42ba55\scratchpad\baseline\runs' -Directory | Where-Object { $_.Name -like '*t5-web-2' }).FullName + '\vitest.config.mjs'
 Set-Location "$repo\terminal\web"
 $env:npm_config_offline = 'true'
-Set-Content 'C:\Users\LEGION\AppData\Local\Temp\claude\ed5e936a5cc19168\608bc073-258a-4e5c-b2f1-60f2be42ba55\scratchpad\baseline\current-run.txt' '99999999-000003-ts-mutation'
-New-Item -ItemType Directory -Force 'C:\Users\LEGION\AppData\Local\Temp\claude\ed5e936a5cc19168\608bc073-258a-4e5c-b2f1-60f2be42ba55\scratchpad\baseline\runs\99999999-000003-ts-mutation' | Out-Null
+Set-Content 'C:\Users\USER\AppData\Local\Temp\claude\ed5e936a5cc19168\608bc073-258a-4e5c-b2f1-60f2be42ba55\scratchpad\baseline\current-run.txt' '99999999-000003-ts-mutation'
+New-Item -ItemType Directory -Force 'C:\Users\USER\AppData\Local\Temp\claude\ed5e936a5cc19168\608bc073-258a-4e5c-b2f1-60f2be42ba55\scratchpad\baseline\runs\99999999-000003-ts-mutation' | Out-Null
 $orig = [System.IO.File]::ReadAllText($file)
 function Mut($label, $old, $new) {
   if (-not $orig.Contains($old)) { "$label : PATTERN MISSING"; return }

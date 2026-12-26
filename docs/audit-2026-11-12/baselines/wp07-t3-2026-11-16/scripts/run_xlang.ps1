@@ -11,8 +11,8 @@ function Stamp($m) { "{0}  {1}" -f (Get-Date -Format 'HH:mm:ss'), $m | Add-Conte
 $full = & "$here\run_rust.ps1" -Label 'xlang-rust-full' | Select-Object -Last 1
 Stamp "regular Rust run: $full"
 Get-Content "$full\rust-test.log" | Where-Object { $_ -match '^test result:' } | Add-Content "$out\timeline.txt"
-$work = 'C:\Users\LEGION\ath-wp07\w\terminal'
-$env:CARGO_TARGET_DIR = 'C:\Users\LEGION\ath-wp07\t'; $env:CARGO_NET_OFFLINE = 'true'
+$work = 'C:\Users\USER\ath-wp07\w\terminal'
+$env:CARGO_TARGET_DIR = 'C:\Users\USER\ath-wp07\t'; $env:CARGO_NET_OFFLINE = 'true'
 Set-Location $repo
 $env:ATHENA_SNAPSHOT_PY_OUT = "$out\py-written"
 python -m pytest tests/test_snapshot_crosslang.py -k writes -q -p no:cacheprovider *> "$out\1-python-writes.log"; Stamp "1 python writes: exit $LASTEXITCODE"

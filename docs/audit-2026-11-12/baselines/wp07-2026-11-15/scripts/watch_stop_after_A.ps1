@@ -1,6 +1,6 @@
 # Stops run_baseline3.ps1 right after run A (the nominal Rust run) has finished, so the full supplementary run B is replaced by the eight-test filtered run in run_baseline4.ps1.
 # Touches only the process tree of that script; every other process is left alone.
-$out = 'C:\Users\LEGION\AppData\Local\Temp\claude\ed5e936a5cc19168\608bc073-258a-4e5c-b2f1-60f2be42ba55\scratchpad\baseline'
+$out = 'C:\Users\USER\AppData\Local\Temp\claude\ed5e936a5cc19168\608bc073-258a-4e5c-b2f1-60f2be42ba55\scratchpad\baseline'
 $tl = "$out\timeline3.txt"
 while ($true) {
   Start-Sleep -Milliseconds 700

@@ -11,7 +11,7 @@ import dns from 'node:dns';
 import dgram from 'node:dgram';
 import cp from 'node:child_process';
 
-const LOG = 'C:/Users/LEGION/AppData/Local/Temp/claude/ed5e936a5cc19168/608bc073-258a-4e5c-b2f1-60f2be42ba55/scratchpad/baseline/guard-hits.jsonl';
+const LOG = 'C:/Users/USER/AppData/Local/Temp/claude/ed5e936a5cc19168/608bc073-258a-4e5c-b2f1-60f2be42ba55/scratchpad/baseline/guard-hits.jsonl';
 const append = fs.appendFileSync.bind(fs);
 const hit = (kind, detail, denied) => {
   try { append(LOG, JSON.stringify({ kind, detail: String(detail).slice(0, 200), denied, test: globalThis.__vitest_worker__?.current?.name ?? null }) + '\n'); } catch { /* the log is best effort */ }
@@ -42,7 +42,7 @@ dgram.createSocket = refuse('dgram');
 for (const m of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork']) cp[m] = refuse(`child_process.${m}`);
 
 // ---- files: dotfiles and dot-directories (which covers variable files, .athena, .venv, .git) are never read; other reads outside the project, the scratch area and temp are recorded
-const allowed = ['d:/projects/learn-project/athena-the-fund-manager/terminal/web', 'c:/users/legion/appdata/local/temp', os.tmpdir().replaceAll('\\', '/').toLowerCase(), 'c:/program files/nodejs'];
+const allowed = ['d:/projects/learn-project/athena-the-fund-manager/terminal/web', 'c:/users/USER/appdata/local/temp', os.tmpdir().replaceAll('\\', '/').toLowerCase(), 'c:/program files/nodejs'];
 const norm = (p) => { try { return (typeof p === 'string' ? p : p instanceof URL ? decodeURIComponent(p.pathname.replace(/^\//, '')) : Buffer.isBuffer(p) ? p.toString() : '').replaceAll('\\', '/'); } catch { return ''; } };
 const dotted = (n) => n.split('/').some((seg, i, all) => seg.startsWith('.') && seg !== '.' && seg !== '..' && !(seg === '.vite' && all.includes('node_modules'))) || /\.[Ee][Nn][Vv]$/.test(n);
 const guardPath = (kind) => (orig) => function (p, ...rest) {

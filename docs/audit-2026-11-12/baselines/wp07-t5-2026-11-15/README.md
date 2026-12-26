@@ -23,7 +23,7 @@ Index of the runs that verified the T5 change (snapshot generations and provenan
 
 ## Commands (exact)
 
-- Rust (cwd `C:\Users\LEGION\ath-wp07\w\terminal`, a fresh allowlist copy stamped with the current time, `CARGO_TARGET_DIR=C:\Users\LEGION\ath-wp07\t`, `CARGO_NET_OFFLINE=true`): `cargo test --offline --locked --no-run`, `cargo test --offline --locked -- --list`, `cargo test --offline --locked`.
+- Rust (cwd `C:\Users\USER\ath-wp07\w\terminal`, a fresh allowlist copy stamped with the current time, `CARGO_TARGET_DIR=C:\Users\USER\ath-wp07\t`, `CARGO_NET_OFFLINE=true`): `cargo test --offline --locked --no-run`, `cargo test --offline --locked -- --list`, `cargo test --offline --locked`.
 - Cross-language: see `scripts\run_xlang.ps1` and the docstring of `tests/test_snapshot_crosslang.py`.
 - Web (cwd `terminal\web`): `npm exec -- tsc --noEmit`, then `npm test -- --config <run>\vitest.config.mjs --reporter=default --reporter=json --outputFile.json=<run>\web-results.json` with `npm_config_offline=true`.
 - Python: `python -m pytest tests -q -p no:cacheprovider --ignore=tests/test_dashboard_app.py --ignore=tests/test_live_panel.py --ignore=tests/test_market.py --ignore=tests/test_verdict_panel.py --ignore=tests/test_llm_basics.py --ignore=tests/test_llm_probe.py --ignore=tests/test_llm_router.py --ignore=tests/test_angel_login.py --ignore=tests/test_kite_login.py` (`runs\...-t5-python\command.txt`, `exclusions.txt`).

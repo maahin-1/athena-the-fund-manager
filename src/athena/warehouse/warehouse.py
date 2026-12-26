@@ -150,6 +150,7 @@ class Warehouse:
             "CREATE TABLE IF NOT EXISTS packets (symbol VARCHAR NOT NULL, kind VARCHAR NOT NULL, data_as_of DATE NOT NULL, built_at TIMESTAMP NOT NULL, "
             "flags VARCHAR NOT NULL, payload VARCHAR NOT NULL, PRIMARY KEY (symbol, kind))"
         )
+        self._con.execute("CREATE TABLE IF NOT EXISTS packet_tries (symbol VARCHAR PRIMARY KEY, tried_at TIMESTAMP NOT NULL)")
         self._con.execute(
             "CREATE TABLE IF NOT EXISTS statements (symbol VARCHAR PRIMARY KEY, fetched_at TIMESTAMP, tried_at TIMESTAMP NOT NULL, "
             "status VARCHAR NOT NULL, error VARCHAR, attempts INTEGER NOT NULL, payload VARCHAR)"
@@ -276,6 +277,13 @@ class Warehouse:
             self._con.executemany("INSERT OR REPLACE INTO packets VALUES (?, ?, ?, ?, ?, ?)", data)
         return len(data)
 
+    def put_packet_tries(self, symbols: Iterable[str], now: datetime) -> None:
+        """Note when a packet build last looked at each symbol, whether or not it made a packet."""
+        stamp = _naive(now)
+        data = [[symbol, stamp] for symbol in symbols]
+        if data:
+            self._con.executemany("INSERT OR REPLACE INTO packet_tries VALUES (?, ?)", data)
+
     def put_verdict(
         self, symbol: str, now: datetime, data_as_of: date, close: float | None, annual_period: date | None, quarter: date | None,
         payload: Mapping[str, Any],
@@ -367,6 +375,16 @@ class Warehouse:
         except duckdb.CatalogException:
             return []
         return [r[0] for r in rows]
+
+    def packet_times(self) -> dict[str, datetime]:
+        """symbol -> when its newest packet was built, for the symbols that have one."""
+        rows = self._con.execute("SELECT symbol, max(built_at) FROM packets GROUP BY symbol").fetchall()
+        return {symbol: built.replace(tzinfo=_UTC) for symbol, built in rows}
+
+    def packet_tries(self) -> dict[str, datetime]:
+        """symbol -> when a packet build last looked at it."""
+        rows = self._con.execute("SELECT symbol, tried_at FROM packet_tries").fetchall()
+        return {symbol: tried.replace(tzinfo=_UTC) for symbol, tried in rows}
 
     def packet_counts(self) -> dict[str, int]:
         return dict(self._con.execute("SELECT kind, count(*) FROM packets GROUP BY kind").fetchall())

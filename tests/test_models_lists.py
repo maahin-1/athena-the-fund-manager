@@ -7,6 +7,7 @@ import json
 import os
 import re
 import socket
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -315,7 +316,7 @@ def test_openai_and_nvidia_key_to_own_url_only(lab: SimpleNamespace) -> None:
     result = ml.refresh(["openai", "nvidia"])
     assert result["openai"]["source"] == "detected" and result["nvidia"]["source"] == "detected"
     calls = dict((url, kwargs) for url, kwargs in lab.get.calls)
-    assert list(calls) == [OPENAI_URL, NVIDIA_URL]
+    assert sorted(url for url, _ in lab.get.calls) == sorted([OPENAI_URL, NVIDIA_URL])  # once each, in either order
     assert _headers(calls[OPENAI_URL])["authorization"] == "Bearer " + FAKE_KEYS["OPENAI_API_KEY"]
     assert _headers(calls[NVIDIA_URL])["authorization"] == "Bearer " + FAKE_KEYS["NVIDIA_API_KEY"]
     assert FAKE_KEYS["NVIDIA_API_KEY"] not in repr(calls[OPENAI_URL]) and FAKE_KEYS["OPENAI_API_KEY"] not in repr(calls[NVIDIA_URL])
@@ -662,3 +663,46 @@ def test_a_record_with_an_error_is_stale_after_an_hour() -> None:
     assert ml.stale(record(3_500, "timed out"), now) is False
     assert ml.stale(record(3_700, "timed out"), now) is True
     assert ml.stale(record(3_700, None), now) is False
+
+
+# ---- the routes are refreshed side by side ---------------------------------------------------------------------------
+
+
+def test_routes_are_refreshed_side_by_side(lab: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    barrier = threading.Barrier(3, timeout=5)
+
+    def slow(route: str, *_: object) -> dict[str, object]:
+        barrier.wait()  # only passes when all three are running at once
+        return {"source": "detected", "shown": 0, "total": 0, "error": None}
+
+    monkeypatch.setattr(ml, "_refresh_route", slow)
+    assert list(ml.refresh(["openrouter", "openai", "nvidia"])) == ["openrouter", "openai", "nvidia"]
+
+
+def test_lists_saved_at_the_same_moment_are_all_kept(tmp_path: Path) -> None:
+    routes = ["openrouter", "openai", "nvidia", *[f"custom:c{n}" for n in range(9)]]
+    path = tmp_path / "m.json"
+    record = {"at": "2026-12-25T09:00:00+00:00", "source": "detected", "scope": "", "error": None,
+              "models": [{"id": "a", "group": "chat"}]}
+    threads = [threading.Thread(target=ml.save_list, args=(route, record, path)) for route in routes]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(ml.load_lists(path)) == sorted(routes)
+
+
+def test_the_cache_is_only_read_under_the_save_lock(lab: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed route reads the cache again to count its older list. On Windows a file that is open for reading cannot be
+    replaced, so that read must not overlap another route's save."""
+    real = ml.load_lists
+    locked: list[bool] = []
+
+    def load(path: Path) -> dict:
+        locked.append(ml._SAVE_LOCK.locked())  # one route, so only this thread can be holding it
+        return real(path)
+
+    monkeypatch.setattr(ml, "load_lists", load)
+    lab.get.replies[OPENAI_URL] = Reply(500, b"x")
+    ml.refresh(["openai"])
+    assert locked == [True, True]  # the save, then the count

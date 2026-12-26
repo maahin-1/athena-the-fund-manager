@@ -1,5 +1,5 @@
 $repo = 'd:\projects\learn-project\athena-the-fund-manager'
-$p = 'C:\Users\LEGION\AppData\Local\Temp\claude\ed5e936a5cc19168\608bc073-258a-4e5c-b2f1-60f2be42ba55\scratchpad\baseline\runs\20261115-171736-t5-python'
+$p = 'C:\Users\USER\AppData\Local\Temp\claude\ed5e936a5cc19168\608bc073-258a-4e5c-b2f1-60f2be42ba55\scratchpad\baseline\runs\20261115-171736-t5-python'
 Set-Location $repo
 $ignores = Get-Content "$p\exclusions.txt"
 $args2 = @('tests', '--collect-only', '-q', '-p', 'no:cacheprovider') + ($ignores | ForEach-Object { "--ignore=$_" })
