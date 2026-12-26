@@ -15,7 +15,7 @@ import dgram from 'node:dgram';
 import cp from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 
-const BASE = 'C:/Users/USER/AppData/Local/Temp/claude/ed5e936a5cc19168/608bc073-258a-4e5c-b2f1-60f2be42ba55/scratchpad/baseline';
+const BASE = 'C:/Users/LEGION/AppData/Local/Temp/claude/ed5e936a5cc19168/608bc073-258a-4e5c-b2f1-60f2be42ba55/scratchpad/baseline';
 const runId = (() => { try { return fs.readFileSync(`${BASE}/current-run.txt`, 'utf8').trim() || 'unnamed'; } catch { return 'unnamed'; } })();
 const LOG = `${BASE}/runs/${runId}/guard-hits.jsonl`;
 try { fs.mkdirSync(path.dirname(LOG), { recursive: true }); } catch { /* the run script normally creates it */ }
@@ -58,7 +58,7 @@ export const protectedPath = (p) => {
   if (/^\.env$/i.test(base) || /^\.env\..+/i.test(base) || /\.env$/i.test(base) || /^\.envrc$/i.test(base)) return true;   // .env, .env.*, *.env, .envrc
   return segs.some((s) => s.startsWith('.') && s !== '.' && s !== '..' && !(s === '.vite' && segs.includes('node_modules')));   // any dotfile or dot-directory
 };
-const allowed = ['d:/projects/learn-project/athena-the-fund-manager/terminal/web', 'c:/users/USER/appdata/local/temp', os.tmpdir().replaceAll('\\', '/').toLowerCase(), 'c:/program files/nodejs'];
+const allowed = ['d:/projects/learn-project/athena-the-fund-manager/terminal/web', 'c:/users/legion/appdata/local/temp', os.tmpdir().replaceAll('\\', '/').toLowerCase(), 'c:/program files/nodejs'];
 const check = (kind, p) => {
   const n = toText(p);
   if (protectedPath(p)) deny(`fs.${kind}`, n);
