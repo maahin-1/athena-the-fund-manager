@@ -3,7 +3,7 @@
 param([Parameter(Mandatory = $true)][string]$ConfigRun)
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $runs = (Resolve-Path "$here\..").Path + '\runs'
-$base = 'C:\Users\LEGION\AppData\Local\Temp\claude\ed5e936a5cc19168\608bc073-258a-4e5c-b2f1-60f2be42ba55\scratchpad\baseline'
+$base = 'C:\Users\USER\AppData\Local\Temp\claude\ed5e936a5cc19168\608bc073-258a-4e5c-b2f1-60f2be42ba55\scratchpad\baseline'
 $cfg = ("$runs\$ConfigRun\vitest.config.mjs") -replace '\\', '/'
 if (-not (Test-Path "$runs\$ConfigRun\vitest.config.mjs")) { throw "no vitest config in $ConfigRun" }
 $id = (Get-Date -Format 'yyyyMMdd-HHmmss') + '-guard-for-mutation-web'

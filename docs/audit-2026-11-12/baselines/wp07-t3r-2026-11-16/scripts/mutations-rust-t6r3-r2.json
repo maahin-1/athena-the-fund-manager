@@ -1,9 +1,9 @@
 {
-    "cwd":  "C:/Users/LEGION/ath-wp07/w/terminal",
+    "cwd":  "C:/Users/USER/ath-wp07/w/terminal",
     "kind":  "cargo",
     "timeout":  900,
     "env":  {
-                "CARGO_TARGET_DIR":  "C:/Users/LEGION/ath-wp07/t",
+                "CARGO_TARGET_DIR":  "C:/Users/USER/ath-wp07/t",
                 "CARGO_NET_OFFLINE":  "true"
             },
     "command":  [
@@ -26,7 +26,7 @@
                       {
                           "id":  "t6r3-shutdown-counts-swapped",
                           "note":  "R1: ended and unconfirmed are swapped in the admission report (rerun: the first pattern also matched the pool)",
-                          "file":  "C:/Users/LEGION/ath-wp07/w/terminal/src/bounded.rs",
+                          "file":  "C:/Users/USER/ath-wp07/w/terminal/src/bounded.rs",
                           "old":  "fn note_end_at_shutdown(\u0026self, confirmed: bool) {\n        let counter = if confirmed { \u0026self.ended_at_shutdown } else { \u0026self.unconfirmed_at_shutdown };",
                           "new":  "fn note_end_at_shutdown(\u0026self, confirmed: bool) {\n        let counter = if confirmed { \u0026self.unconfirmed_at_shutdown } else { \u0026self.ended_at_shutdown };"
                       }

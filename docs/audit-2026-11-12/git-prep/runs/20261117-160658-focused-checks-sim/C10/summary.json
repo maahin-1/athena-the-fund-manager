@@ -1,5 +1,5 @@
 {
-    "candidate":  "C:\\Users\\LEGION\\ath-wp07\\cand-sim",
+    "candidate":  "C:\\Users\\USER\\ath-wp07\\cand-sim",
     "tests":  [
                   "tests/test_brokers_live_gate.py",
                   "tests/test_live_base.py",

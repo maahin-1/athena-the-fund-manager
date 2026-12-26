@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Continue'
 $repo = 'd:\projects\learn-project\athena-the-fund-manager'
-$out  = 'C:\Users\LEGION\AppData\Local\Temp\claude\ed5e936a5cc19168\608bc073-258a-4e5c-b2f1-60f2be42ba55\scratchpad\baseline'
-$short = 'C:\Users\LEGION\ath-wp07'          # short paths: the bundled DuckDB C++ build fails on the long scratch path
+$out  = 'C:\Users\USER\AppData\Local\Temp\claude\ed5e936a5cc19168\608bc073-258a-4e5c-b2f1-60f2be42ba55\scratchpad\baseline'
+$short = 'C:\Users\USER\ath-wp07'          # short paths: the bundled DuckDB C++ build fails on the long scratch path
 $target = "$short\t"; $work = "$short\w"
 $log = "$out\timeline3.txt"
 function Stamp($m) { "{0}  {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $m | Add-Content $log }
@@ -87,9 +87,9 @@ $cfg = "$out\vitest.review.config.v2.mjs"
 @"
 export default {
   root: 'd:/projects/learn-project/athena-the-fund-manager/terminal/web',
-  envDir: 'C:/Users/LEGION/AppData/Local/Temp/claude/ed5e936a5cc19168/608bc073-258a-4e5c-b2f1-60f2be42ba55/scratchpad/baseline/no-dotfiles',
-  cacheDir: 'C:/Users/LEGION/AppData/Local/Temp/claude/ed5e936a5cc19168/608bc073-258a-4e5c-b2f1-60f2be42ba55/scratchpad/baseline/vite-cache',
-  test: { environment: 'node', include: ['test/**/*.test.ts'], setupFiles: ['C:/Users/LEGION/AppData/Local/Temp/claude/ed5e936a5cc19168/608bc073-258a-4e5c-b2f1-60f2be42ba55/scratchpad/baseline/guard.setup.v2.mjs'] },
+  envDir: 'C:/Users/USER/AppData/Local/Temp/claude/ed5e936a5cc19168/608bc073-258a-4e5c-b2f1-60f2be42ba55/scratchpad/baseline/no-dotfiles',
+  cacheDir: 'C:/Users/USER/AppData/Local/Temp/claude/ed5e936a5cc19168/608bc073-258a-4e5c-b2f1-60f2be42ba55/scratchpad/baseline/vite-cache',
+  test: { environment: 'node', include: ['test/**/*.test.ts'], setupFiles: ['C:/Users/USER/AppData/Local/Temp/claude/ed5e936a5cc19168/608bc073-258a-4e5c-b2f1-60f2be42ba55/scratchpad/baseline/guard.setup.v2.mjs'] },
 };
 "@ | Set-Content $cfg -Encoding utf8
 $env:npm_config_update_notifier = 'false'; $env:npm_config_audit = 'false'; $env:npm_config_fund = 'false'; $env:npm_config_offline = 'true'

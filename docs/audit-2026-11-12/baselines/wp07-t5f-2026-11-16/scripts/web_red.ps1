@@ -1,7 +1,7 @@
 # Records a genuine RED web run: the pre-fix provenance.ts (the T5 version, reproduced) and chartlab/view.ts (HEAD) are swapped in, the new tests are run, and the current files are ALWAYS restored (try/finally,
 # verified by hash). Nothing else is touched.
 $repo = 'd:\projects\learn-project\athena-the-fund-manager'
-$sp = 'C:\Users\LEGION\AppData\Local\Temp\claude\ed5e936a5cc19168\608bc073-258a-4e5c-b2f1-60f2be42ba55\scratchpad'
+$sp = 'C:\Users\USER\AppData\Local\Temp\claude\ed5e936a5cc19168\608bc073-258a-4e5c-b2f1-60f2be42ba55\scratchpad'
 $prov = "$repo\terminal\web\src\provenance.ts"; $view = "$repo\terminal\web\src\chartlab\view.ts"
 New-Item -ItemType Directory -Force "$sp\green-copies" | Out-Null
 Copy-Item $prov "$sp\green-copies\provenance.ts" -Force; Copy-Item $view "$sp\green-copies\view.ts" -Force

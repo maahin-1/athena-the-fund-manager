@@ -1,5 +1,5 @@
-$work = 'C:\Users\LEGION\ath-wp07\w\terminal'
-$env:CARGO_TARGET_DIR = 'C:\Users\LEGION\ath-wp07\t'; $env:CARGO_NET_OFFLINE = 'true'
+$work = 'C:\Users\USER\ath-wp07\w\terminal'
+$env:CARGO_TARGET_DIR = 'C:\Users\USER\ath-wp07\t'; $env:CARGO_NET_OFFLINE = 'true'
 Set-Location $work
 $srv = "$work\src\server.rs"
 $orig = [System.IO.File]::ReadAllText($srv)

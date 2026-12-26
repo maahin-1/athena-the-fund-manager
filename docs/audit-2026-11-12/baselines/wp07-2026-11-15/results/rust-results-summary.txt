@@ -1,4 +1,4 @@
-=== run A (no sh on PATH)  (C:\Users\LEGION\AppData\Local\Temp\claude\ed5e936a5cc19168\608bc073-258a-4e5c-b2f1-60f2be42ba55\scratchpad\baseline\rust-test.A-no-sh.log)
+=== run A (no sh on PATH)  (C:\Users\USER\AppData\Local\Temp\claude\ed5e936a5cc19168\608bc073-258a-4e5c-b2f1-60f2be42ba55\scratchpad\baseline\rust-test.A-no-sh.log)
 test result: ok. 206 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.65s
 per-test lines: 206; ok=206 FAILED=0 ignored=1
 the eight sh-dependent tests:
@@ -10,7 +10,7 @@ the eight sh-dependent tests:
   test ipo::tests::the_warehouse_path_reaches_the_command_and_an_answer_is_kept_for_a_minute ... ok
   test sentiment::tests::a_bad_symbol_a_failing_child_and_a_garbled_answer_are_told_apart ... ok
   test sentiment::tests::the_symbol_and_the_tone_flag_reach_the_command_and_an_answer_is_kept ... ok
-=== run B (Git for Windows sh on PATH)  (C:\Users\LEGION\AppData\Local\Temp\claude\ed5e936a5cc19168\608bc073-258a-4e5c-b2f1-60f2be42ba55\scratchpad\baseline\rust-test.B-with-sh.log)
+=== run B (Git for Windows sh on PATH)  (C:\Users\USER\AppData\Local\Temp\claude\ed5e936a5cc19168\608bc073-258a-4e5c-b2f1-60f2be42ba55\scratchpad\baseline\rust-test.B-with-sh.log)
 test result: ok. 206 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.96s
 per-test lines: 206; ok=206 FAILED=0 ignored=1
 the eight sh-dependent tests:

@@ -1,4 +1,4 @@
-$o = 'C:\Users\LEGION\AppData\Local\Temp\claude\ed5e936a5cc19168\608bc073-258a-4e5c-b2f1-60f2be42ba55\scratchpad\baseline'
+$o = 'C:\Users\USER\AppData\Local\Temp\claude\ed5e936a5cc19168\608bc073-258a-4e5c-b2f1-60f2be42ba55\scratchpad\baseline'
 $d = 'd:\projects\learn-project\athena-the-fund-manager\docs\audit-2026-11-12\baselines\wp07-2026-11-15'
 New-Item -ItemType Directory -Force "$d\scripts", "$d\results", "$d\historical-v1" | Out-Null
 $scripts = 'run_baseline3.ps1', 'watch_stop_after_A.ps1', 'run_baseline4.ps1', 'check_names.ps1', 'closure_scan.mjs', 'guard.setup.v2.mjs', 'guard_selftest.mjs', 'vitest.review.config.v2.mjs', 'parse_rust.ps1', 'post.ps1', 'fetch_summary.ps1', 'collect.ps1'

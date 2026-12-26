@@ -1,5 +1,5 @@
 {
-    "candidate":  "C:\\Users\\LEGION\\ath-wp07\\cand-sim",
+    "candidate":  "C:\\Users\\USER\\ath-wp07\\cand-sim",
     "tools":  {
                   "python":  "Python 3.13.14",
                   "cargo":  "cargo 1.98.1 (797e8a9bc 2026-08-05)",
@@ -32,7 +32,7 @@
                         "is_candidate_venv_path":  true,
                         "same_environment_as_intended":  true,
                         "athena_from_candidate":  true,
-                        "executable":  "C:\\Users\\LEGION\\ath-wp07\\cand-sim\\.venv\\Scripts\\python.exe",
+                        "executable":  "C:\\Users\\USER\\ath-wp07\\cand-sim\\.venv\\Scripts\\python.exe",
                         "version":  "3.13.14",
                         "prefix":  "D:\\projects\\learn-project\\athena-the-fund-manager\\.venv"
                     },

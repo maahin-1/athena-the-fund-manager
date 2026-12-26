@@ -15,7 +15,7 @@ import dgram from 'node:dgram';
 import cp from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 
-const LOG = 'C:/Users/LEGION/AppData/Local/Temp/claude/ed5e936a5cc19168/608bc073-258a-4e5c-b2f1-60f2be42ba55/scratchpad/baseline/guard-hits.jsonl';
+const LOG = 'C:/Users/USER/AppData/Local/Temp/claude/ed5e936a5cc19168/608bc073-258a-4e5c-b2f1-60f2be42ba55/scratchpad/baseline/guard-hits.jsonl';
 const append = fs.appendFileSync.bind(fs);
 const hit = (kind, detail, denied) => {
   try { append(LOG, JSON.stringify({ kind, detail: String(detail).slice(0, 200), denied, test: globalThis.__vitest_worker__?.current?.name ?? null }) + '\n'); } catch { /* best effort */ }
@@ -56,7 +56,7 @@ export const protectedPath = (p) => {
   if (/^\.env$/i.test(base) || /^\.env\..+/i.test(base) || /\.env$/i.test(base) || /^\.envrc$/i.test(base)) return true;   // .env, .env.*, *.env, .envrc
   return segs.some((s) => s.startsWith('.') && s !== '.' && s !== '..' && !(s === '.vite' && segs.includes('node_modules')));   // any dotfile or dot-directory (.athena, .venv, .git, ...)
 };
-const allowed = ['d:/projects/learn-project/athena-the-fund-manager/terminal/web', 'c:/users/legion/appdata/local/temp', os.tmpdir().replaceAll('\\', '/').toLowerCase(), 'c:/program files/nodejs'];
+const allowed = ['d:/projects/learn-project/athena-the-fund-manager/terminal/web', 'c:/users/USER/appdata/local/temp', os.tmpdir().replaceAll('\\', '/').toLowerCase(), 'c:/program files/nodejs'];
 const check = (kind, p) => {
   const n = toText(p);
   if (protectedPath(p)) deny(`fs.${kind}`, n);

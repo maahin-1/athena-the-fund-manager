@@ -2,7 +2,7 @@
  "harness": "mutate.v1.py",
  "record": {
   "id": "probe-suite-load-failure",
-  "file": "C:\\Users\\LEGION\\AppData\\Local\\Temp\\tmpno2wnv1m\\inert.txt",
+  "file": "C:\\Users\\USER\\AppData\\Local\\Temp\\tmpno2wnv1m\\inert.txt",
   "note": "review probe T3-C2",
   "outcome": "caught",
   "failing": [

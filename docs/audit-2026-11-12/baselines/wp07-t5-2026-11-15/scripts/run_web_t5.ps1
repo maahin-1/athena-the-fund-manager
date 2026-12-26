@@ -3,7 +3,7 @@
 param([string]$Label = 't5-web')
 $ErrorActionPreference = 'Continue'
 $repo = 'd:\projects\learn-project\athena-the-fund-manager'
-$base = 'C:\Users\LEGION\AppData\Local\Temp\claude\ed5e936a5cc19168\608bc073-258a-4e5c-b2f1-60f2be42ba55\scratchpad\baseline'
+$base = 'C:\Users\USER\AppData\Local\Temp\claude\ed5e936a5cc19168\608bc073-258a-4e5c-b2f1-60f2be42ba55\scratchpad\baseline'
 $b = $base -replace '\\', '/'
 $id = (Get-Date -Format 'yyyyMMdd-HHmmss') + "-$Label"
 $out = "$base\runs\$id"

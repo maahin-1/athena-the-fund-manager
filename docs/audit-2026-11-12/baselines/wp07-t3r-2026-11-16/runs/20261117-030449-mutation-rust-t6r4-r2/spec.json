@@ -1,9 +1,9 @@
 {
- "cwd": "C:/Users/LEGION/ath-wp07/w/terminal",
+ "cwd": "C:/Users/USER/ath-wp07/w/terminal",
  "kind": "cargo",
  "timeout": 900,
  "env": {
-  "CARGO_TARGET_DIR": "C:/Users/LEGION/ath-wp07/t",
+  "CARGO_TARGET_DIR": "C:/Users/USER/ath-wp07/t",
   "CARGO_NET_OFFLINE": "true"
  },
  "command": [
@@ -26,7 +26,7 @@
   {
    "id": "t6r4-pool-exit-not-counted",
    "note": "R1: a stopped worker is not recorded, so shutdown never completes (rerun against the time-bounded concurrent-shutdown tests: the whole suite hung on an unbounded older test, which the harness scores as a timeout)",
-   "file": "C:/Users/LEGION/ath-wp07/w/terminal/src/bounded.rs",
+   "file": "C:/Users/USER/ath-wp07/w/terminal/src/bounded.rs",
    "old": "self.exited.send_modify(|n| *n += 1);",
    "new": "self.exited.send_modify(|n| *n += 0);",
    "command": [

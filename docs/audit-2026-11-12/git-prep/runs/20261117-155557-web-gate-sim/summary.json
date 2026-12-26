@@ -1,5 +1,5 @@
 {
-    "candidate":  "C:\\Users\\LEGION\\ath-wp07\\cand-sim",
+    "candidate":  "C:\\Users\\USER\\ath-wp07\\cand-sim",
     "toolchain":  {
                       "node":  "v24.18.0",
                       "npm":  "11.16.0",
@@ -14,7 +14,7 @@
                   "lines_changed_in_run_local_copy":  1,
                   "the_one_changed_line":  "const BASE = \u003crun folder\u003e/guard"
               },
-    "empty_variable_file_dir":  "C:\\Users\\LEGION\\ath-wp07\\web-work-1\\no-dotfiles",
+    "empty_variable_file_dir":  "C:\\Users\\USER\\ath-wp07\\web-work-1\\no-dotfiles",
     "tests":  null,
     "guard_selftest":  {
                            "pass_lines":  68,

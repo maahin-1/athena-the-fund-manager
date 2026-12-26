@@ -25,7 +25,7 @@ Evidence for [../../IMPLEMENTATION-STATUS.md](../../IMPLEMENTATION-STATUS.md), "
 
 ## Commands (exact)
 
-- Rust: `scripts\run_rust.ps1 -Label <label>` (a fresh allowlist copy of `*.rs`, `Cargo.toml`, `Cargo.lock`, two Python files the helper tests need and the one UI fixture, stamped with the current time; `cargo test --offline --locked` with `CARGO_TARGET_DIR=C:\Users\LEGION\ath-wp07\t`, `CARGO_NET_OFFLINE=true`). Inspection-based; **enforces nothing at run time**: not a sandbox.
+- Rust: `scripts\run_rust.ps1 -Label <label>` (a fresh allowlist copy of `*.rs`, `Cargo.toml`, `Cargo.lock`, two Python files the helper tests need and the one UI fixture, stamped with the current time; `cargo test --offline --locked` with `CARGO_TARGET_DIR=C:\Users\USER\ath-wp07\t`, `CARGO_NET_OFFLINE=true`). Inspection-based; **enforces nothing at run time**: not a sandbox.
 - Web (cwd `terminal\web`): `scripts\run_web.ps1 -Label <label>`: `npm exec -- tsc --noEmit`, then `npm test -- --config <run>\vitest.config.mjs --reporter=default --reporter=json --outputFile.json=<run>\web-results.json` under guard v3 (a tripwire, not a sandbox: `../wp07-2026-11-15/GUARD-LIMITS.md`) with `npm_config_offline=true`.
 - Mutations: `scripts\mutate.py <spec> <label>` (Rust) and `scripts\run_mutations_web.ps1 -ConfigRun <web run> -Template mutations-web-t3.template.json` (web). A mutation that breaks the build is `invalid`, a missing or ambiguous pattern is `pattern_error`; every file is restored and its hash verified.
 
